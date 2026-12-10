@@ -45,7 +45,9 @@ export const api = {
   getUsage: () => req<UsageReport>("/api/usage"),
 
   listProviders: (refresh = false) =>
-    req<{ providers: ProviderInfo[] }>(refresh ? "/api/providers?refresh=1" : "/api/providers"),
+    req<{ providers: ProviderInfo[]; defaultProvider?: Provider }>(
+      refresh ? "/api/providers?refresh=1" : "/api/providers"
+    ),
 
   listSkills: () =>
     req<{ skills: Array<{ name: string; description: string; providers: Array<"claude" | "agy"> }> }>("/api/skills"),
@@ -69,7 +71,13 @@ export const api = {
 
   updateProject: (
     id: string,
-    body: Partial<{ name: string; group_name: ProjectGroup; extra_dirs: string[]; instructions: string }>
+    body: Partial<{
+      name: string;
+      group_name: ProjectGroup;
+      extra_dirs: string[];
+      instructions: string;
+      default_provider: Provider;
+    }>
   ) =>
     req<{ project: ProjectRecord }>(`/api/projects/${id}`, {
       method: "PATCH",

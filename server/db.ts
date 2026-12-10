@@ -16,6 +16,11 @@ import type {
   TurnRole,
   TurnStatus,
 } from "./types.js";
+import {
+  defaultModelForProvider,
+  getDefaultProviderSync,
+  getDefaultVerifierSync,
+} from "./providers.js";
 
 const DEFAULT_DB_PATH = path.resolve(process.cwd(), ".data/bridge.sqlite");
 
@@ -185,15 +190,17 @@ export class BridgeDB {
     if (countRow.cnt > 0) return;
     const realCwd = fs.existsSync(cwd) ? fs.realpathSync(cwd) : cwd;
     const name = path.basename(realCwd) || "workspace";
-    const proj = this.createProject({ name, cwd: realCwd, default_mode: "pair", default_provider: "agy" });
+    const primary = getDefaultProviderSync();
+    const verifier = getDefaultVerifierSync(primary);
+    const proj = this.createProject({ name, cwd: realCwd, default_mode: "single", default_provider: primary });
     this.createThread({
       project_id: proj.id,
-      title: "새 페어 세션 (Neon + Claude 검증)",
-      mode: "pair",
-      primary_provider: "agy",
-      primary_model: "gemini-4-neon-high",
-      verifier_provider: "claude",
-      verifier_model: "sonnet",
+      title: "New session",
+      mode: "single",
+      primary_provider: primary,
+      primary_model: defaultModelForProvider(primary),
+      verifier_provider: verifier,
+      verifier_model: defaultModelForProvider(verifier),
     });
   }
 
@@ -249,8 +256,8 @@ export class BridgeDB {
       group_name: input.group_name ?? inferProjectGroup(cleanName, resolved),
       extra_dirs_json: JSON.stringify(extraDirs),
       instructions: input.instructions?.trim() ?? "",
-      default_mode: input.default_mode ?? "pair",
-      default_provider: input.default_provider ?? "agy",
+      default_mode: input.default_mode ?? "single",
+      default_provider: input.default_provider ?? getDefaultProviderSync(),
       created_at: new Date().toISOString(),
     };
     this.db
@@ -273,7 +280,7 @@ export class BridgeDB {
 
   updateProject(
     id: string,
-    patch: Partial<Pick<ProjectRecord, "name" | "group_name" | "extra_dirs_json" | "instructions">>
+    patch: Partial<Pick<ProjectRecord, "name" | "group_name" | "extra_dirs_json" | "instructions" | "default_provider">>
   ): ProjectRecord | undefined {
     const current = this.getProject(id);
     if (!current) return undefined;
@@ -282,8 +289,10 @@ export class BridgeDB {
     ) as typeof patch;
     const next: ProjectRecord = { ...current, ...defined };
     this.db
-      .prepare("UPDATE projects SET name = ?, group_name = ?, extra_dirs_json = ?, instructions = ? WHERE id = ?")
-      .run(next.name, next.group_name, next.extra_dirs_json ?? "[]", next.instructions ?? "", id);
+      .prepare(
+        "UPDATE projects SET name = ?, group_name = ?, extra_dirs_json = ?, instructions = ?, default_provider = ? WHERE id = ?"
+      )
+      .run(next.name, next.group_name, next.extra_dirs_json ?? "[]", next.instructions ?? "", next.default_provider, id);
     return next;
   }
 
@@ -333,11 +342,9 @@ export class BridgeDB {
   }): ThreadRecord {
     const now = new Date().toISOString();
     const mode: ThreadMode = input.mode ?? "pair";
-    const primaryProvider: Provider = input.primary_provider ?? (mode === "pair" ? "agy" : "claude");
-    const verifierProvider: Provider =
-      input.verifier_provider ?? (primaryProvider === "agy" ? "claude" : "agy");
-    const defaultModelFor = (p: Provider) =>
-      p === "claude" ? "sonnet" : p === "codex" ? "gpt-6.1-sol" : "gemini-4-neon-high";
+    const primaryProvider: Provider = input.primary_provider ?? getDefaultProviderSync();
+    const verifierProvider: Provider = input.verifier_provider ?? getDefaultVerifierSync(primaryProvider);
+    const defaultModelFor = defaultModelForProvider;
 
     const rec: ThreadRecord = {
       id: crypto.randomUUID(),

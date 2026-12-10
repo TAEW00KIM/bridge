@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, Monitor, RefreshCw, Smartphone } from "lucide-react";
+import { useI18n } from "../i18n";
 
 interface BrowserPaneProps {
   initialUrl?: string;
@@ -25,6 +26,7 @@ function normalizeUrl(raw: string): string {
 }
 
 export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPaneProps) {
+  const { lang, t } = useI18n();
   const [history, setHistory] = useState<string[]>(() => {
     const start = initialUrl || detectedUrls[0] || "";
     return start ? [start] : [];
@@ -82,7 +84,7 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
         <button
           type="button"
           className="icon-btn"
-          title="뒤로"
+          title={t("뒤로", "Back")}
           disabled={!canBack}
           onClick={() => canBack && setIdx((i) => i - 1)}
         >
@@ -91,7 +93,7 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
         <button
           type="button"
           className="icon-btn"
-          title="앞으로"
+          title={t("앞으로", "Forward")}
           disabled={!canForward}
           onClick={() => canForward && setIdx((i) => i + 1)}
         >
@@ -100,7 +102,7 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
         <button
           type="button"
           className="icon-btn"
-          title="새로고침"
+          title={t("새로고침", "Refresh")}
           disabled={!currentUrl}
           onClick={() => setReloadNonce((n) => n + 1)}
         >
@@ -109,14 +111,14 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
         <input
           type="text"
           className="browser-url-input"
-          placeholder="http://localhost:3000 또는 URL 입력"
+          placeholder={t("http://localhost:3000 또는 URL 입력", "Enter http://localhost:3000 or URL")}
           value={inputVal}
           onChange={(e) => setInputVal(e.target.value)}
         />
         <button
           type="button"
           className={`icon-btn ${viewportMode === "mobile" ? "active" : ""}`}
-          title={viewportMode === "mobile" ? "전체 폭 보기" : "모바일 폭(390px) 보기"}
+          title={viewportMode === "mobile" ? t("전체 폭 보기", "Full width view") : t("모바일 폭(390px) 보기", "Mobile width (390px) view")}
           onClick={() => setViewportMode((m) => (m === "full" ? "mobile" : "full"))}
         >
           {viewportMode === "mobile" ? <Monitor size={13} /> : <Smartphone size={13} />}
@@ -125,7 +127,7 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
           <button
             type="button"
             className="icon-btn"
-            title="외부 브라우저로 열기"
+            title={t("외부 브라우저로 열기", "Open in external browser")}
             onClick={() => window.open(currentUrl, "_blank", "noopener,noreferrer")}
           >
             <ExternalLink size={13} />
@@ -157,16 +159,24 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
             key={`${currentUrl}#${reloadNonce}`}
             ref={iframeRef}
             src={currentUrl}
-            title="Bridge 브라우저 미리보기"
+            title={t("Bridge 브라우저 미리보기", "Bridge browser preview")}
             className="browser-iframe"
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
           />
         ) : (
           <div className="browser-empty">
             <Globe size={22} style={{ color: "var(--text-muted)", opacity: 0.6 }} />
-            <div style={{ fontWeight: 600 }}>내장 브라우저 미리보기</div>
+            <div style={{ fontWeight: 600 }}>{t("내장 브라우저 미리보기", "Built-in browser preview")}</div>
             <div style={{ color: "var(--text-muted)", fontSize: 12, textAlign: "center", maxWidth: 260 }}>
-              상단에 <code>localhost:3000</code> 등 주소를 입력하거나 위 프리셋을 눌러 앱과 문서를 바로 확인하세요.
+              {lang === "en" ? (
+                <>
+                  Enter an address like <code>localhost:3000</code> above or click a preset to preview apps and docs.
+                </>
+              ) : (
+                <>
+                  상단에 <code>localhost:3000</code> 등 주소를 입력하거나 위 프리셋을 눌러 앱과 문서를 바로 확인하세요.
+                </>
+              )}
             </div>
           </div>
         )}

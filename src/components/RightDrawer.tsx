@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { type Lang, tr, useI18n } from "../i18n";
 import { BrowserPane } from "./BrowserPane";
 import { DocumentPreview, type InlineArtifactPayload, type PreviewFileData } from "./DocumentPreview";
 import type {
@@ -47,7 +48,16 @@ function shortProvider(p: Provider): string {
   return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
 }
 
-function formatKoreanTokens(n: number): string {
+function formatTokens(n: number, lang: Lang): string {
+  if (lang === "en") {
+    if (n >= 1_000_000) {
+      return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    }
+    if (n >= 1_000) {
+      return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+    }
+    return String(n);
+  }
   if (n >= 10_000) {
     const man = n / 10_000;
     return man >= 100 ? `${Math.round(man)}만` : `${man.toFixed(1).replace(/\.0$/, "")}만`;
@@ -58,7 +68,7 @@ function formatKoreanTokens(n: number): string {
   return String(n);
 }
 
-function formatRelativeKoreanDate(iso: string | null | undefined): string {
+function formatRelativeDate(iso: string | null | undefined, lang: Lang): string {
   if (!iso) return "";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
@@ -66,12 +76,36 @@ function formatRelativeKoreanDate(iso: string | null | undefined): string {
   const days = Math.floor(diffMs / 86_400_000);
   if (days <= 0) {
     const hours = Math.floor(diffMs / 3_600_000);
-    if (hours <= 0) return "방금 전";
-    return `${hours}시간 전`;
+    if (hours <= 0) return tr("방금 전", "just now", lang);
+    return tr(`${hours}시간 전`, `${hours}h ago`, lang);
   }
-  if (days === 1) return "어제";
-  if (days === 2) return "그저께";
-  return `${days}일 전`;
+  if (days === 1) return tr("어제", "yesterday", lang);
+  if (days === 2) return tr("그저께", "2 days ago", lang);
+  return tr(`${days}일 전`, `${days} days ago`, lang);
+}
+
+const SEGMENT_EN_LABELS: Record<string, string> = {
+  messages: "Messages",
+  mcp_tools: "MCP tools",
+  system_tools: "System tools",
+  memory: "Memory & instructions",
+  system_prompt: "System prompt",
+  cache_read: "Cached context",
+  fresh_input: "Fresh input",
+  free: "Free space",
+};
+
+function formatSegmentLabel(key: string, label: string, lang: Lang): string {
+  if (lang !== "en") return label;
+  return SEGMENT_EN_LABELS[key] || label;
+}
+
+function formatRuleLabel(label: string, lang: Lang): string {
+  if (lang !== "en") return label;
+  return label
+    .replace(/^전역\s+/, "Global ")
+    .replace(/^프로젝트\s+/, "Project ")
+    .replace(/^도구 매뉴얼\s+/, "Tool guide ");
 }
 
 function fileIcon(filePath: string) {
@@ -148,6 +182,7 @@ export function RightDrawer({
   onClose,
   mobileVisible = true,
 }: RightDrawerProps) {
+  const { lang, t } = useI18n();
   const asideRef = useRef<HTMLElement | null>(null);
   const edgeDragRef = useRef<{
     startX: number;
@@ -321,14 +356,24 @@ export function RightDrawer({
         importSchedules: true,
       });
       const parts = [
-        res.importedProjects.length > 0 ? `프로젝트 ${res.importedProjects.length}개` : "",
-        res.updatedExtras.length > 0 ? `연결 폴더 ${res.updatedExtras.length}건` : "",
-        res.importedSchedules.length > 0 ? `예약 작업 ${res.importedSchedules.length}개` : "",
+        res.importedProjects.length > 0
+          ? t(`프로젝트 ${res.importedProjects.length}개`, `${res.importedProjects.length} projects`)
+          : "",
+        res.updatedExtras.length > 0
+          ? t(`연결 폴더 ${res.updatedExtras.length}건`, `${res.updatedExtras.length} linked folders`)
+          : "",
+        res.importedSchedules.length > 0
+          ? t(`예약 작업 ${res.importedSchedules.length}개`, `${res.importedSchedules.length} schedules`)
+          : "",
       ].filter(Boolean);
-      setImportMsg(parts.length > 0 ? `가져오기 완료: ${parts.join(", ")}` : "이미 모든 Claude Code 항목이 반영되어 있습니다.");
+      setImportMsg(
+        parts.length > 0
+          ? t(`가져오기 완료: ${parts.join(", ")}`, `Import complete: ${parts.join(", ")}`)
+          : t("이미 모든 Claude Code 항목이 반영되어 있습니다.", "All Claude Code items are already imported.")
+      );
       loadWorkspaceAndArtifacts();
     } catch (ex) {
-      setImportMsg(ex instanceof Error ? ex.message : "가져오기 실패");
+      setImportMsg(ex instanceof Error ? ex.message : t("가져오기 실패", "Import failed"));
     } finally {
       setImporting(false);
     }
@@ -369,7 +414,7 @@ export function RightDrawer({
         setSelectedFile({
           path: cleaned,
           kind: "text",
-          content: ex instanceof Error ? ex.message : "파일을 불러오지 못했습니다.",
+          content: ex instanceof Error ? ex.message : tr("파일을 불러오지 못했습니다.", "Failed to load file."),
         });
       } finally {
         setFileLoading(false);
@@ -487,10 +532,15 @@ export function RightDrawer({
     setForkMsg("");
     try {
       await onForkClaude(claudeRole, sid.trim());
-      setForkMsg(`복제 예약 완료(${sid.slice(0, 8)}): 다음 Claude 턴에 원본 손상 없이 복제됩니다.`);
+      setForkMsg(
+        t(
+          `복제 예약 완료(${sid.slice(0, 8)}): 다음 Claude 턴에 원본 손상 없이 복제됩니다.`,
+          `Fork queued (${sid.slice(0, 8)}): will fork without modifying the original on the next Claude turn.`
+        )
+      );
       setForkSid("");
     } catch (ex) {
-      setForkMsg(ex instanceof Error ? ex.message : "포크 예약 실패");
+      setForkMsg(ex instanceof Error ? ex.message : t("포크 예약 실패", "Failed to queue fork"));
     }
   };
 
@@ -577,20 +627,20 @@ export function RightDrawer({
       <div
         className="drawer-resizer"
         onMouseDown={startResize}
-        title="드래그해서 너비 조절"
+        title={t("드래그해서 너비 조절", "Drag to resize")}
         role="separator"
         aria-orientation="vertical"
       />
       <div className="drawer-header">
         <div className="drawer-underline-tabs" role="tablist">
           <button type="button" role="tab" aria-selected={tab === "files"} className={tab === "files" ? "active" : ""} onClick={() => setTab("files")}>
-            문서
+            {t("문서", "Files")}
           </button>
           <button type="button" role="tab" aria-selected={tab === "browser"} className={tab === "browser" ? "active" : ""} onClick={() => setTab("browser")}>
-            브라우저
+            {t("브라우저", "Browser")}
           </button>
           <button type="button" role="tab" aria-selected={tab === "terminal"} className={tab === "terminal" ? "active" : ""} onClick={() => setTab("terminal")}>
-            터미널
+            {t("터미널", "Terminal")}
           </button>
           <button
             type="button"
@@ -614,15 +664,15 @@ export function RightDrawer({
               onRefreshEnv();
             }}
           >
-            환경
+            {t("환경", "Env")}
           </button>
           <button type="button" role="tab" aria-selected={tab === "session"} className={tab === "session" ? "active" : ""} onClick={() => setTab("session")}>
-            세션
+            {t("세션", "Session")}
           </button>
         </div>
         <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
           {tab === "diff" && (
-            <button type="button" className="icon-btn" title="Diff 새로고침" onClick={onRefreshGit}>
+            <button type="button" className="icon-btn" title={t("Diff 새로고침", "Refresh diff")} onClick={onRefreshGit}>
               <RefreshCw size={13} />
             </button>
           )}
@@ -630,7 +680,7 @@ export function RightDrawer({
             <button
               type="button"
               className="icon-btn"
-              title="환경과 컨텍스트 새로고침"
+              title={t("환경과 컨텍스트 새로고침", "Refresh environment & context")}
               onClick={() => {
                 onRefreshEnv();
                 loadContext();
@@ -643,12 +693,12 @@ export function RightDrawer({
           <button
             type="button"
             className="icon-btn desktop-only-btn"
-            title={expanded ? "원래 너비로" : "넓게 보기"}
+            title={expanded ? t("원래 너비로", "Restore width") : t("넓게 보기", "Expand drawer")}
             onClick={toggleExpand}
           >
             {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
           </button>
-          <button type="button" className="icon-btn" title="닫기 (Cmd+D)" onClick={onClose}>
+          <button type="button" className="icon-btn" title={t("닫기 (Cmd+D)", "Close (Cmd+D)")} onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -698,7 +748,10 @@ export function RightDrawer({
                 <input
                   type="text"
                   className="inline-input"
-                  placeholder="파일 검색 또는 절대경로 입력 (예: README.md, ~/...)"
+                  placeholder={t(
+                    "파일 검색 또는 절대경로 입력 (예: README.md, ~/...)",
+                    "Search files or enter absolute path (e.g. README.md, ~/...)"
+                  )}
                   value={fileQuery}
                   onChange={(e) => setFileQuery(e.target.value)}
                 />
@@ -720,7 +773,10 @@ export function RightDrawer({
                 ))}
                 {sortedProjectFiles.length === 0 && (
                   <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                    일치하는 파일이 없습니다. 절대경로(`/Users/...`) 입력 후 Enter로도 바로 열 수 있습니다.
+                    {t(
+                      "일치하는 파일이 없습니다. 절대경로(`/Users/...`) 입력 후 Enter로도 바로 열 수 있습니다.",
+                      "No matching files. You can also enter an absolute path (`/Users/...`) and press Enter."
+                    )}
                   </div>
                 )}
               </div>
@@ -739,7 +795,7 @@ export function RightDrawer({
         {tab === "terminal" && (
           <Suspense
             fallback={
-              <div className="doc-preview-empty">터미널 모듈을 불러오는 중...</div>
+              <div className="doc-preview-empty">{t("터미널 모듈을 불러오는 중...", "Loading terminal module...")}</div>
             }
           >
             <LazyTerminalPane
@@ -754,13 +810,13 @@ export function RightDrawer({
         {tab === "diff" && (
           <>
             <div className="drawer-section">
-              <h3>저장소 상태</h3>
+              <h3>{t("저장소 상태", "Repository status")}</h3>
               <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                 <GitBranch size={14} />
-                <span>{git?.isGit ? git.branch : "git 저장소 아님"}</span>
+                <span>{git?.isGit ? git.branch : t("git 저장소 아님", "Not a git repository")}</span>
                 {git?.isGit && (
                   <span style={{ color: "var(--text-muted)" }}>
-                    (변경 {git.changedFiles.length}개)
+                    ({t(`변경 ${git.changedFiles.length}개`, `${git.changedFiles.length} changed`)})
                   </span>
                 )}
               </div>
@@ -771,7 +827,7 @@ export function RightDrawer({
 
             {git?.isGit && git.changedFiles.length > 0 && (
               <div className="drawer-section">
-                <h3>변경 파일 (클릭해 미리보기)</h3>
+                <h3>{t("변경 파일 (클릭해 미리보기)", "Changed files (click to preview)")}</h3>
                 <div className="fork-list">
                   {git.changedFiles.map((line) => {
                     const filePath = line.replace(/^[A-Z? ]{2,3}\s+/, "").trim();
@@ -829,14 +885,19 @@ export function RightDrawer({
                           style={{ marginLeft: 0, marginTop: 6 }}
                           onClick={() => setShowFullDiff(true)}
                         >
-                          나머지 {allLines.length - MAX_DIFF_LINES}줄 더 보기
+                          {t(
+                            `나머지 ${allLines.length - MAX_DIFF_LINES}줄 더 보기`,
+                            `Show ${allLines.length - MAX_DIFF_LINES} more lines`
+                          )}
                         </button>
                       )}
                     </>
                   );
                 })()
               ) : (
-                <div style={{ color: "var(--text-muted)" }}>작업 트리에 변경 사항이 없습니다.</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  {t("작업 트리에 변경 사항이 없습니다.", "No changes in working tree.")}
+                </div>
               )}
             </div>
           </>
@@ -848,8 +909,10 @@ export function RightDrawer({
               <div className="drawer-section ws-panel">
                 <div className="ctx-panel-head">
                   <h3 style={{ margin: 0 }}>
-                    하위 에이전트 (실행 중 {subagents.filter((s) => s.status === "running").length} / 전체{" "}
-                    {subagents.length})
+                    {t(
+                      `하위 에이전트 (실행 중 ${subagents.filter((s) => s.status === "running").length} / 전체 ${subagents.length})`,
+                      `Subagents (${subagents.filter((s) => s.status === "running").length} running / ${subagents.length} total)`
+                    )}
                   </h3>
                 </div>
                 <div className="subagent-panel-list">
@@ -873,7 +936,11 @@ export function RightDrawer({
                           />
                           <span className="subagent-panel-role">{sa.role}</span>
                           <span className={`subagent-panel-badge ${sa.status}`}>
-                            {sa.status === "running" ? "실행 중" : sa.status === "error" ? "오류" : "완료"}
+                            {sa.status === "running"
+                              ? t("실행 중", "Running")
+                              : sa.status === "error"
+                                ? t("오류", "Error")
+                                : t("완료", "Done")}
                           </span>
                         </button>
                         <div className="subagent-panel-task">{sa.task}</div>
@@ -887,15 +954,15 @@ export function RightDrawer({
 
             <div className="drawer-section ws-panel">
               <div className="ctx-panel-head">
-                <h3 style={{ margin: 0 }}>환경</h3>
+                <h3 style={{ margin: 0 }}>{t("환경", "Environment")}</h3>
                 <button
                   type="button"
                   className="mini-btn"
                   onClick={() => setAddingDir((v) => !v)}
-                  title="Claude --add-dir로 추가 폴더 연결"
+                  title={t("Claude --add-dir로 추가 폴더 연결", "Link additional folder via Claude --add-dir")}
                 >
                   <Plus size={11} />
-                  <span>폴더 추가</span>
+                  <span>{t("폴더 추가", "Add folder")}</span>
                 </button>
               </div>
 
@@ -919,7 +986,7 @@ export function RightDrawer({
                     <button
                       type="button"
                       className="icon-btn ws-rm-btn"
-                      title="연결 해제"
+                      title={t("연결 해제", "Unlink")}
                       onClick={() => void handleRemoveExtraDir(dir)}
                     >
                       <X size={11} />
@@ -940,13 +1007,16 @@ export function RightDrawer({
                     type="text"
                     className="inline-input"
                     style={{ marginBottom: 0 }}
-                    placeholder="연결할 폴더 경로 (예: ~/Desktop/Projects/...)"
+                    placeholder={t(
+                      "연결할 폴더 경로 (예: ~/Desktop/Projects/...)",
+                      "Folder path to link (e.g. ~/Desktop/Projects/...)"
+                    )}
                     value={newDirInput}
                     onChange={(e) => setNewDirInput(e.target.value)}
                     autoFocus
                   />
                   <button type="submit" className="mini-btn" disabled={!newDirInput.trim()}>
-                    연결
+                    {t("연결", "Link")}
                   </button>
                 </form>
               )}
@@ -954,7 +1024,7 @@ export function RightDrawer({
               <div className="ws-item-row">
                 <span className="ws-item-left">
                   <FileText size={13} style={{ color: "var(--text-muted)" }} />
-                  <span>지침 (CLAUDE.md)</span>
+                  <span>{t("지침 (CLAUDE.md)", "Instructions (CLAUDE.md)")}</span>
                 </span>
                 <div style={{ display: "flex", gap: 4 }}>
                   {workspace?.claudeMdExists && (
@@ -963,7 +1033,7 @@ export function RightDrawer({
                       className="mini-btn"
                       onClick={() => void openFilePreview(workspace.claudeMdPath)}
                     >
-                      보기
+                      {t("보기", "View")}
                     </button>
                   )}
                   <button
@@ -974,7 +1044,7 @@ export function RightDrawer({
                       setInstrDraft(workspace?.claudeMdContent || "");
                     }}
                   >
-                    {workspace?.claudeMdExists ? "편집" : "추가"}
+                    {workspace?.claudeMdExists ? t("편집", "Edit") : t("추가", "Add")}
                   </button>
                 </div>
               </div>
@@ -982,7 +1052,7 @@ export function RightDrawer({
               <div className="ws-item-row">
                 <span className="ws-item-left">
                   <FileCode2 size={13} style={{ color: "var(--text-muted)" }} />
-                  <span>추가 시스템 지침</span>
+                  <span>{t("추가 시스템 지침", "Extra system instructions")}</span>
                 </span>
                 <button
                   type="button"
@@ -992,7 +1062,7 @@ export function RightDrawer({
                     setInstrDraft(workspace?.instructions || "");
                   }}
                 >
-                  {workspace?.instructions ? "편집" : "추가"}
+                  {workspace?.instructions ? t("편집", "Edit") : t("추가", "Add")}
                 </button>
               </div>
 
@@ -1001,18 +1071,24 @@ export function RightDrawer({
                   <div className="ws-editor-label">
                     {editingInstr === "claude_md"
                       ? `CLAUDE.md (${workspace?.claudeMdPath})`
-                      : "프로젝트 추가 시스템 지침 (--append-system-prompt)"}
+                      : t(
+                          "프로젝트 추가 시스템 지침 (--append-system-prompt)",
+                          "Project extra system instructions (--append-system-prompt)"
+                        )}
                   </div>
                   <textarea
                     className="ws-textarea"
                     rows={6}
                     value={instrDraft}
                     onChange={(e) => setInstrDraft(e.target.value)}
-                    placeholder="이 프로젝트에서 에이전트가 항상 따를 지침을 입력하세요."
+                    placeholder={t(
+                      "이 프로젝트에서 에이전트가 항상 따를 지침을 입력하세요.",
+                      "Enter instructions that the agent should always follow in this project."
+                    )}
                   />
                   <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginTop: 6 }}>
                     <button type="button" className="mini-btn" onClick={() => setEditingInstr(null)}>
-                      취소
+                      {t("취소", "Cancel")}
                     </button>
                     <button
                       type="button"
@@ -1021,7 +1097,7 @@ export function RightDrawer({
                       disabled={instrSaving}
                       onClick={() => void handleSaveInstructions()}
                     >
-                      {instrSaving ? "저장 중..." : "저장"}
+                      {instrSaving ? t("저장 중...", "Saving...") : t("저장", "Save")}
                     </button>
                   </div>
                 </div>
@@ -1035,10 +1111,10 @@ export function RightDrawer({
               >
                 <span className="ws-item-left">
                   <Brain size={13} style={{ color: "var(--text-muted)" }} />
-                  <span>메모리</span>
+                  <span>{t("메모리", "Memory")}</span>
                 </span>
                 <span className="ws-item-left" style={{ color: "var(--text-muted)" }}>
-                  <span>{workspace?.memoryFiles.length ?? 0}개</span>
+                  <span>{t(`${workspace?.memoryFiles.length ?? 0}개`, `${workspace?.memoryFiles.length ?? 0}`)}</span>
                   {memoriesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 </span>
               </button>
@@ -1058,7 +1134,9 @@ export function RightDrawer({
                     </button>
                   ))}
                   {(workspace?.memoryFiles.length ?? 0) === 0 && (
-                    <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>저장된 메모리 파일이 없습니다.</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+                      {t("저장된 메모리 파일이 없습니다.", "No saved memory files.")}
+                    </div>
                   )}
                 </div>
               )}
@@ -1066,7 +1144,7 @@ export function RightDrawer({
 
             <div className="drawer-section ctx-panel">
               <div className="ctx-panel-head">
-                <h3 style={{ margin: 0 }}>컨텍스트</h3>
+                <h3 style={{ margin: 0 }}>{t("컨텍스트", "Context")}</h3>
                 {onCompactSession && ctxReport && ctxReport.contextUsed > 0 && (
                   <button
                     type="button"
@@ -1082,23 +1160,27 @@ export function RightDrawer({
                       }
                     }}
                   >
-                    {compacting ? "압축 중..." : "지금 압축"}
+                    {compacting ? t("압축 중...", "Compacting...") : t("지금 압축", "Compact now")}
                   </button>
                 )}
               </div>
 
               {ctxLoading && !ctxReport ? (
-                <div style={{ color: "var(--text-muted)", fontSize: 12 }}>컨텍스트 사용량을 계산하는 중...</div>
+                <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                  {t("컨텍스트 사용량을 계산하는 중...", "Calculating context usage...")}
+                </div>
               ) : ctxReport ? (
                 <>
                   <div className="ctx-headline">
-                    <span className="ctx-pct">{Math.round(ctxReport.usedPercent)}% 사용됨</span>
+                    <span className="ctx-pct">
+                      {t(`${Math.round(ctxReport.usedPercent)}% 사용됨`, `${Math.round(ctxReport.usedPercent)}% used`)}
+                    </span>
                     <span className="ctx-ratio">
-                      {formatKoreanTokens(ctxReport.contextUsed)} / {formatKoreanTokens(ctxReport.contextSize)}
+                      {formatTokens(ctxReport.contextUsed, lang)} / {formatTokens(ctxReport.contextSize, lang)}
                     </span>
                   </div>
 
-                  <div className="ctx-bar" title={`사용 ${ctxReport.usedPercent}%`}>
+                  <div className="ctx-bar" title={t(`사용 ${ctxReport.usedPercent}%`, `Used ${ctxReport.usedPercent}%`)}>
                     {ctxReport.segments
                       .filter((s) => s.key !== "free" && s.percent > 0)
                       .map((seg) => (
@@ -1109,24 +1191,30 @@ export function RightDrawer({
                             width: `${Math.max(0.6, Math.min(100, seg.percent))}%`,
                             backgroundColor: seg.color,
                           }}
-                          title={`${seg.label}: ${formatKoreanTokens(seg.tokens)} (${seg.percent}%)`}
+                          title={`${formatSegmentLabel(seg.key, seg.label, lang)}: ${formatTokens(seg.tokens, lang)} (${seg.percent}%)`}
                         />
                       ))}
                     {ctxReport.autocompactPct != null && (
                       <div
                         className="ctx-bar-threshold"
                         style={{ left: `${ctxReport.autocompactPct}%` }}
-                        title={`자동 압축 기준 ${ctxReport.autocompactPct}% (${formatKoreanTokens(ctxReport.autocompactTokens || 0)})`}
+                        title={t(
+                          `자동 압축 기준 ${ctxReport.autocompactPct}% (${formatTokens(ctxReport.autocompactTokens || 0, lang)})`,
+                          `Auto-compact threshold ${ctxReport.autocompactPct}% (${formatTokens(ctxReport.autocompactTokens || 0, lang)})`
+                        )}
                       />
                     )}
                   </div>
 
                   <div className="ctx-threshold-row">
-                    <span>자동 압축 기준</span>
+                    <span>{t("자동 압축 기준", "Auto-compact threshold")}</span>
                     <span style={{ color: "var(--text-primary)" }}>
                       {ctxReport.autocompactPct != null
-                        ? `${ctxReport.autocompactPct}% (${formatKoreanTokens(ctxReport.autocompactTokens || 0)} 고정)`
-                        : "기본 (자동)"}
+                        ? t(
+                            `${ctxReport.autocompactPct}% (${formatTokens(ctxReport.autocompactTokens || 0, lang)} 고정)`,
+                            `${ctxReport.autocompactPct}% (${formatTokens(ctxReport.autocompactTokens || 0, lang)} fixed)`
+                          )
+                        : t("기본 (자동)", "Default (auto)")}
                     </span>
                   </div>
 
@@ -1136,12 +1224,12 @@ export function RightDrawer({
                         <span className="ctx-row-left">
                           <span className="ctx-dot" style={{ backgroundColor: seg.color }} />
                           <span>
-                            {seg.label}
-                            {seg.count != null && seg.count > 0 ? ` (${seg.count}개)` : ""}
+                            {formatSegmentLabel(seg.key, seg.label, lang)}
+                            {seg.count != null && seg.count > 0 ? t(` (${seg.count}개)`, ` (${seg.count})`) : ""}
                           </span>
                         </span>
                         <span className="ctx-row-right">
-                          <span className="ctx-tok">{formatKoreanTokens(seg.tokens)}</span>
+                          <span className="ctx-tok">{formatTokens(seg.tokens, lang)}</span>
                           <span className="ctx-row-pct">{seg.percent.toFixed(1)}%</span>
                         </span>
                       </div>
@@ -1150,36 +1238,46 @@ export function RightDrawer({
 
                   {(ctxReport.deferredMcpCount != null && ctxReport.deferredMcpCount > 0) && (
                     <div className="ctx-meta-row">
-                      <span>MCP 도구 (지연 로드)</span>
-                      <span>{ctxReport.deferredMcpCount}개</span>
+                      <span>{t("MCP 도구 (지연 로드)", "MCP tools (deferred)")}</span>
+                      <span>{t(`${ctxReport.deferredMcpCount}개`, `${ctxReport.deferredMcpCount}`)}</span>
                     </div>
                   )}
 
                   {ctxReport.lastCompactedAt && (
                     <div className="ctx-meta-note">
-                      {formatRelativeKoreanDate(ctxReport.lastCompactedAt)} 압축됨
+                      {t(
+                        `${formatRelativeDate(ctxReport.lastCompactedAt, lang)} 압축됨`,
+                        `Compacted ${formatRelativeDate(ctxReport.lastCompactedAt, lang)}`
+                      )}
                       {ctxReport.lastCompactPreTokens && ctxReport.lastCompactPostTokens
-                        ? ` (${formatKoreanTokens(ctxReport.lastCompactPreTokens)} -> ${formatKoreanTokens(ctxReport.lastCompactPostTokens)})`
+                        ? ` (${formatTokens(ctxReport.lastCompactPreTokens, lang)} -> ${formatTokens(ctxReport.lastCompactPostTokens, lang)})`
                         : ""}
                     </div>
                   )}
 
                   {ctxReport.source === "claude_jsonl" && (
                     <div className="ctx-meta-note">
-                      총 사용량은 API 실측이며, 항목별 비중은 마지막 요청 스키마 기준 추정입니다.
+                      {t(
+                        "총 사용량은 API 실측이며, 항목별 비중은 마지막 요청 스키마 기준 추정입니다.",
+                        "Total usage is measured from the API; per-item shares are estimated from the last request schema."
+                      )}
                     </div>
                   )}
                 </>
               ) : (
                 <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                  아직 이 세션의 토큰 사용 기록이 없습니다.
+                  {t("아직 이 세션의 토큰 사용 기록이 없습니다.", "No token usage recorded for this session yet.")}
                 </div>
               )}
             </div>
 
             {(() => {
               if (!env) {
-                return <div className="drawer-section env-loading-note">환경 정보를 불러오는 중입니다.</div>;
+                return (
+                  <div className="drawer-section env-loading-note">
+                    {t("환경 정보를 불러오는 중입니다.", "Loading environment details...")}
+                  </div>
+                );
               }
               const isClaudePrimary = thread.primary_provider === "claude";
               const primaryConnectors: Array<{ name: string; status: string; ok: boolean; meta?: string }> =
@@ -1187,18 +1285,18 @@ export function RightDrawer({
                   ? env.claude.runtimeMeta && env.claude.runtimeMeta.mcpServers.length > 0
                     ? env.claude.runtimeMeta.mcpServers.map((m) => ({
                         name: m.name,
-                        status: m.status === "connected" ? "연결됨" : m.status,
+                        status: m.status === "connected" ? t("연결됨", "Connected") : m.status,
                         ok: m.status === "connected",
                       }))
                     : env.claude.mcpConfigured.map((m) => ({
                         name: m.name,
-                        status: m.enabled ? "활성" : "비활성",
+                        status: m.enabled ? t("활성", "Active") : t("비활성", "Inactive"),
                         ok: m.enabled,
                         meta: m.scope,
                       }))
                   : env.agy.mcpConfigured.map((m) => ({
                       name: m.name,
-                      status: m.enabled ? "활성" : "비활성",
+                      status: m.enabled ? t("활성", "Active") : t("비활성", "Inactive"),
                       ok: m.enabled,
                       meta: m.transport,
                     }));
@@ -1212,7 +1310,10 @@ export function RightDrawer({
                     <div className="drawer-section ws-panel">
                       <div className="ctx-panel-head">
                         <h3 style={{ margin: 0 }}>
-                          커넥터 ({isClaudePrimary ? "Claude" : "Neon"} {primaryConnectors.length}개)
+                          {t(
+                            `커넥터 (${isClaudePrimary ? "Claude" : "Neon"} ${primaryConnectors.length}개)`,
+                            `Connectors (${isClaudePrimary ? "Claude" : "Neon"}: ${primaryConnectors.length})`
+                          )}
                         </h3>
                       </div>
                       <div className="env-clean-list">
@@ -1232,7 +1333,9 @@ export function RightDrawer({
                           className="env-more-btn"
                           onClick={() => setConnectorsExpanded((v) => !v)}
                         >
-                          {connectorsExpanded ? "접기" : `더 보기 (${primaryConnectors.length - 6}개)`}
+                          {connectorsExpanded
+                            ? t("접기", "Show less")
+                            : t(`더 보기 (${primaryConnectors.length - 6}개)`, `Show more (${primaryConnectors.length - 6})`)}
                         </button>
                       )}
                     </div>
@@ -1241,7 +1344,9 @@ export function RightDrawer({
                   {artifacts.length > 0 && (
                     <div className="drawer-section ws-panel">
                       <div className="ctx-panel-head">
-                        <h3 style={{ margin: 0 }}>결과물 ({artifacts.length}개)</h3>
+                        <h3 style={{ margin: 0 }}>
+                          {t(`결과물 (${artifacts.length}개)`, `Artifacts (${artifacts.length})`)}
+                        </h3>
                       </div>
                       <div className="env-clean-list">
                         {artifacts.slice(0, 12).map((a) => (
@@ -1271,54 +1376,59 @@ export function RightDrawer({
                       onClick={() => setRulesOpen((v) => !v)}
                     >
                       <span>
-                        규칙과 스킬 (Claude {env.claude.skillsCount}, Neon {env.agy.skillsCount})
+                        {t(
+                          `규칙과 스킬 (Claude ${env.claude.skillsCount}, Neon ${env.agy.skillsCount})`,
+                          `Rules & Skills (Claude ${env.claude.skillsCount}, Neon ${env.agy.skillsCount})`
+                        )}
                       </span>
                       {rulesOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     </button>
                     {rulesOpen && (
                       <div className="env-accordion-body">
-                        <div className="env-sub-label">Claude 규칙과 메모리</div>
+                        <div className="env-sub-label">{t("Claude 규칙과 메모리", "Claude rules & memory")}</div>
                         {env.claude.rules.map((r) => (
                           <div key={r.path} className="env-clean-row compact">
-                            <span className="env-clean-name">{r.label}</span>
+                            <span className="env-clean-name">{formatRuleLabel(r.label, lang)}</span>
                             <span className={`env-clean-state ${r.exists && r.bytes > 0 ? "ok" : ""}`}>
-                              {r.exists && r.bytes > 0 ? `${r.bytes} B` : "없음"}
+                              {r.exists && r.bytes > 0 ? `${r.bytes} B` : t("없음", "Missing")}
                             </span>
                           </div>
                         ))}
                         <div className="env-clean-row compact">
-                          <span className="env-clean-name">프로젝트 MEMORY.md</span>
+                          <span className="env-clean-name">{t("프로젝트 MEMORY.md", "Project MEMORY.md")}</span>
                           <span className={`env-clean-state ${env.claude.memoryExists ? "ok" : ""}`}>
-                            {env.claude.memoryExists ? `파일 ${env.claude.memoryFileCount}개` : "없음"}
+                            {env.claude.memoryExists
+                              ? t(`파일 ${env.claude.memoryFileCount}개`, `${env.claude.memoryFileCount} files`)
+                              : t("없음", "Missing")}
                           </span>
                         </div>
 
-                        <div className="env-sub-label">Antigravity 규칙과 보호</div>
+                        <div className="env-sub-label">{t("Antigravity 규칙과 보호", "Antigravity rules & guards")}</div>
                         {env.agy.rules.map((r) => (
                           <div key={r.path} className="env-clean-row compact">
-                            <span className="env-clean-name">{r.label}</span>
+                            <span className="env-clean-name">{formatRuleLabel(r.label, lang)}</span>
                             <span className={`env-clean-state ${r.exists && r.bytes > 0 ? "ok" : ""}`}>
-                              {r.exists && r.bytes > 0 ? `${r.bytes} B` : "비어 있음"}
+                              {r.exists && r.bytes > 0 ? `${r.bytes} B` : t("비어 있음", "Empty")}
                             </span>
                           </div>
                         ))}
                         <div className="env-clean-row compact">
-                          <span className="env-clean-name">Notion/Figma 쓰기 ask 보호</span>
+                          <span className="env-clean-name">{t("Notion/Figma 쓰기 ask 보호", "Notion/Figma write ask guard")}</span>
                           <span className={`env-clean-state ${env.agy.askRuleCount > 0 ? "ok" : ""}`}>
-                            {env.agy.askRuleCount}개 적용
+                            {t(`${env.agy.askRuleCount}개 적용`, `${env.agy.askRuleCount} active`)}
                           </span>
                         </div>
 
                         <div className="env-sub-label">
                           {isClaudePrimary
-                            ? `Antigravity MCP (${env.agy.mcpConfigured.length}개)`
-                            : `Claude 설정 MCP (${env.claude.mcpConfigured.length}개)`}
+                            ? t(`Antigravity MCP (${env.agy.mcpConfigured.length}개)`, `Antigravity MCP (${env.agy.mcpConfigured.length})`)
+                            : t(`Claude 설정 MCP (${env.claude.mcpConfigured.length}개)`, `Claude configured MCP (${env.claude.mcpConfigured.length})`)}
                         </div>
                         {(isClaudePrimary ? env.agy.mcpConfigured : env.claude.mcpConfigured).map((m) => (
                           <div key={m.name} className="env-clean-row compact">
                             <span className="env-clean-name">{m.name}</span>
                             <span className={`env-clean-state ${m.enabled ? "ok" : ""}`}>
-                              {m.enabled ? "활성" : "비활성"}
+                              {m.enabled ? t("활성", "Active") : t("비활성", "Inactive")}
                             </span>
                           </div>
                         ))}
@@ -1333,15 +1443,21 @@ export function RightDrawer({
                       aria-expanded={importOpen}
                       onClick={() => setImportOpen((v) => !v)}
                     >
-                      <span>Claude Code 프로젝트 이식</span>
+                      <span>{t("Claude Code 프로젝트 이식", "Import from Claude Code")}</span>
                       {importOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     </button>
                     {importOpen && (
                       <div className="env-accordion-body">
                         <div className="ctx-meta-note" style={{ marginTop: 0, marginBottom: 8 }}>
                           {importPreview
-                            ? `프리셋 ${importPreview.presets.length}개, 연결 폴더 프로젝트 ${Object.keys(importPreview.extraFoldersByCwd).length}개, 예약 작업 ${importPreview.scheduledTasks.length}개 발견됨`
-                            : "로컬 Claude Code 프리셋, 연결 폴더, 예약 작업을 Bridge로 한 번에 가져옵니다."}
+                            ? t(
+                                `프리셋 ${importPreview.presets.length}개, 연결 폴더 프로젝트 ${Object.keys(importPreview.extraFoldersByCwd).length}개, 예약 작업 ${importPreview.scheduledTasks.length}개 발견됨`,
+                                `Found ${importPreview.presets.length} presets, ${Object.keys(importPreview.extraFoldersByCwd).length} linked-folder projects, and ${importPreview.scheduledTasks.length} scheduled tasks`
+                              )
+                            : t(
+                                "로컬 Claude Code 프리셋, 연결 폴더, 예약 작업을 Bridge로 한 번에 가져옵니다.",
+                                "Import local Claude Code presets, linked folders, and scheduled tasks into Bridge at once."
+                              )}
                         </div>
                         <button
                           type="button"
@@ -1350,7 +1466,13 @@ export function RightDrawer({
                           onClick={() => void (importPreview ? handleRunImport() : handlePreviewImport())}
                         >
                           <Download size={11} />
-                          <span>{importing ? "가져오는 중..." : importPreview ? "모두 가져오기" : "항목 스캔"}</span>
+                          <span>
+                            {importing
+                              ? t("가져오는 중...", "Importing...")
+                              : importPreview
+                                ? t("모두 가져오기", "Import all")
+                                : t("항목 스캔", "Scan items")}
+                          </span>
                         </button>
                         {importMsg && (
                           <div style={{ marginTop: 6, fontSize: 12, color: "var(--accent)" }}>{importMsg}</div>
@@ -1369,13 +1491,13 @@ export function RightDrawer({
             {onRenameThread && (
               <div className="drawer-section">
                 <div className="ctx-panel-head">
-                  <h3 style={{ margin: 0 }}>세션 이름</h3>
+                  <h3 style={{ margin: 0 }}>{t("세션 이름", "Session name")}</h3>
                   {onAutoTitleThread && (
                     <button
                       type="button"
                       className="mini-btn"
                       disabled={titleBusy}
-                      title="첫 대화를 보고 간결한 제목 자동 생성"
+                      title={t("첫 대화를 보고 간결한 제목 자동 생성", "Auto-generate a concise title from the first exchange")}
                       onClick={async () => {
                         setTitleBusy(true);
                         try {
@@ -1386,7 +1508,7 @@ export function RightDrawer({
                       }}
                     >
                       <Sparkles size={11} />
-                      <span>{titleBusy ? "생성 중..." : "자동 짓기"}</span>
+                      <span>{titleBusy ? t("생성 중...", "Generating...") : t("자동 짓기", "Auto title")}</span>
                     </button>
                   )}
                 </div>
@@ -1410,14 +1532,14 @@ export function RightDrawer({
                     style={{ marginBottom: 0 }}
                     value={titleDraft}
                     onChange={(e) => setTitleDraft(e.target.value)}
-                    placeholder="세션 이름 입력"
+                    placeholder={t("세션 이름 입력", "Enter session name")}
                   />
                   <button
                     type="submit"
                     className="mini-btn"
                     disabled={titleBusy || !titleDraft.trim() || titleDraft.trim() === thread.title}
                   >
-                    저장
+                    {t("저장", "Save")}
                   </button>
                 </form>
               </div>
@@ -1428,7 +1550,7 @@ export function RightDrawer({
                 <h3>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                     <Smartphone size={12} />
-                    모바일 원격 접속 (Tailscale 전용)
+                    {t("모바일 원격 접속 (Tailscale 전용)", "Mobile remote access (Tailscale only)")}
                   </span>
                 </h3>
                 <div className="sid-line">{health.remoteUrl}</div>
@@ -1448,14 +1570,14 @@ export function RightDrawer({
                   }}
                 >
                   {copiedRemote ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedRemote ? "주소 복사됨" : "모바일 주소 복사"}</span>
+                  <span>{copiedRemote ? t("주소 복사됨", "URL copied") : t("모바일 주소 복사", "Copy mobile URL")}</span>
                 </button>
               </div>
             )}
 
             {thread.worktree_branch && (
               <div className="drawer-section">
-                <h3>격리 Git Worktree</h3>
+                <h3>{t("격리 Git Worktree", "Isolated Git Worktree")}</h3>
                 <div className="sid-line">{thread.worktree_branch}</div>
                 <div style={{ fontSize: 11.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
                   {thread.worktree_path}
@@ -1464,9 +1586,9 @@ export function RightDrawer({
             )}
 
             <div className="drawer-section">
-              <h3>Claude 주 세션 권한 모드</h3>
+              <h3>{t("Claude 주 세션 권한 모드", "Claude primary permission mode")}</h3>
               <div className="env-row">
-                <span>권한 정책</span>
+                <span>{t("권한 정책", "Permission policy")}</span>
                 <select
                   className="ctrl-select"
                   value={thread.claude_perm_mode}
@@ -1474,49 +1596,51 @@ export function RightDrawer({
                     onUpdateThread({ claude_perm_mode: e.target.value as ClaudePermMode })
                   }
                 >
-                  <option value="auto">Auto (자동 검토, 추천)</option>
+                  <option value="auto">{t("Auto (자동 검토, 추천)", "Auto (smart review, recommended)")}</option>
                   <option value="acceptEdits">Accept Edits</option>
-                  <option value="plan">Plan (계획만)</option>
-                  <option value="dontAsk">DontAsk (읽기 위주)</option>
+                  <option value="plan">{t("Plan (계획만)", "Plan (plan only)")}</option>
+                  <option value="dontAsk">{t("DontAsk (읽기 위주)", "DontAsk (read-only focus)")}</option>
                 </select>
               </div>
             </div>
 
             <div className="drawer-section">
               <h3>
-                주 에이전트 ({shortProvider(thread.primary_provider)}, {thread.primary_model}
+                {t("주 에이전트", "Primary agent")} ({shortProvider(thread.primary_provider)}, {thread.primary_model}
                 {thread.primary_provider !== "agy" ? `, ${thread.primary_effort || "high"}` : ""})
               </h3>
-              <div className="sid-line">{thread.primary_sid || "(아직 시작되지 않음)"}</div>
+              <div className="sid-line">{thread.primary_sid || t("(아직 시작되지 않음)", "(Not started yet)")}</div>
               <button type="button" className="action-link" onClick={() => onResetSession("primary")}>
                 <RotateCcw size={12} />
-                <span>주 세션 초기화</span>
+                <span>{t("주 세션 초기화", "Reset primary session")}</span>
               </button>
             </div>
 
             {thread.mode === "pair" && (
               <div className="drawer-section">
                 <h3>
-                  검증 에이전트 ({shortProvider(thread.verifier_provider)}, {thread.verifier_model}
+                  {t("검증 에이전트", "Verifier agent")} ({shortProvider(thread.verifier_provider)}, {thread.verifier_model}
                   {thread.verifier_provider !== "agy" ? `, ${thread.verifier_effort || "medium"}` : ""})
                 </h3>
-                <div className="sid-line">{thread.verifier_sid || "(아직 시작되지 않음)"}</div>
+                <div className="sid-line">{thread.verifier_sid || t("(아직 시작되지 않음)", "(Not started yet)")}</div>
                 <button
                   type="button"
                   className="action-link"
                   onClick={() => onResetSession("verifier")}
                 >
                   <RotateCcw size={12} />
-                  <span>검증 세션 초기화</span>
+                  <span>{t("검증 세션 초기화", "Reset verifier session")}</span>
                 </button>
               </div>
             )}
 
             <div className="drawer-section">
-              <h3>기존 Claude.app 세션 1클릭 복제 (--fork-session)</h3>
+              <h3>{t("기존 Claude.app 세션 1클릭 복제 (--fork-session)", "1-click fork from Claude.app (--fork-session)")}</h3>
               <div style={{ color: "var(--text-muted)", marginBottom: 8, fontSize: 12 }}>
-                이 프로젝트의 최근 Claude 세션을 원본 손상 없이 복제해{" "}
-                {claudeRole === "verifier" ? "검증" : "주"} 세션으로 연결합니다.
+                {t(
+                  `이 프로젝트의 최근 Claude 세션을 원본 손상 없이 복제해 ${claudeRole === "verifier" ? "검증" : "주"} 세션으로 연결합니다.`,
+                  `Fork a recent Claude session from this project into the ${claudeRole === "verifier" ? "verifier" : "primary"} session without modifying the original.`
+                )}
               </div>
               {localSessions.length > 0 && (
                 <div className="fork-list">
@@ -1543,12 +1667,12 @@ export function RightDrawer({
                 <input
                   className="inline-input"
                   type="text"
-                  placeholder="또는 세션 UUID 직접 입력"
+                  placeholder={t("또는 세션 UUID 직접 입력", "Or enter a session UUID directly")}
                   value={forkSid}
                   onChange={(e) => setForkSid(e.target.value)}
                 />
                 <button type="submit" className="action-link" disabled={!forkSid.trim()}>
-                  UUID로 포크 예약
+                  {t("UUID로 포크 예약", "Queue fork by UUID")}
                 </button>
               </form>
               {forkMsg && (

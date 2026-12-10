@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { tr, useI18n, type Lang } from "../i18n";
 import type {
   EffortLevel,
   ModelOption,
@@ -96,35 +97,145 @@ const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string }> = [
   { id: "max", label: "Max" },
 ];
 
-const SLASH_COMMANDS: Array<{ cmd: string; desc: string; insert: string }> = [
-  { cmd: "/go", desc: "세션 바로 이동 (초성 검색, 실행 중 즉시 동작)", insert: "/go " },
-  { cmd: "/handoff", desc: "세션 클리어 전 메모리 정리 및 검색 서버 반영 (스킬)", insert: "/handoff" },
-  { cmd: "/compact", desc: "현재 세션 문맥 압축 (Claude / AGY 지원)", insert: "/compact" },
-  { cmd: "/clear", desc: "현재 세션 문맥 초기화 (새 대화 ID로 시작)", insert: "/clear" },
-  { cmd: "/model", desc: "모델 변경 (예: /model opus, neon, sonnet, codex)", insert: "/model " },
-  { cmd: "/effort", desc: "추론 강도 변경 (low, medium, high, max)", insert: "/effort " },
-  { cmd: "/group", desc: "현재 프로젝트 그룹 변경 (Main, 회사, 개발, 학교, 생활)", insert: "/group " },
-  { cmd: "/usage", desc: "현재 세션 토큰과 Gemini/AGY 잔여 한도 조회", insert: "/usage" },
-  { cmd: "/status", desc: "현재 세션 설정, 모델, ID, 브랜치 확인", insert: "/status" },
-  { cmd: "/verify", desc: "마지막 주 에이전트 응답을 검증기에 수동 보내기", insert: "/verify" },
-  { cmd: "/stop", desc: "실행 중인 작업 즉시 중단", insert: "/stop" },
-  { cmd: "/files", desc: "우측 문서 미리보기 패널 열기", insert: "/files" },
-  { cmd: "/browser", desc: "우측 브라우저 패널 열기", insert: "/browser" },
-  { cmd: "/terminal", desc: "우측 터미널 패널 열기", insert: "/terminal" },
-  { cmd: "/diff", desc: "우측 Diff 패널 열기", insert: "/diff" },
-  { cmd: "/env", desc: "우측 환경(MCP, 규칙) 패널 열기", insert: "/env" },
-  { cmd: "/session", desc: "우측 세션 관리 및 포크 패널 열기", insert: "/session" },
-  { cmd: "/fork", desc: "기존 Claude.app 세션 복제 패널 열기", insert: "/fork" },
-  { cmd: "/split", desc: "통합 보기와 분할 보기 전환", insert: "/split" },
-  { cmd: "/new", desc: "현재 프로젝트에 새 세션 만들기", insert: "/new" },
-  { cmd: "/spawn", desc: "다른 프로젝트에 작업 세션 실행 (예: /spawn frontend 지시)", insert: "/spawn " },
-  { cmd: "/archive", desc: "현재 세션 아카이브", insert: "/archive" },
-  { cmd: "/find", desc: "현재 대화 내 텍스트 검색 (Cmd+F)", insert: "/find" },
-  { cmd: "/export", desc: "현재 대화를 Markdown 파일로 내보내기", insert: "/export" },
-  { cmd: "/rename", desc: "현재 세션 이름 변경 (예: /rename 새 이름)", insert: "/rename " },
-  { cmd: "/pin", desc: "현재 세션 상단 고정 토글", insert: "/pin" },
-  { cmd: "/help", desc: "사용 가능한 기본 명령어 보기", insert: "/help" },
-];
+function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert: string }> {
+  return [
+    {
+      cmd: "/go",
+      desc: tr("세션 바로 이동 (초성 검색, 실행 중 즉시 동작)", "Jump to session (fuzzy search, works while running)", lang),
+      insert: "/go ",
+    },
+    {
+      cmd: "/handoff",
+      desc: tr("세션 클리어 전 메모리 정리 및 검색 서버 반영 (스킬)", "Summarize memory and index history before clearing (skill)", lang),
+      insert: "/handoff",
+    },
+    {
+      cmd: "/compact",
+      desc: tr("현재 세션 문맥 압축 (Claude / AGY 지원)", "Compact current session context (Claude / AGY)", lang),
+      insert: "/compact",
+    },
+    {
+      cmd: "/clear",
+      desc: tr("현재 세션 문맥 초기화 (새 대화 ID로 시작)", "Reset session context (start with new conversation ID)", lang),
+      insert: "/clear",
+    },
+    {
+      cmd: "/model",
+      desc: tr("모델 변경 (예: /model opus, neon, sonnet, codex)", "Switch model (e.g. /model opus, neon, sonnet, codex)", lang),
+      insert: "/model ",
+    },
+    {
+      cmd: "/effort",
+      desc: tr("추론 강도 변경 (low, medium, high, max)", "Change reasoning effort (low, medium, high, max)", lang),
+      insert: "/effort ",
+    },
+    {
+      cmd: "/group",
+      desc: tr("현재 프로젝트 그룹 변경 (Main, 회사, 개발, 학교, 생활)", "Change project group (Main, Work, Dev, School, Personal)", lang),
+      insert: "/group ",
+    },
+    {
+      cmd: "/usage",
+      desc: tr("현재 세션 토큰과 Gemini/AGY 잔여 한도 조회", "Check session tokens and Gemini/AGY remaining quota", lang),
+      insert: "/usage",
+    },
+    {
+      cmd: "/status",
+      desc: tr("현재 세션 설정, 모델, ID, 브랜치 확인", "Show session settings, model, ID, and branch", lang),
+      insert: "/status",
+    },
+    {
+      cmd: "/verify",
+      desc: tr("마지막 주 에이전트 응답을 검증기에 수동 보내기", "Send last primary response to verifier manually", lang),
+      insert: "/verify",
+    },
+    {
+      cmd: "/stop",
+      desc: tr("실행 중인 작업 즉시 중단", "Stop running task immediately", lang),
+      insert: "/stop",
+    },
+    {
+      cmd: "/files",
+      desc: tr("우측 문서 미리보기 패널 열기", "Open right Files preview drawer", lang),
+      insert: "/files",
+    },
+    {
+      cmd: "/browser",
+      desc: tr("우측 브라우저 패널 열기", "Open right Browser drawer", lang),
+      insert: "/browser",
+    },
+    {
+      cmd: "/terminal",
+      desc: tr("우측 터미널 패널 열기", "Open right Terminal drawer", lang),
+      insert: "/terminal",
+    },
+    {
+      cmd: "/diff",
+      desc: tr("우측 Diff 패널 열기", "Open right Diff drawer", lang),
+      insert: "/diff",
+    },
+    {
+      cmd: "/env",
+      desc: tr("우측 환경(MCP, 규칙) 패널 열기", "Open right Environment (MCP, rules) drawer", lang),
+      insert: "/env",
+    },
+    {
+      cmd: "/session",
+      desc: tr("우측 세션 관리 및 포크 패널 열기", "Open right Session management and fork drawer", lang),
+      insert: "/session",
+    },
+    {
+      cmd: "/fork",
+      desc: tr("기존 Claude.app 세션 복제 패널 열기", "Open panel to fork an existing Claude.app session", lang),
+      insert: "/fork",
+    },
+    {
+      cmd: "/split",
+      desc: tr("통합 보기와 분할 보기 전환", "Toggle unified and split views", lang),
+      insert: "/split",
+    },
+    {
+      cmd: "/new",
+      desc: tr("현재 프로젝트에 새 세션 만들기", "Create a new session in this project", lang),
+      insert: "/new",
+    },
+    {
+      cmd: "/spawn",
+      desc: tr("다른 프로젝트에 작업 세션 실행 (예: /spawn frontend 지시)", "Spawn a session in another project (e.g. /spawn frontend task)", lang),
+      insert: "/spawn ",
+    },
+    {
+      cmd: "/archive",
+      desc: tr("현재 세션 아카이브", "Archive current session", lang),
+      insert: "/archive",
+    },
+    {
+      cmd: "/find",
+      desc: tr("현재 대화 내 텍스트 검색 (Cmd+F)", "Search text in current conversation (Cmd+F)", lang),
+      insert: "/find",
+    },
+    {
+      cmd: "/export",
+      desc: tr("현재 대화를 Markdown 파일로 내보내기", "Export current conversation as Markdown", lang),
+      insert: "/export",
+    },
+    {
+      cmd: "/rename",
+      desc: tr("현재 세션 이름 변경 (예: /rename 새 이름)", "Rename current session (e.g. /rename New title)", lang),
+      insert: "/rename ",
+    },
+    {
+      cmd: "/pin",
+      desc: tr("현재 세션 상단 고정 토글", "Toggle pinning current session to top", lang),
+      insert: "/pin",
+    },
+    {
+      cmd: "/help",
+      desc: tr("사용 가능한 기본 명령어 보기", "Show available built-in commands", lang),
+      insert: "/help",
+    },
+  ];
+}
 
 function shortProvider(p: Provider): string {
   return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
@@ -171,10 +282,11 @@ function formatElapsed(startedAt: number, now: number, finishedAt?: number): str
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function formatIdleMinutes(mins: number): string {
-  if (mins < 60) return `${mins}분`;
+function formatIdleMinutes(mins: number, lang: Lang): string {
+  if (mins < 60) return lang === "en" ? `${mins}m` : `${mins}분`;
   const h = Math.floor(mins / 60);
   const m = mins % 60;
+  if (lang === "en") return m > 0 ? `${h}h ${m}m` : `${h}h`;
   return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
 }
 
@@ -188,7 +300,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("파일을 읽지 못했습니다."));
+    reader.onerror = () => reject(new Error(tr("파일을 읽지 못했습니다.", "Failed to read file.")));
     reader.readAsDataURL(file);
   });
 }
@@ -254,6 +366,7 @@ export function Composer({
   onStartFreshSession,
   onUpdateThread,
 }: ComposerProps) {
+  const { t, lang } = useI18n();
   const [text, setText] = useState(() => loadDraft(thread.id));
   const [busySendMode, setBusySendMode] = useState<"steer" | "queue" | "interrupt">(() => {
     const saved = localStorage.getItem("bridge-busy-send-mode");
@@ -435,9 +548,10 @@ export function Composer({
   // Slash command menu detection (only when starting with / and no space yet)
   const slashMatches = (() => {
     if (!text.startsWith("/") || text.includes(" ") || text.includes("\n")) return [];
+    const slashCommands = getSlashCommands(lang);
     const q = text.toLowerCase();
     const qBody = q.slice(1);
-    const builtInCmds = new Set(SLASH_COMMANDS.map((s) => s.cmd.toLowerCase()));
+    const builtInCmds = new Set(slashCommands.map((s) => s.cmd.toLowerCase()));
     const skillCmds = installedSkills
       .filter((sk) => {
         if (builtInCmds.has(`/${sk.name.toLowerCase()}`)) return false;
@@ -448,10 +562,10 @@ export function Composer({
       })
       .map((sk) => ({
         cmd: `/${sk.name}`,
-        desc: `[스킬] ${sk.description}`,
+        desc: `[${t("스킬", "Skill")}] ${sk.description}`,
         insert: `/${sk.name}`,
       }));
-    const all = [...SLASH_COMMANDS, ...skillCmds];
+    const all = [...slashCommands, ...skillCmds];
     const starts = all.filter((s) => s.cmd.toLowerCase().startsWith(q));
     if (!qBody) return starts;
     const contains = all.filter(
@@ -670,7 +784,7 @@ export function Composer({
       }
       setAttachments((prev) => [...prev, ...uploaded]);
     } catch (ex) {
-      setUploadErr(ex instanceof Error ? ex.message : "첨부 업로드 실패");
+      setUploadErr(ex instanceof Error ? ex.message : tr("첨부 업로드 실패", "Failed to upload attachment"));
     } finally {
       setUploading(false);
     }
@@ -683,7 +797,7 @@ export function Composer({
       const res = await api.uploadFile(name, dataUrl);
       setAttachments((prev) => [...prev, res]);
     } catch (ex) {
-      setUploadErr(ex instanceof Error ? ex.message : "클립보드 이미지 업로드 실패");
+      setUploadErr(ex instanceof Error ? ex.message : tr("클립보드 이미지 업로드 실패", "Failed to upload clipboard image"));
     } finally {
       setUploading(false);
     }
@@ -768,7 +882,8 @@ export function Composer({
 
   const submit = () => {
     const trimmed = text.trim();
-    const effectivePrompt = trimmed || (attachments.length > 0 ? "첨부한 이미지를 확인해 주세요." : "");
+    const effectivePrompt =
+      trimmed || (attachments.length > 0 ? t("첨부한 이미지를 확인해 주세요.", "Please inspect the attached image.") : "");
     if (!effectivePrompt) return;
 
     // Immediate slash commands work even during an active turn (/go, /diff, /env, /split, /stop, etc.)
@@ -924,7 +1039,8 @@ export function Composer({
       primary_model: modelId,
     };
     if (thread.mode === "pair" && thread.verifier_provider === provider) {
-      const nextV: Provider = provider === "claude" ? "agy" : "claude";
+      const otherInstalled = providers.find((p) => p.installed && p.id !== provider)?.id;
+      const nextV: Provider = otherInstalled ?? (provider === "claude" ? "agy" : "claude");
       const nextVModel = providers.find((p) => p.id === nextV)?.models[0]?.id ?? "sonnet";
       patch.verifier_provider = nextV;
       patch.verifier_model = nextVModel;
@@ -947,12 +1063,12 @@ export function Composer({
     : [];
 
   const verifyTriggerLabel = (() => {
-    if (thread.mode === "single") return "단독";
-    if (!thread.auto_verify) return "수동 검증";
+    if (thread.mode === "single") return t("단독", "Single");
+    if (!thread.auto_verify) return t("수동 검증", "Manual verify");
     const eff = supportsEffort(thread.verifier_provider)
       ? ` ${formatEffortShort(thread.verifier_effort).toLowerCase()}`
       : "";
-    return `자동 검증 (${vName}${eff})`;
+    return t(`자동 검증 (${vName}${eff})`, `Verify (${vName}${eff})`);
   })();
 
   return (
@@ -962,7 +1078,7 @@ export function Composer({
         <div key={req.id} className="permission-card">
           <div className="permission-head">
             <span className={`dot ${req.provider}`} />
-            <strong>권한 승인 필요</strong>
+            <strong>{t("권한 승인 필요", "Permission required")}</strong>
             <span className="permission-tool">{req.title}</span>
           </div>
           {req.detail && <pre className="permission-detail">{req.detail}</pre>}
@@ -988,7 +1104,7 @@ export function Composer({
               className="perm-deny-btn"
               onClick={() => onResolvePermission(req.id, null)}
             >
-              취소
+              {t("취소", "Cancel")}
             </button>
           </div>
         </div>
@@ -999,13 +1115,13 @@ export function Composer({
         <div className="queue-strip">
           {queuedItems.map((qItem, idx) => (
             <div key={qItem.id} className="queue-row">
-              <span className="queue-badge">대기 {idx + 1}</span>
+              <span className="queue-badge">{t(`대기 ${idx + 1}`, `Queued ${idx + 1}`)}</span>
               <span className="queue-text">{qItem.prompt}</span>
               {running && (
                 <button
                   type="button"
                   className="queue-send-now"
-                  title="지금 바로 보내기"
+                  title={t("지금 바로 보내기", "Send now")}
                   onClick={() => {
                     const canSteer =
                       (thread.primary_provider === "claude" || thread.primary_provider === "agy") &&
@@ -1025,13 +1141,13 @@ export function Composer({
                     });
                   }}
                 >
-                  바로 보내기
+                  {t("바로 보내기", "Send now")}
                 </button>
               )}
               <button
                 type="button"
                 className="attach-remove"
-                title="대기 취소"
+                title={t("대기 취소", "Remove from queue")}
                 onClick={() => setQueuedItems((prev) => prev.filter((x) => x.id !== qItem.id))}
               >
                 <X size={11} />
@@ -1045,18 +1161,21 @@ export function Composer({
       {idleNudge.show && dismissedNudgeId !== thread.id && (
         <div className="idle-nudge-bar">
           <span className="idle-nudge-text">
-            {formatIdleMinutes(idleNudge.idleMinutes)} 유휴, 누적 {formatCompactTokens(idleNudge.contextTokens)} 토큰
+            {t(
+              `${formatIdleMinutes(idleNudge.idleMinutes, lang)} 유휴, 누적 ${formatCompactTokens(idleNudge.contextTokens)} 토큰`,
+              `Idle ${formatIdleMinutes(idleNudge.idleMinutes, lang)}, ${formatCompactTokens(idleNudge.contextTokens)} context tokens`
+            )}
           </span>
           <div className="idle-nudge-actions">
             {onStartFreshSession && (
               <button type="button" className="idle-nudge-btn" onClick={onStartFreshSession}>
-                새 세션
+                {t("새 세션", "New session")}
               </button>
             )}
             <button
               type="button"
               className="attach-remove"
-              title="닫기"
+              title={t("닫기", "Close")}
               onClick={() => setDismissedNudgeId(thread.id)}
             >
               <X size={12} />
@@ -1095,7 +1214,7 @@ export function Composer({
           </div>
           {concurrentRuns >= 2 && (
             <span className={`band-cap ${concurrentRuns >= 5 ? "warn" : ""}`}>
-              동시 실행 {concurrentRuns}/5
+              {t(`동시 실행 ${concurrentRuns}/5`, `Active ${concurrentRuns}/5`)}
             </span>
           )}
         </div>
@@ -1105,8 +1224,8 @@ export function Composer({
       {mentionQuery !== null && mentionFiles.length > 0 && (
         <div className="autocomplete-pop">
           <div className="pop-header-bar">
-            <span className="pop-label">파일 참조 (@)</span>
-            <span className="pop-label">{mentionFiles.length}개</span>
+            <span className="pop-label">{t("파일 참조 (@)", "Mention file (@)")}</span>
+            <span className="pop-label">{t(`${mentionFiles.length}개`, `${mentionFiles.length}`)}</span>
           </div>
           <div className="pop-menu-list">
             {mentionFiles.map((f, i) => (
@@ -1133,7 +1252,7 @@ export function Composer({
       {slashMatches.length > 0 && mentionQuery === null && (
         <div className="autocomplete-pop">
           <div className="pop-header-bar">
-            <span className="pop-label">빠른 명령 (/)</span>
+            <span className="pop-label">{t("빠른 명령 (/)", "Commands (/)")}</span>
           </div>
           <div className="pop-menu-list">
             {slashMatches.map((s, i) => (
@@ -1158,7 +1277,7 @@ export function Composer({
       {openPop === "model" && (
         <div className="composer-popover">
           <div className="pop-header-bar">
-            <span className="pop-label">Model</span>
+            <span className="pop-label">{t("모델", "Model")}</span>
             <div className="pop-mini-tabs">
               {providers.map((p) => (
                 <button
@@ -1170,7 +1289,7 @@ export function Composer({
                     setBrowseProvider(p.id);
                     setShowAllModels(false);
                   }}
-                  title={p.installed ? p.version : "미설치"}
+                  title={p.installed ? p.version : t("미설치", "Not installed")}
                 >
                   {shortProvider(p.id)}
                 </button>
@@ -1192,7 +1311,7 @@ export function Composer({
                   title={m.desc}
                 >
                   <span className="pop-row-left">
-                    <span className={`dot ${browseInfo?.id ?? "agy"}`} />
+                    <span className={`dot ${browseInfo?.id ?? thread.primary_provider}`} />
                     <span className="pop-row-name">{main}</span>
                     {tier && <span className="pop-row-tier">{tier}</span>}
                   </span>
@@ -1206,7 +1325,7 @@ export function Composer({
             <>
               <div className="pop-divider" />
               <div className="pop-compact-row">
-                <span>추론 강도 (Effort)</span>
+                <span>{t("추론 강도 (Effort)", "Reasoning effort")}</span>
                 <div className="segmented">
                   {EFFORT_OPTIONS.map((opt) => (
                     <button
@@ -1241,7 +1360,9 @@ export function Composer({
                 onClick={() => setShowAllModels((v) => !v)}
               >
                 <span className="pop-row-tier">
-                  {showAllModels ? "주요 모델만 보기" : `전체 모델 보기 (${browseInfo.models.length}개)`}
+                  {showAllModels
+                    ? t("주요 모델만 보기", "Show key models only")
+                    : t(`전체 모델 보기 (${browseInfo.models.length}개)`, `Show all models (${browseInfo.models.length})`)}
                 </span>
                 <ChevronRight size={13} style={{ color: "var(--text-muted)" }} />
               </button>
@@ -1261,23 +1382,32 @@ export function Composer({
       {openPop === "verify" && (
         <div className="composer-popover right-aligned">
           <div className="pop-header-bar">
-            <span className="pop-label">자동 검증 설정</span>
+            <span className="pop-label">{t("자동 검증 설정", "Auto-verify settings")}</span>
           </div>
           <div className="pop-footnote" style={{ paddingTop: 0, paddingBottom: 6 }}>
-            워크스페이스에 코드 변경(<code>git diff</code>)이 생긴 턴에만 읽기 전용으로 점검하며,
-            실제 버그나 오류 지적 시 1회 자동 회송합니다. 단순 조회에는 자동 검증을 생략합니다.
+            {lang === "en" ? (
+              <>
+                Runs a read-only check only on turns with workspace code changes (<code>git diff</code>),
+                and auto-returns once on real bugs or errors. Skips read-only queries.
+              </>
+            ) : (
+              <>
+                워크스페이스에 코드 변경(<code>git diff</code>)이 생긴 턴에만 읽기 전용으로 점검하며,
+                실제 버그나 오류 지적 시 1회 자동 회송합니다. 단순 조회에는 자동 검증을 생략합니다.
+              </>
+            )}
           </div>
           <div className="pop-divider" />
 
           <div className="pop-compact-row">
-            <span>모드</span>
+            <span>{t("모드", "Mode")}</span>
             <div className="segmented">
               <button
                 type="button"
                 className={thread.mode === "pair" ? "active" : ""}
                 onClick={() => onUpdateThread({ mode: "pair" })}
               >
-                페어
+                {t("페어", "Pair")}
               </button>
               <button
                 type="button"
@@ -1287,7 +1417,7 @@ export function Composer({
                   setTarget("primary");
                 }}
               >
-                단독
+                {t("단독", "Single")}
               </button>
             </div>
           </div>
@@ -1295,18 +1425,18 @@ export function Composer({
           {thread.mode === "pair" && (
             <>
               <div className="pop-compact-row">
-                <span>자동 검증</span>
+                <span>{t("자동 검증", "Auto verify")}</span>
                 <button
                   type="button"
                   className={`ctrl-toggle ${thread.auto_verify ? "on" : ""}`}
                   onClick={() => onUpdateThread({ auto_verify: !thread.auto_verify })}
                 >
-                  {thread.auto_verify ? "켜짐 (코드 변경 시)" : "꺼짐 (수동)"}
+                  {thread.auto_verify ? t("켜짐 (코드 변경 시)", "On (on code change)") : t("꺼짐 (수동)", "Off (manual)")}
                 </button>
               </div>
 
               <div className="pop-compact-row">
-                <span>검증기</span>
+                <span>{t("검증기", "Verifier")}</span>
                 <div style={{ display: "flex", gap: 4 }}>
                   <select
                     className="ctrl-select"
@@ -1338,7 +1468,7 @@ export function Composer({
 
               {supportsEffort(thread.verifier_provider) && (
                 <div className="pop-compact-row">
-                  <span>검증 추론 강도</span>
+                  <span>{t("검증 추론 강도", "Verifier effort")}</span>
                   <div className="segmented">
                     {EFFORT_OPTIONS.map((opt) => (
                       <button
@@ -1355,18 +1485,18 @@ export function Composer({
               )}
 
               <div className="pop-compact-row">
-                <span>테스트 실행</span>
+                <span>{t("테스트 실행", "Allow tests")}</span>
                 <button
                   type="button"
                   className={`ctrl-toggle ${thread.allow_tests ? "on" : ""}`}
                   onClick={() => onUpdateThread({ allow_tests: !thread.allow_tests })}
                 >
-                  {thread.allow_tests ? "허용" : "차단"}
+                  {thread.allow_tests ? t("허용", "Allowed") : t("차단", "Blocked")}
                 </button>
               </div>
 
               <div className="pop-compact-row">
-                <span>수신 대상</span>
+                <span>{t("수신 대상", "Recipient")}</span>
                 <div className="segmented">
                   <button
                     type="button"
@@ -1380,7 +1510,7 @@ export function Composer({
                     className={target === "verifier" ? "active" : ""}
                     onClick={() => setTarget("verifier")}
                   >
-                    {vName} (검증)
+                    {vName} ({t("검증", "Verifier")})
                   </button>
                 </div>
               </div>
@@ -1432,7 +1562,7 @@ export function Composer({
                   type="button"
                   className="attach-remove"
                   onClick={() => setAttachments((prev) => prev.filter((x) => x.filename !== att.filename))}
-                  title="첨부 제거"
+                  title={t("첨부 제거", "Remove attachment")}
                 >
                   <X size={11} />
                 </button>
@@ -1448,8 +1578,8 @@ export function Composer({
           enterKeyHint="enter"
           placeholder={
             thread.mode === "pair" && target === "verifier"
-              ? `${vName} 검증기에 질문 (@, /)`
-              : `${pName}에게 메시지 입력 (@, /)`
+              ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
+              : t(`${pName}에게 메시지 입력 (@, /)`, `Message ${pName} (@, /)`)
           }
           value={text}
           onChange={handleInput}
@@ -1463,7 +1593,7 @@ export function Composer({
             <button
               type="button"
               className="flat-icon-btn"
-              title="파일이나 이미지 첨부 (Cmd+V 붙여넣기 가능)"
+              title={t("파일이나 이미지 첨부 (Cmd+V 붙여넣기 가능)", "Attach file or image (Cmd+V supported)")}
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -1485,7 +1615,7 @@ export function Composer({
             </button>
 
             {thread.mode === "pair" && target === "verifier" && (
-              <span className="target-note">수신: {vName}</span>
+              <span className="target-note">{t(`수신: ${vName}`, `To: ${vName}`)}</span>
             )}
             {running && runStage && <span className="stage-note">{runStage}</span>}
           </div>
@@ -1495,7 +1625,7 @@ export function Composer({
               type="button"
               className={`flat-trigger ${thread.mode === "pair" && thread.auto_verify ? "on" : ""} ${openPop === "verify" ? "open" : ""}`}
               onClick={() => setOpenPop((cur) => (cur === "verify" ? null : "verify"))}
-              title="자동 검증 및 페어 설정"
+              title={t("자동 검증 및 페어 설정", "Auto-verify and pair settings")}
             >
               <ShieldCheck size={13} />
               <span>{verifyTriggerLabel}</span>
@@ -1504,15 +1634,19 @@ export function Composer({
 
             {running ? (
               <>
-                <div className="busy-mode-toggle" role="group" aria-label="실행 중 메시지 전송 방식">
+                <div
+                  className="busy-mode-toggle"
+                  role="group"
+                  aria-label={t("실행 중 메시지 전송 방식", "Send mode while running")}
+                >
                   {(thread.primary_provider === "claude" || thread.primary_provider === "agy") && (
                     <button
                       type="button"
                       className={busySendMode === "steer" ? "active" : ""}
                       onClick={() => selectBusySendMode("steer")}
-                      title="실행 중인 작업 흐름에 바로 끼워 넣기"
+                      title={t("실행 중인 작업 흐름에 바로 끼워 넣기", "Steer directly into the running turn")}
                     >
-                      끼어들기
+                      {t("끼어들기", "Steer")}
                     </button>
                   )}
                   <button
@@ -1526,17 +1660,17 @@ export function Composer({
                         : ""
                     }
                     onClick={() => selectBusySendMode("queue")}
-                    title="현재 턴 종료 후 자동 전송"
+                    title={t("현재 턴 종료 후 자동 전송", "Auto-send after current turn finishes")}
                   >
-                    대기
+                    {t("대기", "Queue")}
                   </button>
                   <button
                     type="button"
                     className={busySendMode === "interrupt" ? "active" : ""}
                     onClick={() => selectBusySendMode("interrupt")}
-                    title="현재 작업 중단 후 바로 보내기"
+                    title={t("현재 작업 중단 후 바로 보내기", "Interrupt current task and send now")}
                   >
-                    중단 후 전송
+                    {t("중단 후 전송", "Interrupt")}
                   </button>
                 </div>
                 {(text.trim() || attachments.length > 0) && (
@@ -1546,11 +1680,11 @@ export function Composer({
                     onClick={submit}
                     title={
                       busySendMode === "interrupt"
-                        ? "중단 후 바로 보내기"
+                        ? t("중단 후 바로 보내기", "Interrupt and send now")
                         : busySendMode === "steer" &&
                             (thread.primary_provider === "agy" || thread.primary_provider === "claude")
-                          ? "실행 중 바로 끼워 넣기"
-                          : "대기열에 추가"
+                          ? t("실행 중 바로 끼워 넣기", "Steer into running turn")
+                          : t("대기열에 추가", "Add to queue")
                     }
                   >
                     <ArrowUp size={15} />
@@ -1563,7 +1697,7 @@ export function Composer({
                     suppressNextAutoDispatchRef.current = true;
                     onAbort();
                   }}
-                  title="실행 중단"
+                  title={t("실행 중단", "Stop run")}
                 >
                   <Square size={12} fill="currentColor" />
                 </button>
@@ -1574,7 +1708,7 @@ export function Composer({
                 className="send-btn"
                 disabled={!text.trim() && attachments.length === 0}
                 onClick={submit}
-                title="전송 (Enter)"
+                title={t("전송 (Enter)", "Send (Enter)")}
               >
                 <ArrowUp size={15} />
               </button>

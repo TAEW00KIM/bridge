@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { tr, useI18n, type Lang } from "../i18n";
 import type {
   DirectoryListing,
   EffortLevel,
@@ -25,6 +26,7 @@ import type {
   ProjectGroup,
   ProjectRecord,
   Provider,
+  ProviderInfo,
   ThreadMode,
   ThreadRecord,
 } from "../types";
@@ -97,92 +99,149 @@ export function getOrderedVisibleThreads(
   return ordered;
 }
 
-export const THREAD_PRESETS: ThreadPreset[] = [
-  {
-    label: "페어: Neon 구현 + Claude 검증",
-    desc: "Neon High 구현 후 Claude Sonnet(medium) 교차 검증",
-    mode: "pair",
-    primary_provider: "agy",
-    primary_model: "gemini-4-neon-high",
-    primary_effort: "high",
-    verifier_provider: "claude",
-    verifier_model: "sonnet",
-    verifier_effort: "medium",
-    auto_verify: true,
-  },
-  {
-    label: "페어: Claude Opus 구현 + Neon 검증",
-    desc: "Opus 5.5(high) 구현 후 Neon High 두 번째 의견",
-    mode: "pair",
-    primary_provider: "claude",
-    primary_model: "opus",
-    primary_effort: "high",
-    verifier_provider: "agy",
-    verifier_model: "gemini-4-neon-high",
-    verifier_effort: "high",
-    auto_verify: true,
-  },
-  {
-    label: "페어: Claude Opus 구현 + Codex 검증",
-    desc: "Opus 5.5(high) 구현 후 Codex(gpt-6.1-sol) 독립 리뷰",
-    mode: "pair",
-    primary_provider: "claude",
-    primary_model: "opus",
-    primary_effort: "high",
-    verifier_provider: "codex",
-    verifier_model: "gpt-6.1-sol",
-    verifier_effort: "high",
-    auto_verify: true,
-  },
-  {
-    label: "Main / 구현: Claude Opus (High)",
-    desc: "일상 Main, 설계, SwiftUI 및 정밀 백엔드 구현 기본값",
-    mode: "single",
-    primary_provider: "claude",
-    primary_model: "opus",
-    primary_effort: "high",
-    verifier_provider: "agy",
-    verifier_model: "gemini-4-neon-high",
-    verifier_effort: "high",
-    auto_verify: false,
-  },
-  {
-    label: "잡무 / 정리: Claude Opus (Medium)",
-    desc: "조회, 정리, 시간 정산 등 가벼운 작업",
-    mode: "single",
-    primary_provider: "claude",
-    primary_model: "opus",
-    primary_effort: "medium",
-    verifier_provider: "agy",
-    verifier_model: "gemini-4-neon-high",
-    verifier_effort: "medium",
-    auto_verify: false,
-  },
-  {
-    label: "단독: Antigravity (Neon High)",
-    desc: "대규모 코드 탐색, 웹 QA, 윤문 (기존 ask 규칙 유지)",
-    mode: "single",
-    primary_provider: "agy",
-    primary_model: "gemini-4-neon-high",
-    primary_effort: "high",
-    verifier_provider: "claude",
-    verifier_model: "sonnet",
-    verifier_effort: "medium",
-    auto_verify: false,
-  },
-  {
-    label: "단독: Codex (gpt-6.1-sol)",
-    desc: "Codex CLI 독립 리뷰 및 구현",
-    mode: "single",
-    primary_provider: "codex",
-    primary_model: "gpt-6.1-sol",
-    primary_effort: "high",
-    verifier_provider: "claude",
-    verifier_model: "sonnet",
-    verifier_effort: "medium",
-    auto_verify: false,
-  },
+const PROVIDER_CHOICES: Array<{ id: Provider; label: string }> = [
+  { id: "claude", label: "Claude Code" },
+  { id: "agy", label: "Antigravity" },
+  { id: "codex", label: "Codex" },
 ];
+
+function providerFullName(p: Provider): string {
+  return p === "claude" ? "Claude Code" : p === "codex" ? "Codex" : "Antigravity";
+}
+
+function getDefaultModelForProvider(p: Provider, providers: ProviderInfo[]): string {
+  const info = providers.find((x) => x.id === p);
+  if (info && info.models.length > 0) return info.models[0].id;
+  if (p === "claude") return "opus";
+  if (p === "codex") return "gpt-6.1-sol";
+  return "gemini-4-neon-high";
+}
+
+function getVerifierModelForProvider(p: Provider, providers: ProviderInfo[]): string {
+  const info = providers.find((x) => x.id === p);
+  if (p === "claude") {
+    const sonnet = info?.models.find((m) => m.id === "sonnet");
+    return sonnet?.id ?? info?.models[0]?.id ?? "sonnet";
+  }
+  if (info && info.models.length > 0) return info.models[0].id;
+  if (p === "codex") return "gpt-6.1-sol";
+  return "gemini-4-neon-high";
+}
+
+function getLocalizedPresets(lang: Lang): ThreadPreset[] {
+  return [
+    {
+      label: tr("페어: Claude Opus 구현 + Neon 검증", "Pair: Claude Opus + Neon verifier", lang),
+      desc: tr(
+        "Opus(high) 구현 후 Neon High 두 번째 의견",
+        "Implement with Opus (high), second opinion from Neon High",
+        lang
+      ),
+      mode: "pair",
+      primary_provider: "claude",
+      primary_model: "opus",
+      primary_effort: "high",
+      verifier_provider: "agy",
+      verifier_model: "gemini-4-neon-high",
+      verifier_effort: "high",
+      auto_verify: true,
+    },
+    {
+      label: tr("페어: Claude Opus 구현 + Codex 검증", "Pair: Claude Opus + Codex verifier", lang),
+      desc: tr(
+        "Opus(high) 구현 후 Codex(gpt-6.1-sol) 독립 리뷰",
+        "Implement with Opus (high), independent review by Codex",
+        lang
+      ),
+      mode: "pair",
+      primary_provider: "claude",
+      primary_model: "opus",
+      primary_effort: "high",
+      verifier_provider: "codex",
+      verifier_model: "gpt-6.1-sol",
+      verifier_effort: "high",
+      auto_verify: true,
+    },
+    {
+      label: tr("페어: Neon 구현 + Claude 검증", "Pair: Neon + Claude verifier", lang),
+      desc: tr(
+        "Neon High 구현 후 Claude Sonnet(medium) 교차 검증",
+        "Implement with Neon High, cross-verify with Claude Sonnet (medium)",
+        lang
+      ),
+      mode: "pair",
+      primary_provider: "agy",
+      primary_model: "gemini-4-neon-high",
+      primary_effort: "high",
+      verifier_provider: "claude",
+      verifier_model: "sonnet",
+      verifier_effort: "medium",
+      auto_verify: true,
+    },
+    {
+      label: tr("Main / 구현: Claude Opus (High)", "Main / Build: Claude Opus (High)", lang),
+      desc: tr(
+        "일상 Main, 설계, SwiftUI 및 정밀 백엔드 구현 기본값",
+        "Default for daily Main, architecture, and precise implementation",
+        lang
+      ),
+      mode: "single",
+      primary_provider: "claude",
+      primary_model: "opus",
+      primary_effort: "high",
+      verifier_provider: "agy",
+      verifier_model: "gemini-4-neon-high",
+      verifier_effort: "high",
+      auto_verify: false,
+    },
+    {
+      label: tr("잡무 / 정리: Claude Opus (Medium)", "Quick / Tidy: Claude Opus (Medium)", lang),
+      desc: tr(
+        "조회, 정리, 시간 정산 등 가벼운 작업",
+        "Lightweight lookups, cleanup, and quick tasks",
+        lang
+      ),
+      mode: "single",
+      primary_provider: "claude",
+      primary_model: "opus",
+      primary_effort: "medium",
+      verifier_provider: "agy",
+      verifier_model: "gemini-4-neon-high",
+      verifier_effort: "medium",
+      auto_verify: false,
+    },
+    {
+      label: tr("단독: Antigravity (Neon High)", "Single: Antigravity (Neon High)", lang),
+      desc: tr(
+        "대규모 코드 탐색, 웹 QA, 윤문 (기존 ask 규칙 유지)",
+        "Large codebase exploration, web QA, and copy editing",
+        lang
+      ),
+      mode: "single",
+      primary_provider: "agy",
+      primary_model: "gemini-4-neon-high",
+      primary_effort: "high",
+      verifier_provider: "claude",
+      verifier_model: "sonnet",
+      verifier_effort: "medium",
+      auto_verify: false,
+    },
+    {
+      label: tr("단독: Codex (gpt-6.1-sol)", "Single: Codex (gpt-6.1-sol)", lang),
+      desc: tr("Codex CLI 독립 리뷰 및 구현", "Standalone Codex CLI review and implementation", lang),
+      mode: "single",
+      primary_provider: "codex",
+      primary_model: "gpt-6.1-sol",
+      primary_effort: "high",
+      verifier_provider: "claude",
+      verifier_model: "sonnet",
+      verifier_effort: "medium",
+      auto_verify: false,
+    },
+  ];
+}
+
+export const THREAD_PRESETS: ThreadPreset[] = getLocalizedPresets("ko");
 
 function shortProvider(p: Provider): string {
   return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
@@ -195,6 +254,9 @@ interface SidebarProps {
   onWidthChange: (next: number) => void;
   projects: ProjectRecord[];
   threads: ThreadRecord[];
+  providers: ProviderInfo[];
+  defaultProvider: Provider;
+  onChangeDefaultProvider: (next: Provider) => void;
   selectedThreadId: string | null;
   activeView: "all" | "split" | "primary" | "verifier";
   health: HealthInfo | null;
@@ -209,8 +271,11 @@ interface SidebarProps {
   onTogglePin: (id: string, nextPinned: boolean) => Promise<void>;
   onToggleArchive: (id: string, nextArchived: boolean) => Promise<void>;
   onDeleteThread: (id: string) => void;
-  onCreateProject: (name: string, cwd: string) => Promise<void>;
-  onUpdateProject: (id: string, patch: { name?: string; group_name?: ProjectGroup }) => Promise<void>;
+  onCreateProject: (name: string, cwd: string, provider?: Provider) => Promise<void>;
+  onUpdateProject: (
+    id: string,
+    patch: { name?: string; group_name?: ProjectGroup; default_provider?: Provider }
+  ) => Promise<void>;
   onDeleteProject: (id: string) => void;
   onReorderProjects?: (orderedProjectIds: string[]) => Promise<void>;
   onReorderThreads?: (orderedThreadIds: string[]) => Promise<void>;
@@ -223,6 +288,9 @@ export function Sidebar({
   onWidthChange,
   projects,
   threads,
+  providers,
+  defaultProvider,
+  onChangeDefaultProvider,
   selectedThreadId,
   activeView,
   health,
@@ -243,10 +311,12 @@ export function Sidebar({
   onReorderProjects,
   onReorderThreads,
 }: SidebarProps) {
+  const { t: trText, lang, groupLabel } = useI18n();
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
   const [cwd, setCwd] = useState("");
   const [name, setName] = useState("");
+  const [newProjProvider, setNewProjProvider] = useState<Provider | null>(null);
   const [err, setErr] = useState("");
   const [dirList, setDirList] = useState<DirectoryListing | null>(null);
   const [presetProjectId, setPresetProjectId] = useState<string | null>(null);
@@ -285,15 +355,24 @@ export function Sidebar({
     window.addEventListener("mouseup", onUp);
   };
 
+  const effectiveProjProvider = newProjProvider ?? defaultProvider;
+
+  const isProviderInstalled = (p: Provider): boolean => {
+    if (providers.length === 0) return true;
+    const info = providers.find((x) => x.id === p);
+    return info ? info.installed : true;
+  };
+
   const openFolderPicker = async () => {
     if (window.bridgeDesktop?.pickDirectory) {
       const picked = await window.bridgeDesktop.pickDirectory();
       if (picked) {
-        await onCreateProject("", picked);
+        await onCreateProject("", picked, defaultProvider);
         return;
       }
     }
     setAdding((v) => !v);
+    setNewProjProvider(null);
     setErr("");
     if (!adding) {
       const listing = await api.listDirs().catch(() => null);
@@ -317,12 +396,13 @@ export function Sidebar({
     if (!cwd.trim()) return;
     setErr("");
     try {
-      await onCreateProject(name.trim(), cwd.trim());
+      await onCreateProject(name.trim(), cwd.trim(), effectiveProjProvider);
       setCwd("");
       setName("");
+      setNewProjProvider(null);
       setAdding(false);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "프로젝트 추가 실패");
+      setErr(ex instanceof Error ? ex.message : trText("프로젝트 추가 실패", "Failed to add project"));
     }
   };
 
@@ -333,7 +413,7 @@ export function Sidebar({
       setPresetProjectId(null);
       setUseWorktree(false);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "세션 생성 실패");
+      setErr(ex instanceof Error ? ex.message : trText("세션 생성 실패", "Failed to create session"));
     }
   };
 
@@ -373,6 +453,77 @@ export function Sidebar({
     .slice(0, 9)
     .forEach((t, idx) => shortcutByThreadId.set(t.id, idx + 1));
 
+  const sessionPresets: ThreadPreset[] = (() => {
+    const primary = defaultProvider;
+    const primaryModel = getDefaultModelForProvider(primary, providers);
+    const otherInstalled = providers.find((p) => p.installed && p.id !== primary)?.id;
+    const fallbackVerifier: Provider = otherInstalled ?? (primary === "claude" ? "agy" : "claude");
+    const verifierModel = getVerifierModelForProvider(fallbackVerifier, providers);
+
+    const quick: ThreadPreset[] = [
+      {
+        label: trText(
+          `기본 단독: ${providerFullName(primary)}`,
+          `Default single: ${providerFullName(primary)}`
+        ),
+        desc: trText(
+          `${primaryModel} 모델로 단독 세션 시작`,
+          `Start a single session with ${primaryModel}`
+        ),
+        mode: "single",
+        primary_provider: primary,
+        primary_model: primaryModel,
+        primary_effort: "high",
+        verifier_provider: fallbackVerifier,
+        verifier_model: verifierModel,
+        verifier_effort: "medium",
+        auto_verify: false,
+      },
+    ];
+
+    if (otherInstalled) {
+      quick.push({
+        label: trText(
+          `기본 페어: ${providerFullName(primary)} + ${shortProvider(otherInstalled)} 검증`,
+          `Default pair: ${providerFullName(primary)} + ${shortProvider(otherInstalled)} verifier`
+        ),
+        desc: trText(
+          `${primaryModel} 구현 후 ${shortProvider(otherInstalled)} 자동 교차 검증`,
+          `Implement with ${primaryModel}, auto-verify with ${shortProvider(otherInstalled)}`
+        ),
+        mode: "pair",
+        primary_provider: primary,
+        primary_model: primaryModel,
+        primary_effort: "high",
+        verifier_provider: otherInstalled,
+        verifier_model: verifierModel,
+        verifier_effort: "medium",
+        auto_verify: true,
+      });
+    }
+
+    const localized = getLocalizedPresets(lang);
+    const curated =
+      providers.length > 0
+        ? [
+            ...localized.filter(
+              (pr) =>
+                isProviderInstalled(pr.primary_provider) &&
+                (pr.mode === "single" || isProviderInstalled(pr.verifier_provider))
+            ),
+            ...localized.filter(
+              (pr) =>
+                !(
+                  isProviderInstalled(pr.primary_provider) &&
+                  (pr.mode === "single" || isProviderInstalled(pr.verifier_provider))
+                )
+            ),
+          ]
+        : localized;
+
+    return [...quick, ...curated];
+  })();
+
   return (
     <aside
       ref={asideRef}
@@ -380,7 +531,11 @@ export function Sidebar({
       style={{ width }}
       aria-hidden={collapsed || undefined}
     >
-      <div className="sidebar-resizer" onMouseDown={startResize} title="드래그해 사이드바 폭 조절" />
+      <div
+        className="sidebar-resizer"
+        onMouseDown={startResize}
+        title={trText("드래그해 사이드바 폭 조절", "Drag to resize sidebar")}
+      />
       <div className="sidebar-top">
         <div className="brand">
           <span>Bridge</span>
@@ -388,7 +543,7 @@ export function Sidebar({
         <button
           className="icon-btn"
           type="button"
-          title="프로젝트 폴더 추가"
+          title={trText("프로젝트 폴더 추가", "Add project folder")}
           onClick={() => void openFolderPicker()}
         >
           <FolderPlus size={14} />
@@ -399,14 +554,14 @@ export function Sidebar({
         <Search size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
         <input
           type="text"
-          placeholder="세션 검색 (초성)"
+          placeholder={trText("세션 검색 (초성)", "Search sessions")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         <button
           type="button"
           className="kbd-pill"
-          title="빠른 세션 전환 (/go)"
+          title={trText("빠른 세션 전환 (/go)", "Quick session switcher (/go)")}
           onClick={onOpenGoPalette}
         >
           ⌘K
@@ -417,16 +572,40 @@ export function Sidebar({
         <form className="add-project-form" onSubmit={handleAddProject}>
           <input
             type="text"
-            placeholder="폴더 경로 입력 또는 아래에서 선택"
+            placeholder={trText("폴더 경로 입력 또는 아래에서 선택", "Enter folder path or choose below")}
             value={cwd}
             onChange={(e) => setCwd(e.target.value)}
           />
           <input
             type="text"
-            placeholder="표시 이름 (비우면 폴더명)"
+            placeholder={trText("표시 이름 (비우면 폴더명)", "Display name (defaults to folder name)")}
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
+          <div className="proj-group-pills" style={{ alignItems: "center" }}>
+            <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginRight: 2 }}>
+              {trText("기본 프로바이더", "Default provider")}
+            </span>
+            {PROVIDER_CHOICES.map((opt) => {
+              const info = providers.find((p) => p.id === opt.id);
+              const installed = !info || info.installed;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mini-btn ${effectiveProjProvider === opt.id ? "active" : ""}`}
+                  disabled={providers.length > 0 && !installed}
+                  title={info ? (info.installed ? info.version : trText("미설치", "Not installed")) : opt.label}
+                  onClick={() => {
+                    setNewProjProvider(opt.id);
+                    onChangeDefaultProvider(opt.id);
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
           {dirList && (
             <div className="dir-browser">
               <div className="dir-shortcuts">
@@ -446,7 +625,7 @@ export function Sidebar({
                     className="mini-btn"
                     onClick={() => void browseDir(dirList.parent!)}
                   >
-                    상위 폴더
+                    {trText("상위 폴더", "Parent folder")}
                   </button>
                 )}
               </div>
@@ -458,7 +637,7 @@ export function Sidebar({
                     className="dir-entry"
                     onClick={() => setCwd(d.path)}
                     onDoubleClick={() => void browseDir(d.path)}
-                    title="클릭: 선택, 더블클릭: 들어가기"
+                    title={trText("클릭: 선택, 더블클릭: 들어가기", "Click: select, double-click: open")}
                   >
                     <Folder size={12} />
                     <span className="thread-item-title">{d.name}</span>
@@ -471,10 +650,10 @@ export function Sidebar({
           {err && <div style={{ color: "var(--danger)", fontSize: 12 }}>{err}</div>}
           <div className="add-project-actions">
             <button type="button" className="icon-btn" onClick={() => setAdding(false)}>
-              취소
+              {trText("취소", "Cancel")}
             </button>
             <button type="submit" className="primary-btn">
-              이 폴더 추가
+              {trText("이 폴더 추가", "Add folder")}
             </button>
           </div>
         </form>
@@ -494,7 +673,7 @@ export function Sidebar({
                   }
                 >
                   <span className="sidebar-group-head-left">
-                    <span>{group}</span>
+                    <span>{groupLabel(group)}</span>
                   </span>
                   <span className="sidebar-group-head-right">
                     <span className="sidebar-group-count">{groupList.length}</span>
@@ -592,7 +771,7 @@ export function Sidebar({
                           <button
                             type="button"
                             className="project-remove-btn"
-                            title="프로젝트 이름과 그룹 변경"
+                            title={trText("프로젝트 이름과 그룹 변경", "Edit project name, group, and provider")}
                             onClick={() => {
                               if (editingProjId === proj.id) {
                                 setEditingProjId(null);
@@ -608,11 +787,17 @@ export function Sidebar({
                             <button
                               type="button"
                               className="project-remove-btn"
-                              title="목록에서 프로젝트 제거 (디스크 파일 유지)"
+                              title={trText(
+                                "목록에서 프로젝트 제거 (디스크 파일 유지)",
+                                "Remove project from list (keeps files on disk)"
+                              )}
                               onClick={() => {
                                 if (
                                   window.confirm(
-                                    `"${proj.name}" 프로젝트를 목록에서 제거할까요? 실제 폴더 파일은 지워지지 않습니다.`
+                                    trText(
+                                      `"${proj.name}" 프로젝트를 목록에서 제거할까요? 실제 폴더 파일은 지워지지 않습니다.`,
+                                      `Remove "${proj.name}" from the project list? Files on disk will not be deleted.`
+                                    )
                                   )
                                 ) {
                                   onDeleteProject(proj.id);
@@ -626,7 +811,7 @@ export function Sidebar({
                             type="button"
                             className="icon-btn"
                             style={{ padding: "1px 3px" }}
-                            title={`${proj.name}에 새 세션 만들기`}
+                            title={trText(`${proj.name}에 새 세션 만들기`, `Create new session in ${proj.name}`)}
                             onClick={() =>
                               setPresetProjectId((cur) => (cur === proj.id ? null : proj.id))
                             }
@@ -649,7 +834,7 @@ export function Sidebar({
                               }
                               if (e.key === "Escape") setEditingProjId(null);
                             }}
-                            placeholder="프로젝트 이름"
+                            placeholder={trText("프로젝트 이름", "Project name")}
                           />
                           <div className="proj-group-pills">
                             {PROJECT_GROUPS.map((g) => (
@@ -665,34 +850,98 @@ export function Sidebar({
                                   setEditingProjId(null);
                                 }}
                               >
-                                {g}
+                                {groupLabel(g)}
                               </button>
                             ))}
+                          </div>
+                          <div className="proj-group-pills">
+                            {PROVIDER_CHOICES.map((opt) => {
+                              const info = providers.find((p) => p.id === opt.id);
+                              const installed = !info || info.installed;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className={`mini-btn ${proj.default_provider === opt.id ? "active" : ""}`}
+                                  disabled={providers.length > 0 && !installed}
+                                  title={
+                                    info
+                                      ? info.installed
+                                        ? info.version
+                                        : trText("미설치", "Not installed")
+                                      : opt.label
+                                  }
+                                  onClick={() => {
+                                    void onUpdateProject(proj.id, {
+                                      name: editingProjName.trim() || proj.name,
+                                      default_provider: opt.id,
+                                    });
+                                    setEditingProjId(null);
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
                       )}
 
                       {presetProjectId === proj.id && (
                         <div className="preset-menu">
-                          <div className="preset-head">새 세션 유형 선택</div>
-                          {THREAD_PRESETS.map((preset) => (
-                            <button
-                              key={preset.label}
-                              type="button"
-                              className="preset-item"
-                              onClick={() => void handlePickPreset(proj.id, preset)}
-                            >
-                              <strong>{preset.label}</strong>
-                              <small>{preset.desc}</small>
-                            </button>
-                          ))}
+                          <div className="preset-head">{trText("기본 프로바이더", "Default provider")}</div>
+                          <div className="proj-group-pills" style={{ padding: "0 4px 5px" }}>
+                            {PROVIDER_CHOICES.map((opt) => {
+                              const info = providers.find((p) => p.id === opt.id);
+                              const installed = !info || info.installed;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className={`mini-btn ${defaultProvider === opt.id ? "active" : ""}`}
+                                  disabled={providers.length > 0 && !installed}
+                                  title={
+                                    info
+                                      ? info.installed
+                                        ? info.version
+                                        : trText("미설치", "Not installed")
+                                      : opt.label
+                                  }
+                                  onClick={() => onChangeDefaultProvider(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="preset-head">{trText("새 세션 유형 선택", "Choose session type")}</div>
+                          {sessionPresets.map((preset) => {
+                            const presetReady =
+                              isProviderInstalled(preset.primary_provider) &&
+                              (preset.mode === "single" || isProviderInstalled(preset.verifier_provider));
+                            return (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                className="preset-item"
+                                style={presetReady ? undefined : { opacity: 0.55 }}
+                                onClick={() => void handlePickPreset(proj.id, preset)}
+                              >
+                                <strong>{preset.label}</strong>
+                                <small>
+                                  {preset.desc}
+                                  {!presetReady ? ` (${trText("CLI 미설치", "CLI not installed")})` : ""}
+                                </small>
+                              </button>
+                            );
+                          })}
                           <label className="preset-wt">
                             <input
                               type="checkbox"
                               checked={useWorktree}
                               onChange={(e) => setUseWorktree(e.target.checked)}
                             />
-                            <span>독립 git worktree 브랜치로 분리</span>
+                            <span>{trText("독립 git worktree 브랜치로 분리", "Isolate in a git worktree branch")}</span>
                           </label>
                         </div>
                       )}
@@ -821,7 +1070,7 @@ export function Sidebar({
                                 <button
                                   type="button"
                                   className={`thread-item-pin ${t.pinned ? "pinned" : ""}`}
-                                  title={t.pinned ? "고정 해제" : "상단 고정"}
+                                  title={t.pinned ? trText("고정 해제", "Unpin") : trText("상단 고정", "Pin to top")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void onTogglePin(t.id, !t.pinned);
@@ -830,14 +1079,14 @@ export function Sidebar({
                                   <Pin size={10} />
                                 </button>
                                 {t.waitingApproval ? (
-                                  <span className="thread-item-sub waiting">승인</span>
+                                  <span className="thread-item-sub waiting">{trText("승인", "Approve")}</span>
                                 ) : (
                                   shortcutNum && <span className="thread-item-kbd">⌘{shortcutNum}</span>
                                 )}
                                 <button
                                   type="button"
                                   className="thread-item-del"
-                                  title="이름 변경"
+                                  title={trText("이름 변경", "Rename")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setEditingId(t.id);
@@ -849,7 +1098,7 @@ export function Sidebar({
                                 <button
                                   type="button"
                                   className="thread-item-del"
-                                  title="아카이브"
+                                  title={trText("아카이브", "Archive")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void onToggleArchive(t.id, true);
@@ -860,7 +1109,7 @@ export function Sidebar({
                                 <button
                                   type="button"
                                   className="thread-item-del"
-                                  title="세션 삭제"
+                                  title={trText("세션 삭제", "Delete session")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onDeleteThread(t.id);
@@ -903,10 +1152,10 @@ export function Sidebar({
                                         <span className="thread-item-title">{sa.role}</span>
                                         <span className="thread-item-sub">
                                           {sa.status === "running"
-                                            ? "실행 중"
+                                            ? trText("실행 중", "Running")
                                             : sa.status === "error"
-                                              ? "오류"
-                                              : "완료"}
+                                              ? trText("오류", "Error")
+                                              : trText("완료", "Done")}
                                         </span>
                                       </div>
                                     ))}
@@ -921,9 +1170,11 @@ export function Sidebar({
                                           if (e.key === "Enter" || e.key === " ") onSelectThread(t.id, "verifier");
                                         }}
                                       >
-                                        <span className="thread-item-title">{verifierName} 검증 세션</span>
+                                        <span className="thread-item-title">
+                                          {trText(`${verifierName} 검증 세션`, `${verifierName} verifier`)}
+                                        </span>
                                         <span className="thread-item-sub">
-                                          {t.verifier_sid ? "연결됨" : "대기"}
+                                          {t.verifier_sid ? trText("연결됨", "Connected") : trText("대기", "Idle")}
                                         </span>
                                       </div>
                                       <div
@@ -936,7 +1187,10 @@ export function Sidebar({
                                         }}
                                       >
                                         <span className="thread-item-title">
-                                          {primaryName} &lt;-&gt; {verifierName} 분할 보기
+                                          {trText(
+                                            `${primaryName} <-> ${verifierName} 분할 보기`,
+                                            `${primaryName} <-> ${verifierName} split view`
+                                          )}
                                         </span>
                                       </div>
                                     </>
@@ -980,7 +1234,7 @@ export function Sidebar({
             >
               {showArchived ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
               <Archive size={11} />
-              <span>아카이브 ({archivedThreads.length})</span>
+              <span>{trText(`아카이브 (${archivedThreads.length})`, `Archived (${archivedThreads.length})`)}</span>
             </button>
             {showArchived &&
               archivedThreads.map((t) => (
@@ -999,7 +1253,7 @@ export function Sidebar({
                   <button
                     type="button"
                     className="thread-item-del"
-                    title="아카이브 복원"
+                    title={trText("아카이브 복원", "Restore from archive")}
                     onClick={(e) => {
                       e.stopPropagation();
                       void onToggleArchive(t.id, false);
@@ -1015,13 +1269,15 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <span>
-          {health ? `서버 ${health.rssMB} MB` : "연결 확인 중"}
-          {concurrentRuns > 0 ? ` (실행 ${concurrentRuns}/5)` : ""}
+          {health
+            ? trText(`서버 ${health.rssMB} MB`, `Server ${health.rssMB} MB`)
+            : trText("연결 확인 중", "Connecting")}
+          {concurrentRuns > 0 ? trText(` (실행 ${concurrentRuns}/5)`, ` (Active ${concurrentRuns}/5)`) : ""}
         </span>
         <button
           type="button"
           className="icon-btn"
-          title={theme === "dark" ? "라이트 모드" : "다크 모드"}
+          title={theme === "dark" ? trText("라이트 모드", "Light mode") : trText("다크 모드", "Dark mode")}
           onClick={onToggleTheme}
         >
           {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}

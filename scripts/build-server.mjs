@@ -32,7 +32,7 @@ await Promise.all([
   }),
 ]);
 
-// Compile native macOS Computer Use helper incrementally when on macOS
+// Compile native macOS Computer Use helper incrementally when on macOS (optional if swiftc is unavailable)
 if (process.platform === "darwin") {
   const swiftSrc = path.join(root, "scripts/mac-gui.swift");
   const binOut = path.join(root, "dist-server/mac-gui");
@@ -41,12 +41,17 @@ if (process.platform === "darwin") {
       !fs.existsSync(binOut) ||
       fs.statSync(swiftSrc).mtimeMs > fs.statSync(binOut).mtimeMs;
     if (needsBuild) {
-      execFileSync(
-        "swiftc",
-        ["-O", "-framework", "AppKit", "-framework", "ApplicationServices", swiftSrc, "-o", binOut],
-        { stdio: "inherit" }
-      );
-      console.log(`  dist-server/mac-gui  (compiled)`);
+      try {
+        execFileSync(
+          "swiftc",
+          ["-O", "-framework", "AppKit", "-framework", "ApplicationServices", swiftSrc, "-o", binOut],
+          { stdio: "inherit" }
+        );
+        console.log(`  dist-server/mac-gui  (compiled)`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`  [warn] Skipping optional macOS Computer Use helper (swiftc unavailable or failed): ${msg}`);
+      }
     }
   }
 }

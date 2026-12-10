@@ -1,39 +1,67 @@
 # Bridge
 
-A lightweight, local-first macOS desktop app and mobile PWA that orchestrates **Claude Code (`claude`)**, **Antigravity (`agy`)**, and **Codex (`codex`)** CLIs from a single workspace.
+[English](README.md) | [한국어](README.ko.md)
+
+**A Chat-first macOS desktop app and mobile PWA for orchestrating Claude Code (`claude`), Antigravity (`agy`), and Codex (`codex`) CLIs in one workspace.**
+
+Most multi-agent orchestrators wrap terminal multiplexers (`tmux`), split TTY grids, or Kanban boards. Bridge takes a **Chat-first UI** approach instead: clean multi-step streaming threads, collapsible tool timelines, inline cross-verification (`PASS / REVISE`), one-click permission approvals, and an on-demand right drawer for Git diffs, files, browser preview, and PTY terminal.
 
 Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook while keeping your existing local CLIs, subscriptions, rules, skills, and MCP servers intact.
 
-> **Platform note:** Built primarily for **macOS** (Apple Silicon / Intel) and shared as-is under the MIT License. The web server and UI run on Node.js 22+, while the packaged `.app` shell and macOS Computer Use MCP helper (`scripts/mac-gui.swift`) are macOS-only.
+![Bridge Chat-first Desktop UI](docs/screenshots/desktop-chat.png)
+
+## Why Chat-first UI?
+
+| | Terminal Multiplexer / Kanban Tools | Bridge (Chat-first) |
+| --- | --- | --- |
+| **Primary surface** | Raw ANSI panes or ticket boards | Clean messaging threads with structured tool cards and diffs |
+| **Multi-CLI workflow** | Separate windows or manual copy-paste | Switch or pair `claude`, `agy`, and `codex` inside the same thread |
+| **Cross-verification** | Manual review across tabs | Built-in pair mode with automatic `VERDICT: PASS / REVISE` handoffs |
+| **Mobile control** | Hard to read raw terminal output on a phone | Native-feeling Tailscale PWA with swipe drawers and tap approvals |
+| **Language** | English only | Instant **KO / EN** UI toggle in the top bar (auto-detects browser language) |
+
+## Screenshots
+
+<details open>
+<summary><strong>Desktop + Live Git Diff Drawer &amp; Mobile PWA</strong></summary>
+
+![Bridge Desktop with Live Git Diff Drawer](docs/screenshots/desktop-drawer.png)
+
+<p align="center">
+  <img src="docs/screenshots/mobile-pwa.png" alt="Bridge Mobile PWA" width="320" />
+</p>
+
+</details>
 
 ## Features
 
-- **Multi-CLI Unified Workspace**: Drive `claude`, `agy` (persistent ACP daemon), and `codex` from one React + Electron interface, with live streaming, subagent stream isolation, and automatic recovery for corrupted sessions.
-- **Pair Mode and Cross-Verification**: Run a primary agent alongside an independent verifier agent (manual `/verify` or automatic handoff rounds) with explicit `VERDICT: PASS / REVISE` detection.
-- **Built-in Bridge MCP Server (`server/mcp-bridge.ts`)**: Exposes session orchestration tools (`bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`) and optional macOS Computer Use tools (`computer_windows`, `computer_screenshot`, `computer_click`, `computer_type`, `computer_key`, `computer_scroll`, `computer_activate_app`) to running agents.
-- **Git Worktree Isolation and Right Drawer Tools**: Per-thread git worktrees, live Diff view, document preview, embedded browser pane, integrated PTY terminal (`xterm.js`), and environment/MCP inspector.
-- **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor sessions, approve permission prompts, and send instructions from your phone with swipe navigation.
-- **Slash Commands and Fuzzy Jump**: Built-in `/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`, skill autocomplete, and `Cmd+K` fuzzy palette.
+- **Chat-first Multi-CLI Workspace**: Drive `claude`, `agy` (persistent ACP daemon), and `codex` from one React + Electron app, with automatic detection of installed CLIs, user-selectable default provider, subagent stream isolation, and automatic recovery for interrupted sessions.
+- **Pair Mode and Cross-Verification**: Pair a primary agent with an independent verifier agent (manual `/verify` or automatic handoff rounds) with explicit `VERDICT: PASS / REVISE` badges and one-click revision handoffs.
+- **Built-in Bridge MCP Server (`server/mcp-bridge.ts`)**: Exposes full session lifecycle tools (`bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session`) so agents can spawn, monitor, message, and cleanly close/archive child sessions on their own, plus optional macOS Computer Use tools (`computer_*`).
+- **On-Demand Right Drawer**: Keep the chat focused, and open Git Diff, file preview with zoom, embedded browser pane, integrated PTY terminal (`xterm.js`), and environment/MCP/context inspector only when needed.
+- **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor runs, approve prompts, and steer agents from your phone without installing a separate mobile app.
+- **KO / EN Bilingual UI & Power Shortcuts**: Switch languages anytime from the top bar (`KO / EN`), jump across sessions with `Cmd+K` (including Korean chosung search), rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
 
 ## Architecture
 
 ```text
-Electron Shell (electron/main.cjs)  <--->  Mobile PWA (over Tailscale whois guard)
-                |
+Electron Desktop Shell (electron/main.cjs)  <--->  Mobile PWA (Tailscale whois guard)
+                      |
         Hono Local Server (server/index.ts, Node 22+ built-in node:sqlite)
-                |
+                      |
         Orchestrator (server/orchestrator.ts)
         ├── Claude Adapter (claude -p stream-json --resume)
         ├── AGY Adapter    (persistent agy acp daemon)
         ├── Codex Adapter  (codex exec)
-        └── Bridge MCP     (server/mcp-bridge.ts + mac-gui Swift helper)
+        └── Bridge MCP     (server/mcp-bridge.ts + optional mac-gui Swift helper)
 ```
 
 ## Prerequisites
 
-- **macOS** (for `.app` packaging and `mac-gui` helper)
 - **Node.js 22+** (uses built-in `node:sqlite`)
-- One or more agent CLIs installed and authenticated locally:
+- **macOS** recommended for `/Applications/Bridge.app` packaging and optional macOS Computer Use MCP (`scripts/mac-gui.swift`)
+- *(Optional)* **Xcode Command Line Tools (`swiftc`)** for the macOS Computer Use helper (automatically skipped during build if unavailable)
+- One or more agent CLIs installed and authenticated locally (Bridge auto-detects installed CLIs and lets you pick the default provider in the UI):
   - `claude` (Claude Code CLI)
   - `agy` (Antigravity CLI)
   - `codex` (OpenAI Codex CLI)
@@ -50,7 +78,7 @@ npm install
 ### Run in Development (Web + Server)
 
 ```bash
-# Terminal 1: API & WebSocket/SSE server on :4173
+# Terminal 1: API & SSE server on :4173
 npm run dev:server
 
 # Terminal 2: Vite frontend
@@ -84,6 +112,7 @@ Bridge works out of the box with zero configuration. Optional environment variab
 | --- | --- |
 | `PORT` | Local server port (default `4173`) |
 | `BRIDGE_DB_PATH` | SQLite database file path (default `./.data/bridge.sqlite`) |
+| `BRIDGE_DEFAULT_PROVIDER` | Default CLI provider (`claude`, `agy`, or `codex`; auto-detects installed CLI if unset) |
 | `BRIDGE_EXTRA_SHORTCUTS` | Extra folder shortcuts in the directory picker (`label=/path,label2=~/path`) |
 | `BRIDGE_GROUP_RULES` | Custom project group auto-assignment (`keyword:GroupName,...`) |
 | `BRIDGE_NOTIFY_WEBHOOK_URL` | Optional HTTPS webhook for approval and long-task alerts |

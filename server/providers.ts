@@ -23,36 +23,36 @@ export interface ProviderInfo {
 }
 
 const CLAUDE_MODELS: ModelOption[] = [
-  { id: "opus", label: "Claude Opus 5.5", desc: "Main 및 기본 구현, 아키텍처 설계와 정밀 디버깅" },
-  { id: "sonnet", label: "Claude Sonnet 5.5", desc: "빠른 구현, 코딩 하위 작업, 교차 검증" },
-  { id: "haiku", label: "Claude Haiku", desc: "단순 반복 수정과 가벼운 조회" },
+  { id: "opus", label: "Claude Opus", desc: "Architecture design, complex implementation, and deep debugging" },
+  { id: "sonnet", label: "Claude Sonnet", desc: "Fast coding, subagent delegation, and cross-verification" },
+  { id: "haiku", label: "Claude Haiku", desc: "Quick edits and lightweight lookups" },
 ];
 
 const CODEX_MODELS: ModelOption[] = [
-  { id: "gpt-6.1-sol", label: "Codex GPT-6.1 Sol", desc: "독립 코드 리뷰, 버그 사냥, 테스트 검증" },
-  { id: "gpt-5.4", label: "Codex GPT-5.4", desc: "안정적인 범용 구현 및 리뷰" },
-  { id: "o3", label: "OpenAI o3", desc: "복잡한 알고리즘과 추론 문제" },
+  { id: "gpt-6.1-sol", label: "Codex GPT-6.1 Sol", desc: "Independent code review, bug hunting, and test verification" },
+  { id: "gpt-5.4", label: "Codex GPT-5.4", desc: "Reliable general-purpose coding and review" },
+  { id: "o3", label: "OpenAI o3", desc: "Complex algorithms and deep reasoning" },
 ];
 
 const FALLBACK_AGY_MODELS: ModelOption[] = [
-  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "기본 구현, 계획 검토, 경계 조건 분석" },
-  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", desc: "균형 잡힌 속도와 품질" },
-  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", desc: "빠른 요약, 단순 탐색, 테스트" },
-  { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", desc: "고난도 디버깅과 깊은 설계(High 실패 시)" },
-  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", desc: "빠른 응답과 한국어 윤문 보조" },
-  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", desc: "긴 컨텍스트 분석" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "Core implementation, planning, and edge-case analysis" },
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", desc: "Balanced speed and quality" },
+  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", desc: "Fast summaries, exploration, and tests" },
+  { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", desc: "Deep debugging and complex design" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", desc: "Fast responses and writing polish" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", desc: "Long-context analysis" },
 ];
 
 function describeAgyModel(id: string): string {
-  if (id.includes("neon-xhigh")) return "고난도 디버깅과 깊은 설계";
-  if (id.includes("neon-high")) return "기본 구현, 계획 검토, 경계 조건 분석";
-  if (id.includes("neon-medium")) return "균형 잡힌 속도와 품질";
-  if (id.includes("neon-low")) return "빠른 요약과 가벼운 탐색";
-  if (id.includes("hydrogen")) return "빠른 응답과 윤문 보조";
-  if (id.includes("carbon")) return "긴 컨텍스트 분석";
-  if (id.includes("orchestrator")) return "복합 작업 오케스트레이션";
-  if (id.includes("claude")) return "Antigravity 경유 Claude 모델";
-  return "Antigravity 지원 모델";
+  if (id.includes("neon-xhigh")) return "Deep debugging and complex design";
+  if (id.includes("neon-high")) return "Core implementation, planning, and edge-case analysis";
+  if (id.includes("neon-medium")) return "Balanced speed and quality";
+  if (id.includes("neon-low")) return "Fast summaries and lightweight exploration";
+  if (id.includes("hydrogen")) return "Fast responses and writing polish";
+  if (id.includes("carbon")) return "Long-context analysis";
+  if (id.includes("orchestrator")) return "Multi-step task orchestration";
+  if (id.includes("claude")) return "Claude model via Antigravity";
+  return "Antigravity model";
 }
 
 async function checkVersion(bin: string, args = ["--version"]): Promise<{ ok: boolean; version: string }> {
@@ -65,6 +65,47 @@ async function checkVersion(bin: string, args = ["--version"]): Promise<{ ok: bo
 }
 
 let cachedProviders: { at: number; data: ProviderInfo[] } | null = null;
+
+function hasBinOnPathSync(binName: string): boolean {
+  if (binName.includes(path.sep)) return fs.existsSync(binName);
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    if (fs.existsSync(path.join(dir, binName))) return true;
+  }
+  return false;
+}
+
+export function detectInstalledProvidersSync(): Provider[] {
+  const home = os.homedir();
+  const claudeOk = fs.existsSync(path.join(home, ".local/bin/claude")) || hasBinOnPathSync("claude");
+  const agyOk = fs.existsSync(path.join(home, ".local/bin/agy")) || hasBinOnPathSync("agy");
+  const codexBin = process.env.CODEX_BIN || "codex";
+  const codexOk = hasBinOnPathSync(codexBin);
+  const installed: Provider[] = [];
+  if (claudeOk) installed.push("claude");
+  if (agyOk) installed.push("agy");
+  if (codexOk) installed.push("codex");
+  return installed;
+}
+
+export function getDefaultProviderSync(): Provider {
+  const envPref = process.env.BRIDGE_DEFAULT_PROVIDER?.trim().toLowerCase();
+  if (envPref === "claude" || envPref === "agy" || envPref === "codex") return envPref;
+  const installed = detectInstalledProvidersSync();
+  return installed[0] ?? "claude";
+}
+
+export function getDefaultVerifierSync(primary: Provider): Provider {
+  const installed = detectInstalledProvidersSync().filter((p) => p !== primary);
+  if (installed.length > 0) return installed[0];
+  return primary === "claude" ? "codex" : "claude";
+}
+
+export function defaultModelForProvider(p: Provider): string {
+  if (p === "claude") return "sonnet";
+  if (p === "codex") return "gpt-6.1-sol";
+  return "gemini-4-neon-high";
+}
 
 export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]> {
   if (!force && cachedProviders && Date.now() - cachedProviders.at < 5 * 60_000) {
@@ -106,27 +147,27 @@ export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]
 
   const data: ProviderInfo[] = [
     {
-      id: "agy",
-      name: "Antigravity (Neon)",
-      installed: agyVer.ok,
-      version: agyVer.version,
-      desc: "기존 ~/.gemini 규칙, MCP, Notion/Figma ask 보호 규칙을 그대로 사용합니다.",
-      models: agyModels,
-    },
-    {
       id: "claude",
       name: "Claude Code",
       installed: claudeVer.ok,
       version: claudeVer.version,
-      desc: "기존 CLAUDE.md, 프로젝트 MEMORY.md, 로컬 및 claude.ai MCP를 그대로 사용합니다.",
+      desc: "Uses your local CLAUDE.md, MEMORY.md, skills, and MCP servers.",
       models: CLAUDE_MODELS,
+    },
+    {
+      id: "agy",
+      name: "Antigravity (AGY)",
+      installed: agyVer.ok,
+      version: agyVer.version,
+      desc: "Uses your local ~/.gemini rules, skills, and MCP servers via persistent ACP daemon.",
+      models: agyModels,
     },
     {
       id: "codex",
       name: "Codex CLI",
       installed: codexVer.ok,
       version: codexVer.version,
-      desc: "기존 ~/.codex/config.toml 설정으로 독립 리뷰와 구현을 실행합니다.",
+      desc: "Uses your ~/.codex/config.toml for independent review and implementation.",
       models: CODEX_MODELS,
     },
   ];

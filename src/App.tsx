@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, LayoutGrid, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
 import { api } from "./api";
+import { tr, useI18n } from "./i18n";
 import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
 import { Composer, type AgentBandItem, type SlashAction } from "./components/Composer";
@@ -22,6 +23,7 @@ import type {
   ProjectEnvReport,
   ProjectGroup,
   ProjectRecord,
+  Provider,
   ProviderInfo,
   SubagentSummary,
   ThreadRecord,
@@ -70,7 +72,57 @@ function sortThreads(list: ThreadRecord[]): ThreadRecord[] {
   });
 }
 
+const DEFAULT_PROVIDER_STORAGE_KEY = "bridge.defaultProvider";
+
+const PROVIDER_CHOICES: Array<{ id: Provider; label: string }> = [
+  { id: "claude", label: "Claude Code" },
+  { id: "agy", label: "Antigravity" },
+  { id: "codex", label: "Codex" },
+];
+
+function isProvider(v: string | null | undefined): v is Provider {
+  return v === "claude" || v === "agy" || v === "codex";
+}
+
+function getDefaultModelForProvider(provider: Provider, providers: ProviderInfo[]): string {
+  const info = providers.find((p) => p.id === provider);
+  if (info && info.models.length > 0) return info.models[0].id;
+  if (provider === "claude") return "opus";
+  if (provider === "codex") return "gpt-6.1-sol";
+  return "gemini-4-neon-high";
+}
+
+function getVerifierModelForProvider(provider: Provider, providers: ProviderInfo[]): string {
+  const info = providers.find((p) => p.id === provider);
+  if (provider === "claude") {
+    const sonnet = info?.models.find((m) => m.id === "sonnet");
+    return sonnet?.id ?? info?.models[0]?.id ?? "sonnet";
+  }
+  if (info && info.models.length > 0) return info.models[0].id;
+  if (provider === "codex") return "gpt-6.1-sol";
+  return "gemini-4-neon-high";
+}
+
+function pickVerifierProviderFor(
+  primary: Provider,
+  providers: ProviderInfo[]
+): { provider: Provider; hasDistinctInstalled: boolean } {
+  const installedOthers = providers.filter((p) => p.installed && p.id !== primary);
+  if (installedOthers.length > 0) {
+    const preferred =
+      primary !== "claude"
+        ? installedOthers.find((p) => p.id === "claude") ?? installedOthers[0]
+        : installedOthers[0];
+    return { provider: preferred.id, hasDistinctInstalled: true };
+  }
+  return {
+    provider: primary === "claude" ? "agy" : "claude",
+    hasDistinctInstalled: false,
+  };
+}
+
 export default function App() {
+  const { lang, toggleLang, t, groupLabel } = useI18n();
   const [themePref, setThemePref] = useState<"system" | "light" | "dark">(() => {
     const saved = localStorage.getItem("bridge-theme");
     if (saved === "dark" || saved === "light") return saved;
@@ -88,6 +140,24 @@ export default function App() {
   });
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [defaultProvider, setDefaultProvider] = useState<Provider>(() => {
+    try {
+      const saved = localStorage.getItem(DEFAULT_PROVIDER_STORAGE_KEY);
+      if (isProvider(saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return "claude";
+  });
+
+  const handleChangeDefaultProvider = useCallback((next: Provider) => {
+    setDefaultProvider(next);
+    try {
+      localStorage.setItem(DEFAULT_PROVIDER_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, []);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -418,6 +488,22 @@ export default function App() {
     ]);
     setHealth(h);
     setProviders(provRes.providers);
+    const installedIds = provRes.providers.filter((p) => p.installed).map((p) => p.id);
+    let savedPref: Provider | null = null;
+    try {
+      const raw = localStorage.getItem(DEFAULT_PROVIDER_STORAGE_KEY);
+      if (isProvider(raw)) savedPref = raw;
+    } catch {
+      // ignore
+    }
+    const serverDefault = isProvider(provRes.defaultProvider) ? provRes.defaultProvider : null;
+    const resolvedDefault: Provider =
+      savedPref && (installedIds.length === 0 || installedIds.includes(savedPref))
+        ? savedPref
+        : serverDefault && (installedIds.length === 0 || installedIds.includes(serverDefault))
+          ? serverDefault
+          : installedIds[0] ?? serverDefault ?? savedPref ?? "claude";
+    setDefaultProvider(resolvedDefault);
     setProjects(sortProjects(pRes.projects));
     const sorted = sortThreads(tRes.threads);
     setThreads(sorted);
@@ -737,8 +823,8 @@ export default function App() {
         if (wasRunningRef.current && !data.running && document.hidden) {
           if (typeof Notification !== "undefined" && Notification.permission === "granted") {
             try {
-              new Notification("Bridge 작업 완료", {
-                body: activeThreadTitleRef.current || "세션 실행이 완료되었습니다.",
+              new Notification(tr("Bridge 작업 완료", "Bridge task completed"), {
+                body: activeThreadTitleRef.current || tr("세션 실행이 완료되었습니다.", "Session run completed."),
               });
             } catch {
               // ignore
@@ -749,8 +835,8 @@ export default function App() {
         setRunning(data.running);
         if (!data.running) setRunStage("");
         else if (data.stage === "verifier") {
-          const r = data.round ? `라운드 ${data.round} ` : "";
-          setRunStage(`${r}교차 검증 중`);
+          const r = data.round ? tr(`라운드 ${data.round} `, `Round ${data.round} `) : "";
+          setRunStage(tr(`${r}교차 검증 중`, `${r}Cross-verifying`));
         } else {
           setRunStage("");
         }
@@ -775,25 +861,25 @@ export default function App() {
 
   const mergedBandItems = useMemo(() => {
     const waitingOther: AgentBandItem[] = threads
-      .filter((t) => t.waitingApproval && t.id !== selectedThreadId)
-      .map((t) => ({
-        id: `wait:${t.id}`,
-        label: `승인 대기: ${t.title}`,
-        startedAt: Date.parse(t.updated_at) || Date.now(),
+      .filter((th) => th.waitingApproval && th.id !== selectedThreadId)
+      .map((th) => ({
+        id: `wait:${th.id}`,
+        label: t(`승인 대기: ${th.title}`, `Approval needed: ${th.title}`),
+        startedAt: Date.parse(th.updated_at) || Date.now(),
         status: "waiting",
-        threadId: t.id,
+        threadId: th.id,
       }));
     const otherRunning: AgentBandItem[] = threads
-      .filter((t) => t.running && !t.waitingApproval && t.id !== selectedThreadId)
-      .map((t) => ({
-        id: `thread:${t.id}`,
-        label: `세션 실행 중: ${t.title}`,
-        startedAt: Date.parse(t.updated_at) || Date.now(),
+      .filter((th) => th.running && !th.waitingApproval && th.id !== selectedThreadId)
+      .map((th) => ({
+        id: `thread:${th.id}`,
+        label: t(`세션 실행 중: ${th.title}`, `Running: ${th.title}`),
+        startedAt: Date.parse(th.updated_at) || Date.now(),
         status: "running",
-        threadId: t.id,
+        threadId: th.id,
       }));
     return [...waitingOther, ...bandItems, ...otherRunning];
-  }, [bandItems, threads, selectedThreadId]);
+  }, [bandItems, threads, selectedThreadId, t]);
 
   // Latest context size, cumulative output tokens & idle >60m + context >300k nudge
   const { latestContextTokens, exactContextUsed, totalOutTokens, idleNudge } = useMemo(() => {
@@ -850,18 +936,27 @@ export default function App() {
     }
   };
 
-  const handleCreateProject = async (name: string, cwd: string) => {
-    const res = await api.createProject({ name, cwd });
+  const handleCreateProject = async (name: string, cwd: string, chosenProvider?: Provider) => {
+    const primaryProvider = chosenProvider ?? defaultProvider;
+    const primaryModel = getDefaultModelForProvider(primaryProvider, providers);
+    const verifierPick = pickVerifierProviderFor(primaryProvider, providers);
+    const verifierModel = getVerifierModelForProvider(verifierPick.provider, providers);
+    const res = await api.createProject({
+      name,
+      cwd,
+      default_mode: verifierPick.hasDistinctInstalled ? "pair" : "single",
+      default_provider: primaryProvider,
+    });
     const tRes = await api.createThread({
       project_id: res.project.id,
-      mode: "pair",
-      primary_provider: "agy",
-      primary_model: "gemini-4-neon-high",
+      mode: verifierPick.hasDistinctInstalled ? "pair" : "single",
+      primary_provider: primaryProvider,
+      primary_model: primaryModel,
       primary_effort: "high",
-      verifier_provider: "claude",
-      verifier_model: "sonnet",
+      verifier_provider: verifierPick.provider,
+      verifier_model: verifierModel,
       verifier_effort: "medium",
-      auto_verify: true,
+      auto_verify: verifierPick.hasDistinctInstalled,
     });
     setProjects((prev) => [res.project, ...prev.filter((p) => p.id !== res.project.id)]);
     setThreads((prev) => sortThreads([tRes.thread, ...prev]));
@@ -869,7 +964,10 @@ export default function App() {
     setViewMode("all");
   };
 
-  const handleUpdateProject = async (id: string, patch: { name?: string; group_name?: ProjectGroup }) => {
+  const handleUpdateProject = async (
+    id: string,
+    patch: { name?: string; group_name?: ProjectGroup; default_provider?: Provider }
+  ) => {
     const res = await api.updateProject(id, patch);
     setProjects((prev) => prev.map((p) => (p.id === id ? res.project : p)));
     if (activeProject?.id === id) setActiveProject(res.project);
@@ -982,7 +1080,7 @@ export default function App() {
     try {
       await api.resolvePermission(activeThread.id, requestId, optionId);
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "승인 응답 전송 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("승인 응답 전송 실패", "Failed to send approval response"));
     }
   };
 
@@ -995,7 +1093,7 @@ export default function App() {
       return nextMap;
     });
     setThreads((prev) => {
-      const next = prev.filter((t) => t.id !== id);
+      const next = prev.filter((th) => th.id !== id);
       if (selectedThreadId === id) setSelectedThreadId(next[0]?.id ?? null);
       return next;
     });
@@ -1007,9 +1105,9 @@ export default function App() {
     try {
       const res = await api.updateThread(activeThread.id, patch);
       setActiveThread(res.thread);
-      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "설정 변경 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("설정 변경 실패", "Failed to update settings"));
     }
   };
 
@@ -1024,7 +1122,12 @@ export default function App() {
       void Notification.requestPermission().catch(() => {});
     }
     if (concurrentRuns >= 5 && !opts?.steer && !opts?.interrupt) {
-      setErrorBanner("동시 실행 세션이 5개 상한에 도달했습니다. 16GB 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다.");
+      setErrorBanner(
+        t(
+          "동시 실행 세션이 5개 상한에 도달했습니다. 16GB 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다.",
+          "Reached 5 concurrent running sessions. Consider finishing idle sessions first to avoid memory pressure."
+        )
+      );
     } else {
       setErrorBanner("");
     }
@@ -1044,7 +1147,7 @@ export default function App() {
       return true;
     } catch (ex) {
       if (!opts?.steer && !opts?.interrupt) {
-        setErrorBanner(ex instanceof Error ? ex.message : "메시지 전송 실패");
+        setErrorBanner(ex instanceof Error ? ex.message : t("메시지 전송 실패", "Failed to send message"));
       }
       return false;
     }
@@ -1056,7 +1159,7 @@ export default function App() {
     try {
       const res = await api.rewindThread(activeThread.id, turnId);
       setActiveThread(res.thread);
-      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
       setTurns(res.turns);
       setHandoffs(res.handoffs);
       setRunning(false);
@@ -1067,9 +1170,14 @@ export default function App() {
         undoToken: res.undoToken,
         removedCount: res.removedCount,
       });
-      setInfoBanner("이 시점으로 대화를 되돌렸습니다. 원문을 입력창에 복원했습니다.");
+      setInfoBanner(
+        t(
+          "이 시점으로 대화를 되돌렸습니다. 원문을 입력창에 복원했습니다.",
+          "Rewound conversation to this point. Original prompt restored in the input box."
+        )
+      );
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "메시지 되돌리기 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("메시지 되돌리기 실패", "Failed to rewind conversation"));
     }
   };
 
@@ -1079,13 +1187,13 @@ export default function App() {
     try {
       const res = await api.undoRewindThread(activeThread.id, rewindUndo.undoToken);
       setActiveThread(res.thread);
-      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
       setTurns(res.turns);
       setHandoffs(res.handoffs);
       setRewindUndo(null);
-      setInfoBanner("되돌리기를 취소해 원래 대화를 복원했습니다.");
+      setInfoBanner(t("되돌리기를 취소해 원래 대화를 복원했습니다.", "Undid rewind and restored the original conversation."));
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "되돌리기 취소 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("되돌리기 취소 실패", "Failed to undo rewind"));
     }
   };
 
@@ -1111,7 +1219,7 @@ export default function App() {
 
     if (action.type === "compact") {
       if (!activeThread) return;
-      setInfoBanner("세션 문맥을 압축하는 중입니다...");
+      setInfoBanner(t("세션 문맥을 압축하는 중입니다...", "Compacting session context..."));
       void api
         .compactSession(activeThread.id, { role: "primary", focus: action.focus })
         .then((res) => {
@@ -1119,7 +1227,7 @@ export default function App() {
         })
         .catch((ex) => {
           setInfoBanner("");
-          setErrorBanner(ex instanceof Error ? ex.message : "문맥 압축 실패");
+          setErrorBanner(ex instanceof Error ? ex.message : t("문맥 압축 실패", "Failed to compact context"));
         });
       return;
     }
@@ -1127,10 +1235,15 @@ export default function App() {
     if (action.type === "clear") {
       void handleResetSession("both")
         .then(() => {
-          setInfoBanner("세션 문맥을 초기화했습니다. 다음 메시지부터 새 대화로 시작합니다.");
+          setInfoBanner(
+            t(
+              "세션 문맥을 초기화했습니다. 다음 메시지부터 새 대화로 시작합니다.",
+              "Session context cleared. The next message will start a fresh conversation."
+            )
+          );
         })
         .catch((ex) => {
-          setErrorBanner(ex instanceof Error ? ex.message : "세션 초기화 실패");
+          setErrorBanner(ex instanceof Error ? ex.message : t("세션 초기화 실패", "Failed to clear session"));
         });
       return;
     }
@@ -1144,7 +1257,7 @@ export default function App() {
         );
         if (found) {
           void handleUpdateThread({ primary_provider: p.id, primary_model: found.id }).then(() => {
-            setInfoBanner(`모델을 ${found.label}(으)로 변경했습니다.`);
+            setInfoBanner(t(`모델을 ${found.label}(으)로 변경했습니다.`, `Switched model to ${found.label}.`));
           });
           return;
         }
@@ -1152,13 +1265,13 @@ export default function App() {
           const first = p.models[0];
           if (first) {
             void handleUpdateThread({ primary_provider: p.id, primary_model: first.id }).then(() => {
-              setInfoBanner(`모델을 ${first.label}(으)로 변경했습니다.`);
+              setInfoBanner(t(`모델을 ${first.label}(으)로 변경했습니다.`, `Switched model to ${first.label}.`));
             });
             return;
           }
         }
       }
-      setErrorBanner(`일치하는 모델을 찾지 못했습니다: ${action.query}`);
+      setErrorBanner(t(`일치하는 모델을 찾지 못했습니다: ${action.query}`, `No matching model found: ${action.query}`));
       return;
     }
 
@@ -1166,49 +1279,80 @@ export default function App() {
       const norm = action.level.trim().toLowerCase();
       const mapped = norm === "med" ? "medium" : norm;
       if (mapped !== "low" && mapped !== "medium" && mapped !== "high" && mapped !== "max") {
-        setErrorBanner("추론 강도는 low, medium, high, max 중 하나를 입력해 주세요 (예: /effort high).");
+        setErrorBanner(
+          t(
+            "추론 강도는 low, medium, high, max 중 하나를 입력해 주세요 (예: /effort high).",
+            "Reasoning effort must be one of low, medium, high, or max (e.g. /effort high)."
+          )
+        );
         return;
       }
       void handleUpdateThread({ primary_effort: mapped }).then(() => {
-        setInfoBanner(`추론 강도를 ${mapped}(으)로 변경했습니다.`);
+        setInfoBanner(t(`추론 강도를 ${mapped}(으)로 변경했습니다.`, `Updated reasoning effort to ${mapped}.`));
       });
       return;
     }
 
     if (action.type === "group") {
       if (!activeProject) return;
-      const g = action.group.trim();
-      const valid: ProjectGroup[] = ["Main", "회사", "개발", "학교", "생활"];
-      const matched = valid.find((v) => v.toLowerCase() === g.toLowerCase());
+      const g = action.group.trim().toLowerCase();
+      const aliasMap: Record<string, ProjectGroup> = {
+        main: "Main",
+        회사: "회사",
+        work: "회사",
+        개발: "개발",
+        dev: "개발",
+        학교: "학교",
+        school: "학교",
+        생활: "생활",
+        personal: "생활",
+      };
+      const matched = aliasMap[g];
       if (!matched) {
-        setErrorBanner("그룹은 Main, 회사, 개발, 학교, 생활 중 하나를 입력해 주세요 (예: /group 회사).");
+        setErrorBanner(
+          t(
+            "그룹은 Main, 회사, 개발, 학교, 생활 중 하나를 입력해 주세요 (예: /group 회사).",
+            "Group must be one of Main, Work, Dev, School, or Personal (e.g. /group Work)."
+          )
+        );
         return;
       }
       void handleUpdateProject(activeProject.id, { group_name: matched }).then(() => {
-        setInfoBanner(`"${activeProject.name}" 프로젝트를 "${matched}" 그룹으로 이동했습니다.`);
+        setInfoBanner(
+          t(
+            `"${activeProject.name}" 프로젝트를 "${groupLabel(matched)}" 그룹으로 이동했습니다.`,
+            `Moved "${activeProject.name}" to the "${groupLabel(matched)}" group.`
+          )
+        );
       });
       return;
     }
 
     if (action.type === "usage") {
-      setInfoBanner("사용량 정보를 조회하는 중입니다...");
+      setInfoBanner(t("사용량 정보를 조회하는 중입니다...", "Fetching usage info..."));
       void api
         .getUsage()
         .then((u) => {
           const geminiParts = u.agyQuota
             .filter((q) => q.group.toLowerCase().includes("gemini"))
-            .map((q) => `${q.metric.includes("Weekly") ? "주간" : "5시간"} ${q.remaining}`);
+            .map((q) => `${q.metric.includes("Weekly") ? t("주간", "Weekly") : t("5시간", "5h")} ${q.remaining}`);
           const tokPart =
             latestContextTokens > 0 || totalOutTokens > 0
-              ? `현재 세션 입력 ${formatTokenShort(latestContextTokens)}, 출력 ${formatTokenShort(totalOutTokens)} (${turns.length}턴)`
-              : "현재 세션 토큰 기록 없음";
-          const agyPart = geminiParts.length > 0 ? `Gemini 잔여(${geminiParts.join(", ")})` : "";
-          const srvPart = `서버 ${u.server.rssMB} MB`;
+              ? t(
+                  `현재 세션 입력 ${formatTokenShort(latestContextTokens)}, 출력 ${formatTokenShort(totalOutTokens)} (${turns.length}턴)`,
+                  `Session in ${formatTokenShort(latestContextTokens)}, out ${formatTokenShort(totalOutTokens)} (${turns.length} turns)`
+                )
+              : t("현재 세션 토큰 기록 없음", "No token usage recorded for this session");
+          const agyPart =
+            geminiParts.length > 0
+              ? t(`Gemini 잔여(${geminiParts.join(", ")})`, `Gemini remaining (${geminiParts.join(", ")})`)
+              : "";
+          const srvPart = t(`서버 ${u.server.rssMB} MB`, `Server ${u.server.rssMB} MB`);
           setInfoBanner([tokPart, agyPart, srvPart].filter(Boolean).join(" | "));
         })
         .catch((ex) => {
           setInfoBanner("");
-          setErrorBanner(ex instanceof Error ? ex.message : "사용량 조회 실패");
+          setErrorBanner(ex instanceof Error ? ex.message : t("사용량 조회 실패", "Failed to fetch usage"));
         });
       return;
     }
@@ -1216,12 +1360,21 @@ export default function App() {
     if (action.type === "status") {
       if (!activeThread || !activeProject) return;
       const parts = [
-        `프로젝트: ${activeProject.name}`,
-        `주 모델: ${activeThread.primary_provider}/${activeThread.primary_model} (${activeThread.primary_effort})`,
+        t(`프로젝트: ${activeProject.name}`, `Project: ${activeProject.name}`),
+        t(
+          `주 모델: ${activeThread.primary_provider}/${activeThread.primary_model} (${activeThread.primary_effort})`,
+          `Primary: ${activeThread.primary_provider}/${activeThread.primary_model} (${activeThread.primary_effort})`
+        ),
         activeThread.mode === "pair"
-          ? `검증기: ${activeThread.verifier_provider}/${activeThread.verifier_model} (${activeThread.verifier_effort}, 자동검증 ${activeThread.auto_verify ? "켜짐" : "꺼짐"})`
-          : "모드: 단독",
-        `세션 ID: ${activeThread.primary_sid ? activeThread.primary_sid.slice(0, 8) : "미시작"}`,
+          ? t(
+              `검증기: ${activeThread.verifier_provider}/${activeThread.verifier_model} (${activeThread.verifier_effort}, 자동검증 ${activeThread.auto_verify ? "켜짐" : "꺼짐"})`,
+              `Verifier: ${activeThread.verifier_provider}/${activeThread.verifier_model} (${activeThread.verifier_effort}, auto-verify ${activeThread.auto_verify ? "on" : "off"})`
+            )
+          : t("모드: 단독", "Mode: single"),
+        t(
+          `세션 ID: ${activeThread.primary_sid ? activeThread.primary_sid.slice(0, 8) : "미시작"}`,
+          `Session ID: ${activeThread.primary_sid ? activeThread.primary_sid.slice(0, 8) : "not started"}`
+        ),
       ];
       setInfoBanner(parts.join(" | "));
       return;
@@ -1229,11 +1382,11 @@ export default function App() {
 
     if (action.type === "stop") {
       if (!running) {
-        setInfoBanner("현재 실행 중인 작업이 없습니다.");
+        setInfoBanner(t("현재 실행 중인 작업이 없습니다.", "No task is currently running."));
         return;
       }
       void handleAbort().then(() => {
-        setInfoBanner("실행 중인 작업에 중단 신호를 보냈습니다.");
+        setInfoBanner(t("실행 중인 작업에 중단 신호를 보냈습니다.", "Sent stop signal to the running task."));
       });
       return;
     }
@@ -1249,15 +1402,20 @@ export default function App() {
       if (activeThread?.mode === "pair") {
         setViewMode((v) => (v === "split" ? "all" : "split"));
       } else {
-        setInfoBanner("단독 세션에서는 분할 보기를 쓸 수 없습니다. 하단 검증 설정에서 페어 모드로 전환해 주세요.");
+        setInfoBanner(
+          t(
+            "단독 세션에서는 분할 보기를 쓸 수 없습니다. 하단 검증 설정에서 페어 모드로 전환해 주세요.",
+            "Split view is unavailable in single mode. Switch to pair mode from the bottom verify settings."
+          )
+        );
       }
       return;
     }
 
     if (action.type === "verify") {
-      const lastPrimary = [...turns].reverse().find((t) => t.role === "primary" && t.status === "done");
+      const lastPrimary = [...turns].reverse().find((trItem) => trItem.role === "primary" && trItem.status === "done");
       if (!lastPrimary) {
-        setErrorBanner("검증할 주 에이전트 응답이 아직 없습니다.");
+        setErrorBanner(t("검증할 주 에이전트 응답이 아직 없습니다.", "No primary agent response to verify yet."));
         return;
       }
       void handleHandoff(lastPrimary.id, "verifier");
@@ -1273,7 +1431,12 @@ export default function App() {
       const projQ = action.projectQuery.trim();
       const promptText = action.prompt.trim();
       if (!projQ || !promptText) {
-        setErrorBanner("형식: /spawn <프로젝트> <지시 내용> (예: /spawn frontend 테스트 돌려줘)");
+        setErrorBanner(
+          t(
+            "형식: /spawn <프로젝트> <지시 내용> (예: /spawn frontend 테스트 돌려줘)",
+            "Usage: /spawn <project> <prompt> (e.g. /spawn frontend run tests)"
+          )
+        );
         return;
       }
       const targetProj = projects
@@ -1281,18 +1444,27 @@ export default function App() {
         .filter((x): x is { p: ProjectRecord; score: number } => x.score !== null)
         .sort((a, b) => a.score - b.score)[0]?.p;
       if (!targetProj) {
-        setErrorBanner(`일치하는 프로젝트를 찾지 못했습니다: ${projQ}`);
+        setErrorBanner(t(`일치하는 프로젝트를 찾지 못했습니다: ${projQ}`, `No matching project found: ${projQ}`));
         return;
       }
       void (async () => {
         try {
+          const spawnProvider = targetProj.default_provider || defaultProvider;
+          const spawnModel = getDefaultModelForProvider(spawnProvider, providers);
+          const verifierPick = pickVerifierProviderFor(spawnProvider, providers);
+          const verifierModel = getVerifierModelForProvider(verifierPick.provider, providers);
+          const usePair = targetProj.default_mode === "pair" && verifierPick.hasDistinctInstalled;
           const created = await api.createThread({
             project_id: targetProj.id,
             title: promptText.slice(0, 36),
-            mode: targetProj.default_mode,
-            primary_provider: targetProj.default_provider,
+            mode: usePair ? "pair" : "single",
+            primary_provider: spawnProvider,
+            primary_model: spawnModel,
             primary_effort: "high",
-            auto_verify: targetProj.default_mode === "pair",
+            verifier_provider: verifierPick.provider,
+            verifier_model: verifierModel,
+            verifier_effort: "medium",
+            auto_verify: usePair,
           });
           setThreads((prev) => sortThreads([created.thread, ...prev]));
           await api.sendMessage(created.thread.id, {
@@ -1300,9 +1472,14 @@ export default function App() {
             target: "primary",
             autoVerify: created.thread.mode === "pair" && Boolean(created.thread.auto_verify),
           });
-          setInfoBanner(`"${targetProj.name}"에 작업 세션을 띄웠습니다. 하단 실행 띠에서 클릭해 이동할 수 있습니다.`);
+          setInfoBanner(
+            t(
+              `"${targetProj.name}"에 작업 세션을 띄웠습니다. 하단 실행 띠에서 클릭해 이동할 수 있습니다.`,
+              `Spawned a session in "${targetProj.name}". Click it in the bottom activity strip to jump there.`
+            )
+          );
         } catch (ex) {
-          setErrorBanner(ex instanceof Error ? ex.message : "작업 세션 생성 실패");
+          setErrorBanner(ex instanceof Error ? ex.message : t("작업 세션 생성 실패", "Failed to spawn session"));
         }
       })();
       return;
@@ -1311,7 +1488,7 @@ export default function App() {
     if (action.type === "archive") {
       if (!activeThread) return;
       void handleToggleArchive(activeThread.id, true).then(() => {
-        setInfoBanner(`"${activeThread.title}" 세션을 아카이브했습니다.`);
+        setInfoBanner(t(`"${activeThread.title}" 세션을 아카이브했습니다.`, `Archived "${activeThread.title}".`));
       });
       return;
     }
@@ -1324,13 +1501,13 @@ export default function App() {
     if (action.type === "export") {
       if (!activeThread) return;
       const lines = [`# ${activeThread.title}`, ""];
-      for (const t of turns) {
-        if (t.role === "system") {
-          lines.push("---", "", `_${t.response}_`, "");
-        } else if (t.role === "user") {
-          lines.push("## User", "", t.prompt, "");
+      for (const turnItem of turns) {
+        if (turnItem.role === "system") {
+          lines.push("---", "", `_${turnItem.response}_`, "");
+        } else if (turnItem.role === "user") {
+          lines.push("## User", "", turnItem.prompt, "");
         } else {
-          lines.push(`## ${t.provider || "agent"} (${t.model || ""})`, "", t.response, "");
+          lines.push(`## ${turnItem.provider || "agent"} (${turnItem.model || ""})`, "", turnItem.response, "");
         }
       }
       const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -1340,18 +1517,25 @@ export default function App() {
       a.download = `${activeThread.title.replace(/[^\w가-힣-]+/g, "_")}.md`;
       a.click();
       URL.revokeObjectURL(url);
-      setInfoBanner("현재 대화를 Markdown 파일로 저장했습니다.");
+      setInfoBanner(t("현재 대화를 Markdown 파일로 저장했습니다.", "Exported conversation as a Markdown file."));
       return;
     }
 
     if (action.type === "rename") {
       if (!activeThread) return;
       if (!action.title.trim()) {
-        setErrorBanner("새 제목을 입력해 주세요 (예: /rename 배포 점검).");
+        setErrorBanner(
+          t("새 제목을 입력해 주세요 (예: /rename 배포 점검).", "Enter a new title (e.g. /rename Release check).")
+        );
         return;
       }
       void handleRenameThread(activeThread.id, action.title.trim()).then(() => {
-        setInfoBanner(`세션 이름을 "${action.title.trim()}"(으)로 변경했습니다.`);
+        setInfoBanner(
+          t(
+            `세션 이름을 "${action.title.trim()}"(으)로 변경했습니다.`,
+            `Renamed session to "${action.title.trim()}".`
+          )
+        );
       });
       return;
     }
@@ -1360,14 +1544,21 @@ export default function App() {
       if (!activeThread) return;
       const next = !activeThread.pinned;
       void handleTogglePin(activeThread.id, next).then(() => {
-        setInfoBanner(next ? "세션을 상단에 고정했습니다." : "세션 고정을 해제했습니다.");
+        setInfoBanner(
+          next
+            ? t("세션을 상단에 고정했습니다.", "Pinned session to top.")
+            : t("세션 고정을 해제했습니다.", "Unpinned session.")
+        );
       });
       return;
     }
 
     if (action.type === "help") {
       setInfoBanner(
-        "명령어: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)"
+        t(
+          "명령어: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)",
+          "Commands: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (installed skills also autocomplete with /)"
+        )
       );
     }
   };
@@ -1378,7 +1569,7 @@ export default function App() {
     try {
       await api.handoff(activeThread.id, { fromTurnId, target });
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "핸드오프 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("핸드오프 실패", "Handoff failed"));
     }
   };
 
@@ -1388,20 +1579,20 @@ export default function App() {
     try {
       await api.retryTurn(activeThread.id, turnId);
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "재시도 실패");
+      setErrorBanner(ex instanceof Error ? ex.message : t("재시도 실패", "Retry failed"));
     }
   };
 
   const handleAbort = async () => {
     if (!activeThread) return;
-    setRunStage("중단 요청 중...");
+    setRunStage(t("중단 요청 중...", "Stopping..."));
     try {
       const res = await api.abort(activeThread.id);
       if (!res.stopped) {
         setRunStage("");
       }
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : "작업 중단 요청에 실패했습니다.");
+      setErrorBanner(ex instanceof Error ? ex.message : t("작업 중단 요청에 실패했습니다.", "Failed to stop the running task."));
     }
   };
 
@@ -1429,9 +1620,9 @@ export default function App() {
     latestContextTokens > 0 || totalOutTokens > 0
       ? [
           latestContextTokens > 0
-            ? `${exactContextUsed || activeThread?.primary_provider !== "agy" ? "문맥" : "입력 누적"} ${formatTokenShort(latestContextTokens)}`
+            ? `${exactContextUsed || activeThread?.primary_provider !== "agy" ? t("문맥", "ctx") : t("입력 누적", "in")} ${formatTokenShort(latestContextTokens)}`
             : "",
-          totalOutTokens > 0 ? `출력 ${formatTokenShort(totalOutTokens)}` : "",
+          totalOutTokens > 0 ? `${t("출력", "out")} ${formatTokenShort(totalOutTokens)}` : "",
         ]
           .filter(Boolean)
           .join(", ")
@@ -1535,15 +1726,15 @@ export default function App() {
       } catch {
         continue;
       }
-      const subTools = tools.filter((t) => isSubagentTool(t.name));
+      const subTools = tools.filter((tool) => isSubagentTool(tool.name));
       if (subTools.length === 0) continue;
       const turnRunning = turn.status === "running" || (running && i === turns.length - 1);
-      return subTools.map((t) => {
+      return subTools.map((tool) => {
         let role = "";
         let prompt = "";
-        if (t.detail) {
+        if (tool.detail) {
           try {
-            const p = JSON.parse(t.detail) as Record<string, unknown>;
+            const p = JSON.parse(tool.detail) as Record<string, unknown>;
             if (typeof p.Role === "string" && p.Role.trim()) role = p.Role.trim();
             else if (typeof p.subagent_type === "string" && p.subagent_type.trim()) role = p.subagent_type.trim();
             else if (typeof p.TypeName === "string" && p.TypeName.trim()) role = p.TypeName.trim();
@@ -1554,24 +1745,24 @@ export default function App() {
             // ignore
           }
         }
-        const m = t.summary.match(/^서브에이전트\(([^)]+)\):\s*(.*)$/);
+        const m = tool.summary.match(/^(?:서브에이전트|Subagent)\(([^)]+)\):\s*(.*)$/i);
         if (!role && m) role = m[1].trim();
         if (!role) {
-          const m2 = t.summary.match(/^서브에이전트\(([^)]+)\)/);
-          role = m2 ? m2[1].trim() : "하위 에이전트";
+          const m2 = tool.summary.match(/^(?:서브에이전트|Subagent)\(([^)]+)\)/i);
+          role = m2 ? m2[1].trim() : t("하위 에이전트", "Subagent");
         }
-        const task = (m?.[2] || prompt || t.summary).replace(/\s+/g, " ").trim().slice(0, 120);
+        const task = (m?.[2] || prompt || tool.summary).replace(/\s+/g, " ").trim().slice(0, 120);
         const status: "running" | "done" | "error" =
-          t.status === "error"
+          tool.status === "error"
             ? "error"
-            : t.status === "running" || (t.name === "invoke_subagent" && turnRunning)
+            : tool.status === "running" || (tool.name === "invoke_subagent" && turnRunning)
               ? "running"
               : "done";
-        return { id: t.id, role, task, prompt: prompt || undefined, status, toolName: t.name };
+        return { id: tool.id, role, task, prompt: prompt || undefined, status, toolName: tool.name };
       });
     }
     return activeThread?.subagents ?? [];
-  }, [turns, running, activeThread?.subagents]);
+  }, [turns, running, activeThread?.subagents, t]);
 
   const runningSubagentCount = activeSubagents.filter((s) => s.status === "running").length;
 
@@ -1731,6 +1922,9 @@ export default function App() {
         onWidthChange={handleSidebarWidthChange}
         projects={projects}
         threads={sidebarThreads}
+        providers={providers}
+        defaultProvider={defaultProvider}
+        onChangeDefaultProvider={handleChangeDefaultProvider}
         selectedThreadId={selectedThreadId}
         activeView={viewMode}
         health={health}
@@ -1768,7 +1962,7 @@ export default function App() {
                 <button
                   type="button"
                   className="icon-btn"
-                  title="사이드바 토글 (Cmd+B)"
+                  title={t("사이드바 토글 (Cmd+B)", "Toggle sidebar (Cmd+B)")}
                   onClick={() => setSidebarCollapsed((v) => !v)}
                 >
                   <PanelLeft size={15} />
@@ -1803,7 +1997,7 @@ export default function App() {
                   <button
                     type="button"
                     className="topbar-title-btn"
-                    title="클릭해서 세션 이름 변경"
+                    title={t("클릭해서 세션 이름 변경", "Click to rename session")}
                     onClick={() => {
                       setTopbarTitleDraft(activeThread.title);
                       setTopbarEditingTitle(true);
@@ -1823,7 +2017,7 @@ export default function App() {
                   <button
                     type="button"
                     className="topbar-ctx-btn"
-                    title="오른쪽 사이드바에서 컨텍스트 상세 보기"
+                    title={t("오른쪽 사이드바에서 컨텍스트 상세 보기", "View context details in right sidebar")}
                     onClick={() => {
                       setDrawerOpen(true);
                       setDrawerTab("env");
@@ -1867,7 +2061,7 @@ export default function App() {
                   <button
                     type="button"
                     className="topbar-subagent-btn"
-                    title="실행 중인 하위 에이전트 보기"
+                    title={t("실행 중인 하위 에이전트 보기", "View running subagents")}
                     onClick={() => {
                       setDrawerOpen(true);
                       setDrawerTab("env");
@@ -1875,7 +2069,7 @@ export default function App() {
                     }}
                   >
                     <span className="dot running" />
-                    <span>하위 에이전트 {runningSubagentCount}</span>
+                    <span>{t(`하위 에이전트 ${runningSubagentCount}`, `Subagents ${runningSubagentCount}`)}</span>
                   </button>
                 )}
               </div>
@@ -1887,14 +2081,14 @@ export default function App() {
                       className={viewMode === "all" ? "active" : ""}
                       onClick={() => setViewMode("all")}
                     >
-                      통합
+                      {t("통합", "All")}
                     </button>
                     <button
                       type="button"
                       className={viewMode === "split" ? "active" : ""}
                       onClick={() => setViewMode("split")}
                     >
-                      분할
+                      {t("분할", "Split")}
                     </button>
                     <button
                       type="button"
@@ -1914,9 +2108,21 @@ export default function App() {
                 )}
                 <button
                   type="button"
+                  className="icon-btn"
+                  onClick={toggleLang}
+                  title={t("영어로 전환 (KO / EN)", "Switch to Korean (KO / EN)")}
+                  aria-label={t("언어 전환", "Switch language")}
+                  style={{ fontSize: 11, fontWeight: 600, gap: 2, paddingInline: 6 }}
+                >
+                  <span style={{ opacity: lang === "ko" ? 1 : 0.45 }}>KO</span>
+                  <span style={{ opacity: 0.35 }}>/</span>
+                  <span style={{ opacity: lang === "en" ? 1 : 0.45 }}>EN</span>
+                </button>
+                <button
+                  type="button"
                   className={`icon-btn ${boardOpen ? "active" : ""}`}
                   onClick={() => setBoardOpen((v) => !v)}
-                  title="통합 세션 보드 및 예약 작업 (Cmd+Shift+M)"
+                  title={t("통합 세션 보드 및 예약 작업 (Cmd+Shift+M)", "Session board and schedules (Cmd+Shift+M)")}
                 >
                   <LayoutGrid size={14} />
                 </button>
@@ -1924,7 +2130,7 @@ export default function App() {
                   type="button"
                   className={`icon-btn ${threadSearchOpen ? "active" : ""}`}
                   onClick={() => setThreadSearchOpen((v) => !v)}
-                  title="대화 내 검색 (Cmd+F)"
+                  title={t("대화 내 검색 (Cmd+F)", "Search in conversation (Cmd+F)")}
                 >
                   <Search size={14} />
                 </button>
@@ -1932,10 +2138,10 @@ export default function App() {
                   type="button"
                   className={`icon-btn ${drawerOpen ? "active" : ""}`}
                   onClick={toggleDrawer}
-                  title="Diff, 환경, 세션 관리 (Cmd+D)"
+                  title={t("Diff, 환경, 세션 관리 (Cmd+D)", "Diff, environment, and sessions (Cmd+D)")}
                 >
                   <PanelRight size={15} />
-                  <span className="topbar-panel-label">패널</span>
+                  <span className="topbar-panel-label">{t("패널", "Panel")}</span>
                 </button>
               </div>
             </header>
@@ -1964,13 +2170,16 @@ export default function App() {
                       );
                     }
                   }}
-                  placeholder="현재 대화에서 텍스트 검색 (Enter 다음, Shift+Enter 이전, Esc 닫기)"
+                  placeholder={t(
+                    "현재 대화에서 텍스트 검색 (Enter 다음, Shift+Enter 이전, Esc 닫기)",
+                    "Search in this conversation (Enter next, Shift+Enter prev, Esc close)"
+                  )}
                 />
                 {threadSearchQuery && (
                   <span className="topbar-meta">
                     {searchMatchCount > 0
                       ? `${(searchMatchIdx % searchMatchCount) + 1} / ${searchMatchCount}`
-                      : "0건"}
+                      : t("0건", "0 matches")}
                   </span>
                 )}
                 {searchMatchCount > 1 && (
@@ -1978,7 +2187,7 @@ export default function App() {
                     <button
                       type="button"
                       className="icon-btn"
-                      title="이전 일치 (Shift+Enter)"
+                      title={t("이전 일치 (Shift+Enter)", "Previous match (Shift+Enter)")}
                       onClick={() =>
                         setSearchMatchIdx((i) => (i - 1 + searchMatchCount) % searchMatchCount)
                       }
@@ -1988,7 +2197,7 @@ export default function App() {
                     <button
                       type="button"
                       className="icon-btn"
-                      title="다음 일치 (Enter)"
+                      title={t("다음 일치 (Enter)", "Next match (Enter)")}
                       onClick={() => setSearchMatchIdx((i) => (i + 1) % searchMatchCount)}
                     >
                       <ChevronDown size={13} />
@@ -2012,7 +2221,7 @@ export default function App() {
               <div className="error-banner">
                 <span>{errorBanner}</span>
                 <button type="button" className="icon-btn" onClick={() => setErrorBanner("")}>
-                  닫기
+                  {t("닫기", "Close")}
                 </button>
               </div>
             )}
@@ -2027,7 +2236,7 @@ export default function App() {
                       className="mini-btn"
                       onClick={() => void handleUndoRewind()}
                     >
-                      되돌리기 취소
+                      {t("되돌리기 취소", "Undo rewind")}
                     </button>
                   )}
                   <button
@@ -2038,7 +2247,7 @@ export default function App() {
                       setRewindUndo(null);
                     }}
                   >
-                    닫기
+                    {t("닫기", "Close")}
                   </button>
                 </div>
               </div>
@@ -2046,7 +2255,7 @@ export default function App() {
 
             <div className="workspace-body">
               {boardOpen ? (
-                <Suspense fallback={<div className="empty-state">세션 보드를 불러오는 중...</div>}>
+                <Suspense fallback={<div className="empty-state">{t("세션 보드를 불러오는 중...", "Loading session board...")}</div>}>
                   <LazyMissionBoard
                     projects={projects}
                     onSelectThread={(id) => handleSelectThread(id)}
@@ -2127,14 +2336,14 @@ export default function App() {
                   onAutoTitleThread={async () => {
                     if (!activeThread) return;
                     const res = await api.autoTitleThread(activeThread.id);
-                    setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+                    setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
                     setActiveThread(res.thread);
                   }}
                   onResetSession={handleResetSession}
                   onCompactSession={async () => {
                     if (!activeThread) return;
                     const res = await api.compactSession(activeThread.id, { role: "primary" });
-                    setInfoBanner(res.message || "컨텍스트 압축을 요청했습니다.");
+                    setInfoBanner(res.message || t("컨텍스트 압축을 요청했습니다.", "Requested context compaction."));
                   }}
                   onForkClaude={handleForkClaude}
                   onClose={() => setDrawerOpen(false)}
@@ -2143,10 +2352,65 @@ export default function App() {
             </div>
           </>
         ) : (
-          <div className="empty-state">
-            <h2>세션을 선택하거나 새로 만들어 주세요</h2>
-            <div>좌측 프로젝트 옆의 + 버튼으로 단독 또는 페어 세션을 시작할 수 있습니다.</div>
-          </div>
+          <>
+            <header className="topbar">
+              <div className="topbar-left">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("사이드바 토글 (Cmd+B)", "Toggle sidebar (Cmd+B)")}
+                  onClick={() => setSidebarCollapsed((v) => !v)}
+                >
+                  <PanelLeft size={15} />
+                </button>
+                <span className="topbar-title">Bridge</span>
+              </div>
+              <div className="topbar-right">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={toggleLang}
+                  title={t("영어로 전환 (KO / EN)", "Switch to Korean (KO / EN)")}
+                  aria-label={t("언어 전환", "Switch language")}
+                  style={{ fontSize: 11, fontWeight: 600, gap: 2, paddingInline: 6 }}
+                >
+                  <span style={{ opacity: lang === "ko" ? 1 : 0.45 }}>KO</span>
+                  <span style={{ opacity: 0.35 }}>/</span>
+                  <span style={{ opacity: lang === "en" ? 1 : 0.45 }}>EN</span>
+                </button>
+              </div>
+            </header>
+            <div className="empty-state">
+              <h2>{t("세션을 선택하거나 새로 만들어 주세요", "Select a session or create a new one")}</h2>
+              <div>
+                {t(
+                  "좌측 프로젝트 옆의 + 버튼으로 단독 또는 페어 세션을 시작할 수 있습니다.",
+                  "Click the + button next to a project in the sidebar to start a single or pair session."
+                )}
+              </div>
+              <div className="proj-group-pills" style={{ justifyContent: "center", marginTop: 12, alignItems: "center" }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)", marginRight: 4 }}>
+                  {t("기본 프로바이더", "Default provider")}
+                </span>
+                {PROVIDER_CHOICES.map((opt) => {
+                  const info = providers.find((p) => p.id === opt.id);
+                  const installed = !info || info.installed;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`mini-btn ${defaultProvider === opt.id ? "active" : ""}`}
+                      disabled={providers.length > 0 && !installed}
+                      title={info ? (info.installed ? info.version : t("미설치", "Not installed")) : opt.label}
+                      onClick={() => handleChangeDefaultProvider(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </>
         )}
       </main>
 

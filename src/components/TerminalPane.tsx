@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { RotateCw, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
+import { tr, useI18n } from "../i18n";
 
 interface TerminalPaneProps {
   projectId: string;
@@ -47,6 +48,7 @@ function buildTerminalTheme(theme: "light" | "dark") {
 }
 
 export default function TerminalPane({ projectId, threadId, cwd, theme }: TerminalPaneProps) {
+  const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -182,9 +184,9 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
           setStatus("exited");
           try {
             const payload = JSON.parse((ev as MessageEvent).data) as { code?: number };
-            term.writeln(`\r\n\x1b[90m[프로세스 종료됨: code ${payload.code ?? 0}]\x1b[0m`);
+            term.writeln(`\r\n\x1b[90m[${tr("프로세스 종료됨", "Process exited")}: code ${payload.code ?? 0}]\x1b[0m`);
           } catch {
-            term.writeln("\r\n\x1b[90m[터미널 종료됨]\x1b[0m");
+            term.writeln(`\r\n\x1b[90m[${tr("터미널 종료됨", "Terminal exited")}]\x1b[0m`);
           }
         });
         focusTimer = setTimeout(() => {
@@ -195,7 +197,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
       .catch((err) => {
         if (cancelled) return;
         setStatus("error");
-        term.writeln(`\x1b[31m[터미널 연결 실패: ${err instanceof Error ? err.message : String(err)}]\x1b[0m`);
+        term.writeln(`\x1b[31m[${tr("터미널 연결 실패", "Terminal connection failed")}: ${err instanceof Error ? err.message : String(err)}]\x1b[0m`);
       });
 
     return () => {
@@ -232,7 +234,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
           <button
             type="button"
             className="mini-btn"
-            title="Ctrl+C 인터럽트"
+            title={t("Ctrl+C 인터럽트", "Send Ctrl+C interrupt")}
             onClick={() => sendRaw("\x03")}
           >
             <Square size={10} />
@@ -241,7 +243,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
           <button
             type="button"
             className="icon-btn"
-            title="화면 지우기"
+            title={t("화면 지우기", "Clear screen")}
             onClick={() => {
               termRef.current?.clear();
               sendRaw("\x0c");
@@ -249,7 +251,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
           >
             <Trash2 size={13} />
           </button>
-          <button type="button" className="icon-btn" title="새 셸로 재시작" onClick={handleRestart}>
+          <button type="button" className="icon-btn" title={t("새 셸로 재시작", "Restart shell")} onClick={handleRestart}>
             <RotateCw size={13} />
           </button>
         </div>

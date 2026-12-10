@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import { ArrowLeft, Check, Code2, Copy, Download, ExternalLink, Eye, FileCode2, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export interface PreviewFileData {
   path: string;
@@ -89,6 +90,7 @@ export function DocumentPreview({
   onOpenFilePath,
   onOpenBrowserUrl,
 }: DocumentPreviewProps) {
+  const { t } = useI18n();
   const [rawMode, setRawMode] = useState(false);
   const [copiedMode, setCopiedMode] = useState<"path" | "content" | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -498,25 +500,25 @@ export function DocumentPreview({
   return (
     <div className="doc-preview-root">
       <div className="doc-preview-toolbar">
-        <button type="button" className="icon-btn" title="파일 목록" onClick={onBack}>
+        <button type="button" className="icon-btn" title={t("파일 목록", "File list")} onClick={onBack}>
           <ArrowLeft size={14} />
         </button>
         <div className="doc-preview-title-wrap" title={file.absPath || file.path}>
           <span className="doc-preview-name">{fileName}</span>
           <span className="doc-preview-meta">
-            {file.virtual ? "아티팩트 " : ""}
+            {file.virtual ? t("아티팩트 ", "Artifact ") : ""}
             {file.lineHint ? `${file.lineHint} ` : ""}
             {formatSize(file.size)}
-            {file.truncated ? " (일부 표시)" : ""}
+            {file.truncated ? t(" (일부 표시)", " (truncated)") : ""}
           </span>
         </div>
         <div className="doc-preview-actions">
           {supportsZoom && (
-            <div className="doc-zoom-controls" role="group" aria-label="확대 및 축소">
+            <div className="doc-zoom-controls" role="group" aria-label={t("확대 및 축소", "Zoom controls")}>
               <button
                 type="button"
                 className="icon-btn"
-                title="축소"
+                title={t("축소", "Zoom out")}
                 disabled={zoom <= 0.25}
                 onClick={() => stepZoom(-1)}
               >
@@ -525,7 +527,7 @@ export function DocumentPreview({
               <button
                 type="button"
                 className="doc-zoom-pct"
-                title="100% 맞춤으로 초기화"
+                title={t("100% 맞춤으로 초기화", "Reset to 100%")}
                 onClick={resetView}
               >
                 {Math.round(zoom * 100)}%
@@ -533,7 +535,7 @@ export function DocumentPreview({
               <button
                 type="button"
                 className="icon-btn"
-                title="확대"
+                title={t("확대", "Zoom in")}
                 disabled={zoom >= 5}
                 onClick={() => stepZoom(1)}
               >
@@ -545,11 +547,11 @@ export function DocumentPreview({
             <button
               type="button"
               className="mini-btn"
-              title={rawMode ? "렌더링 미리보기" : "원문 코드 보기"}
+              title={rawMode ? t("렌더링 미리보기", "Rendered preview") : t("원문 코드 보기", "View raw source")}
               onClick={() => setRawMode((v) => !v)}
             >
               {rawMode ? <Eye size={12} /> : <Code2 size={12} />}
-              <span>{rawMode ? "미리보기" : "원문"}</span>
+              <span>{rawMode ? t("미리보기", "Preview") : t("원문", "Raw")}</span>
             </button>
           )}
           {file.content && !file.redacted && (
@@ -557,7 +559,7 @@ export function DocumentPreview({
               <button
                 type="button"
                 className="icon-btn"
-                title="전체 내용 복사"
+                title={t("전체 내용 복사", "Copy content")}
                 onClick={handleCopyContent}
               >
                 {copiedMode === "content" ? <Check size={13} /> : <FileCode2 size={13} />}
@@ -565,7 +567,7 @@ export function DocumentPreview({
               <button
                 type="button"
                 className="icon-btn"
-                title="파일 다운로드"
+                title={t("파일 다운로드", "Download file")}
                 onClick={handleDownload}
               >
                 <Download size={13} />
@@ -574,13 +576,13 @@ export function DocumentPreview({
           )}
           {!file.virtual && (
             <>
-              <button type="button" className="icon-btn" title="경로 복사" onClick={handleCopyPath}>
+              <button type="button" className="icon-btn" title={t("경로 복사", "Copy path")} onClick={handleCopyPath}>
                 {copiedMode === "path" ? <Check size={13} /> : <Copy size={13} />}
               </button>
-              <button type="button" className="icon-btn" title="새로고침" onClick={onRefresh}>
+              <button type="button" className="icon-btn" title={t("새로고침", "Refresh")} onClick={onRefresh}>
                 <RefreshCw size={13} />
               </button>
-              <button type="button" className="icon-btn" title="외부 앱으로 열기" onClick={handleOpenExternal}>
+              <button type="button" className="icon-btn" title={t("외부 앱으로 열기", "Open in external app")} onClick={handleOpenExternal}>
                 <ExternalLink size={13} />
               </button>
             </>
@@ -600,7 +602,7 @@ export function DocumentPreview({
         onMouseDown={handlePanMouseDown}
       >
         {loading ? (
-          <div className="doc-preview-empty">문서를 불러오는 중...</div>
+          <div className="doc-preview-empty">{t("문서를 불러오는 중...", "Loading document...")}</div>
         ) : file.kind === "image" && file.rawUrl ? (
           <div ref={stageRef} className="doc-preview-image-stage">
             <img

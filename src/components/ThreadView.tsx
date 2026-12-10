@@ -16,6 +16,7 @@ import markdown from "highlight.js/lib/languages/markdown";
 import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, RotateCcw } from "lucide-react";
 import type { HandoffRecord, Provider, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
 import type { InlineArtifactPayload } from "./DocumentPreview";
+import { tr, useI18n, type Lang } from "../i18n";
 
 hljs.registerLanguage("ts", typescript);
 hljs.registerLanguage("tsx", typescript);
@@ -89,14 +90,16 @@ export function formatTokenShort(n?: number): string {
   return String(n);
 }
 
-function formatKoreanDuration(totalSec: number, decimalWhenShort = false): string {
+function formatDuration(totalSec: number, lang: Lang, decimalWhenShort = false): string {
   const safe = Math.max(0, totalSec);
   if (safe < 60) {
+    if (lang === "en") return decimalWhenShort ? `${safe.toFixed(1)}s` : `${Math.floor(safe)}s`;
     return decimalWhenShort ? `${safe.toFixed(1)}초` : `${Math.floor(safe)}초`;
   }
   const whole = Math.floor(safe);
   const mins = Math.floor(whole / 60);
   const secs = whole % 60;
+  if (lang === "en") return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
   return secs > 0 ? `${mins}분 ${secs}초` : `${mins}분`;
 }
 
@@ -104,10 +107,10 @@ function providerName(p: Provider | null): string {
   return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
 }
 
-function formatSpeaker(turn: TurnRecord): { label: string; cls: Provider } {
-  const cls: Provider = turn.provider ?? "agy";
+function formatSpeaker(turn: TurnRecord, lang: Lang): { label: string; cls: Provider } {
+  const cls: Provider = turn.provider ?? "claude";
   const base = providerName(turn.provider);
-  const roleTag = turn.role === "verifier" ? ", 검증" : "";
+  const roleTag = turn.role === "verifier" ? tr(", 검증", ", verifier", lang) : "";
   const modelTag = turn.model ? ` (${turn.model}${roleTag})` : roleTag ? ` (${roleTag.slice(2)})` : "";
   return { label: `${base}${modelTag}`, cls };
 }
@@ -161,17 +164,23 @@ function parseLocalFileHref(href: string | undefined): { path: string; lineHint?
   return { path: cleanPath, lineHint };
 }
 
-function artifactKindLabel(filePath: string): { label: string; kind: "html" | "svg" | "markdown" | "pdf" } {
+function artifactKindLabel(
+  filePath: string,
+  lang: Lang
+): { label: string; kind: "html" | "svg" | "markdown" | "pdf" } {
   const lower = filePath.toLowerCase();
-  if (lower.endsWith(".html") || lower.endsWith(".htm")) return { label: "HTML 인터랙티브", kind: "html" };
-  if (lower.endsWith(".svg")) return { label: "SVG 그래픽", kind: "svg" };
-  if (lower.endsWith(".pdf")) return { label: "PDF 문서", kind: "pdf" };
-  return { label: "Markdown 문서", kind: "markdown" };
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return { label: tr("HTML 인터랙티브", "Interactive HTML", lang), kind: "html" };
+  }
+  if (lower.endsWith(".svg")) return { label: tr("SVG 그래픽", "SVG graphic", lang), kind: "svg" };
+  if (lower.endsWith(".pdf")) return { label: tr("PDF 문서", "PDF document", lang), kind: "pdf" };
+  return { label: tr("Markdown 문서", "Markdown document", lang), kind: "markdown" };
 }
 
 function extractInlineArtifactLinks(
   markdown: string,
-  projectCwd?: string
+  projectCwd: string | undefined,
+  lang: Lang
 ): Array<{ label: string; rawPath: string; absPath: string; kind: "html" | "svg" | "markdown" | "pdf"; kindLabel: string }> {
   if (!markdown || !HAS_ARTIFACT_EXT_RE.test(markdown)) return [];
   const results: Array<{
@@ -190,7 +199,7 @@ function extractInlineArtifactLinks(
     const absPath = resolveLocalFilePath(parsed.path, projectCwd);
     if (seen.has(absPath)) continue;
     seen.add(absPath);
-    const meta = artifactKindLabel(parsed.path);
+    const meta = artifactKindLabel(parsed.path, lang);
     const displayName = m[2].trim() || parsed.path.split("/").pop() || parsed.path;
     results.push({
       label: displayName,
@@ -236,6 +245,7 @@ const MARKDOWN_PLUGINS = [remarkGfm];
 const TurnStreamingContext = React.createContext<boolean>(false);
 
 function MarkdownAnchor({ href, children }: { href?: string; children?: React.ReactNode }) {
+  const { t } = useI18n();
   const { projectCwd, onPreviewFile, onPreviewUrl } = React.useContext(PreviewLinkContext);
   const local = parseLocalFileHref(href);
   if (local) {
@@ -243,7 +253,7 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: React.Re
     return (
       <a
         href={href}
-        title={`${resolved} (클릭: 사이드바 미리보기, Cmd+클릭: 외부 앱)`}
+        title={`${resolved} (${t("클릭: 사이드바 미리보기, Cmd+클릭: 외부 앱", "Click: sidebar preview, Cmd+click: external app")})`}
         onClick={(e) => {
           e.preventDefault();
           if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
@@ -267,7 +277,7 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: React.Re
     return (
       <a
         href={href}
-        title={`${href} (클릭: 사이드바 브라우저, Cmd+클릭: 외부 브라우저)`}
+        title={`${href} (${t("클릭: 사이드바 브라우저, Cmd+클릭: 외부 브라우저", "Click: sidebar browser, Cmd+click: external browser")})`}
         onClick={(e) => {
           if (e.metaKey || e.ctrlKey) return;
           e.preventDefault();
@@ -288,6 +298,7 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: React.Re
 }
 
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const { t } = useI18n();
   const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const [failed, setFailed] = useState(false);
   if (!src || failed) return null;
@@ -304,7 +315,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
       onClick={() => {
         if (resolved && onPreviewFile) onPreviewFile(resolved);
       }}
-      title={resolved ? `${resolved} (클릭해서 크게 보기)` : alt}
+      title={resolved ? `${resolved} (${t("클릭해서 크게 보기", "Click to expand")})` : alt}
     />
   );
 }
@@ -316,6 +327,7 @@ const MARKDOWN_COMPONENTS = {
 };
 
 function InlineImageGallery({ response }: { response: string }) {
+  const { t } = useI18n();
   const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const [hiddenPaths, setHiddenPaths] = useState<Record<string, boolean>>({});
   const images = useMemo(() => extractInlineImageLinks(response, projectCwd), [response, projectCwd]);
@@ -328,7 +340,7 @@ function InlineImageGallery({ response }: { response: string }) {
           key={img.absPath}
           className="chat-inline-card"
           onClick={() => onPreviewFile?.(img.absPath)}
-          title={`${img.absPath} (클릭해서 오른쪽 사이드바에서 크게 보기)`}
+          title={`${img.absPath} (${t("클릭해서 오른쪽 사이드바에서 크게 보기", "Click to view larger in right sidebar")})`}
         >
           <img
             src={`/api/files/raw?path=${encodeURIComponent(img.absPath)}`}
@@ -345,8 +357,12 @@ function InlineImageGallery({ response }: { response: string }) {
 }
 
 function InlineArtifactCards({ response }: { response: string }) {
+  const { t, lang } = useI18n();
   const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
-  const items = useMemo(() => extractInlineArtifactLinks(response, projectCwd), [response, projectCwd]);
+  const items = useMemo(
+    () => extractInlineArtifactLinks(response, projectCwd, lang),
+    [response, projectCwd, lang]
+  );
   if (items.length === 0) return null;
   return (
     <div className="artifact-cards">
@@ -356,7 +372,7 @@ function InlineArtifactCards({ response }: { response: string }) {
           type="button"
           className="artifact-card"
           onClick={() => onPreviewFile?.(item.absPath)}
-          title={`${item.absPath} (클릭해서 아티팩트 미리보기)`}
+          title={`${item.absPath} (${t("클릭해서 아티팩트 미리보기", "Click to preview artifact")})`}
         >
           <span className="artifact-card-icon" aria-hidden="true">
             {item.kind === "html" ? (
@@ -371,7 +387,7 @@ function InlineArtifactCards({ response }: { response: string }) {
             <span className="artifact-card-title">{item.label}</span>
             <span className="artifact-card-sub">{item.kindLabel}</span>
           </span>
-          <span className="artifact-card-open">열기</span>
+          <span className="artifact-card-open">{t("열기", "Open")}</span>
         </button>
       ))}
     </div>
@@ -379,6 +395,7 @@ function InlineArtifactCards({ response }: { response: string }) {
 }
 
 function CodeBlockPre({ children }: { children?: React.ReactNode }) {
+  const { t } = useI18n();
   const { onPreviewArtifact } = React.useContext(PreviewLinkContext);
   const [copied, setCopied] = useState(false);
 
@@ -459,12 +476,12 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
           {previewableKind && onPreviewArtifact && (
             <button type="button" className="code-copy-btn code-preview-btn" onClick={openAsArtifact}>
               <Eye size={11} />
-              <span>아티팩트 보기</span>
+              <span>{t("아티팩트 보기", "View artifact")}</span>
             </button>
           )}
           <button type="button" className="code-copy-btn" onClick={() => void copyCode()}>
             {copied ? <Check size={11} /> : <Copy size={11} />}
-            <span>{copied ? "복사됨" : "복사"}</span>
+            <span>{copied ? t("복사됨", "Copied") : t("복사", "Copy")}</span>
           </button>
         </div>
       </div>
@@ -480,6 +497,7 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
 }
 
 function ThinkingBlock({ text, isRunning }: { text: string; isRunning: boolean }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   if (!text.trim()) return null;
   const charCount = text.trim().length;
@@ -488,7 +506,11 @@ function ThinkingBlock({ text, isRunning }: { text: string; isRunning: boolean }
       <button type="button" className="tool-group-toggle" onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         <Brain size={12} />
-        <span>{isRunning ? `생각 중 (${charCount}자)` : `생각 과정 (${charCount}자)`}</span>
+        <span>
+          {isRunning
+            ? t(`생각 중 (${charCount}자)`, `Thinking (${charCount} chars)`)
+            : t(`생각 과정 (${charCount}자)`, `Thought process (${charCount} chars)`)}
+        </span>
       </button>
       {open && <pre className="thinking-body">{text.trim()}</pre>}
     </div>
@@ -504,13 +526,14 @@ function ToolGroup({
   isRunning: boolean;
   createdAt: string;
 }) {
+  const { t, lang } = useI18n();
   const [open, setOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (!isRunning) return;
-    const t = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
   }, [isRunning]);
 
   const startTs = Date.parse(createdAt) || nowMs;
@@ -525,30 +548,43 @@ function ToolGroup({
           <span className="dot running" />
           <span>
             {tools.length > 0
-              ? `작업 진행 중 (${formatKoreanDuration(elapsedSec)}, 도구 ${tools.length}개)`
-              : `에이전트 준비 중 (${formatKoreanDuration(elapsedSec)})`}
+              ? t(
+                  `작업 진행 중 (${formatDuration(elapsedSec, lang)}, 도구 ${tools.length}개)`,
+                  `Working (${formatDuration(elapsedSec, lang)}, ${tools.length} ${tools.length === 1 ? "tool" : "tools"})`
+                )
+              : t(
+                  `에이전트 준비 중 (${formatDuration(elapsedSec, lang)})`,
+                  `Preparing agent (${formatDuration(elapsedSec, lang)})`
+                )}
           </span>
           {tools.length > 5 && (
-            <span className="live-toggle">{open ? "최근 5개만 보기" : `전체 ${tools.length}개 보기`}</span>
+            <span className="live-toggle">
+              {open ? t("최근 5개만 보기", "Show latest 5") : t(`전체 ${tools.length}개 보기`, `Show all ${tools.length}`)}
+            </span>
           )}
         </button>
         {visibleSteps.length > 0 && (
           <div className="live-steps">
             {hiddenCount > 0 && !open && (
-              <div className="live-step muted">이전 단계 {hiddenCount}개 완료</div>
+              <div className="live-step muted">
+                {t(
+                  `이전 단계 ${hiddenCount}개 완료`,
+                  `${hiddenCount} earlier ${hiddenCount === 1 ? "step" : "steps"} completed`
+                )}
+              </div>
             )}
-            {visibleSteps.map((t) => (
-              <div key={t.id} className={`live-step ${t.status}`}>
+            {visibleSteps.map((tool) => (
+              <div key={tool.id} className={`live-step ${tool.status}`}>
                 <span
                   className={
-                    t.status === "running"
+                    tool.status === "running"
                       ? "dot running"
-                      : t.status === "error"
+                      : tool.status === "error"
                         ? "dot band-err"
                         : "dot band-done"
                   }
                 />
-                <span className="live-step-text">{t.summary}</span>
+                <span className="live-step-text">{tool.summary}</span>
               </div>
             ))}
           </div>
@@ -561,10 +597,13 @@ function ToolGroup({
 
   const preview = tools
     .slice(0, 2)
-    .map((t) => t.summary)
+    .map((tool) => tool.summary)
     .join(", ");
-  const more = tools.length > 2 ? ` 외 ${tools.length - 2}개` : "";
-  const heading = `도구 ${tools.length}개 실행됨: ${preview}${more}`;
+  const more = tools.length > 2 ? t(` 외 ${tools.length - 2}개`, ` +${tools.length - 2} more`) : "";
+  const heading = t(
+    `도구 ${tools.length}개 실행됨: ${preview}${more}`,
+    `${tools.length} ${tools.length === 1 ? "tool" : "tools"} ran: ${preview}${more}`
+  );
 
   return (
     <div className="tool-group">
@@ -574,9 +613,9 @@ function ToolGroup({
       </button>
       {open && (
         <div className="tool-list">
-          {tools.map((t) => (
-            <div key={t.id} className={`tool-row ${t.status === "error" ? "error" : ""}`}>
-              [{t.status}] {t.summary}
+          {tools.map((tool) => (
+            <div key={tool.id} className={`tool-row ${tool.status === "error" ? "error" : ""}`}>
+              [{tool.status}] {tool.summary}
             </div>
           ))}
         </div>
@@ -602,18 +641,19 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   onHandoff: (fromTurnId: string, target: "primary" | "verifier") => void;
   onRetry: (turnId: string) => void;
 }) {
+  const { t, lang } = useI18n();
   const [copied, setCopied] = useState(false);
-  const speaker = formatSpeaker(turn);
+  const speaker = formatSpeaker(turn, lang);
   const tools = useMemo(() => parseTools(turn.tool_events_json), [turn.tool_events_json]);
   const usage = useMemo(() => parseUsage(turn.usage_json), [turn.usage_json]);
-  const durationSec = usage?.duration_ms ? formatKoreanDuration(usage.duration_ms / 1000, true) : "";
+  const durationSec = usage?.duration_ms ? formatDuration(usage.duration_ms / 1000, lang, true) : "";
   const ctxUsed = usage?.context_used;
   const inTok = ctxUsed || (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0);
   const outTok = usage?.output_tokens || 0;
   const tokSummary =
     inTok > 0 || outTok > 0
       ? [
-          inTok > 0 ? `${ctxUsed ? "문맥" : "in"} ${formatTokenShort(inTok)}` : "",
+          inTok > 0 ? `${ctxUsed ? t("문맥", "ctx") : "in"} ${formatTokenShort(inTok)}` : "",
           outTok > 0 ? `out ${formatTokenShort(outTok)}` : "",
         ]
           .filter(Boolean)
@@ -623,11 +663,17 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   const targetForHandoff = turn.role === "primary" ? "verifier" : "primary";
   const targetLabel =
     targetForHandoff === "verifier"
-      ? `${providerName(thread.verifier_provider)}에게 검증 보내기`
-      : `${providerName(thread.primary_provider)}에게 수정 넘기기`;
+      ? t(
+          `${providerName(thread.verifier_provider)}에게 검증 보내기`,
+          `Send to ${providerName(thread.verifier_provider)} to verify`
+        )
+      : t(
+          `${providerName(thread.primary_provider)}에게 수정 넘기기`,
+          `Hand off revision to ${providerName(thread.primary_provider)}`
+        );
 
   const isThisTurnRunning = turn.status === "running";
-  const hasRunningTool = tools.some((t) => t.status === "running");
+  const hasRunningTool = tools.some((tool) => tool.status === "running");
 
   const handleCopy = async () => {
     try {
@@ -643,20 +689,20 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     <div className={`assistant-block ${highlighted ? "search-hit" : ""}`}>
       <div className="assistant-head">
         <span className={`speaker-label ${speaker.cls}`}>{speaker.label}</span>
-        {turn.round > 0 && <span>라운드 {turn.round}</span>}
+        {turn.round > 0 && <span>{t(`라운드 ${turn.round}`, `Round ${turn.round}`)}</span>}
         {handoff && (
           <span className={`verdict-text ${handoff.verdict}`}>
             {handoff.verdict === "pass"
               ? "PASS"
               : handoff.verdict === "revise"
-                ? "수정 필요"
-                : "오류"}
+                ? t("수정 필요", "Revise")
+                : t("오류", "Error")}
           </span>
         )}
         {durationSec && <span>{durationSec}</span>}
         {tokSummary && <span className="token-meta">{tokSummary}</span>}
-        {turn.status === "aborted" && <span style={{ color: "var(--warning)" }}>중단됨</span>}
-        {turn.status === "error" && <span style={{ color: "var(--danger)" }}>실행 오류</span>}
+        {turn.status === "aborted" && <span style={{ color: "var(--warning)" }}>{t("중단됨", "Aborted")}</span>}
+        {turn.status === "error" && <span style={{ color: "var(--danger)" }}>{t("실행 오류", "Error")}</span>}
       </div>
 
       {turn.thinking_text && <ThinkingBlock text={turn.thinking_text} isRunning={isThisTurnRunning && !turn.response} />}
@@ -677,7 +723,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
         ) : isThisTurnRunning && !hasRunningTool ? (
           <span className="streaming-status">
             <span className="streaming-spinner" aria-hidden="true" />
-            <span>응답 정리 중</span>
+            <span>{t("응답 정리 중", "Composing response")}</span>
           </span>
         ) : null}
         {isThisTurnRunning && turn.response && (
@@ -711,13 +757,13 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
               onClick={() => onRetry(turn.id)}
             >
               <RotateCcw size={12} />
-              <span>다시 실행</span>
+              <span>{t("다시 실행", "Retry")}</span>
             </button>
           )}
           {turn.response && (
             <button type="button" className="ghost-action" onClick={() => void handleCopy()}>
               {copied ? <Check size={11} /> : <Copy size={11} />}
-              <span>{copied ? "복사됨" : "복사"}</span>
+              <span>{copied ? t("복사됨", "Copied") : t("복사", "Copy")}</span>
             </button>
           )}
         </div>
@@ -753,6 +799,7 @@ export function ThreadView({
   onPreviewUrl,
   onPreviewArtifact,
 }: ThreadViewProps) {
+  const { t } = useI18n();
   const linkCtx = useMemo(
     () => ({ projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
     [projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
@@ -919,13 +966,13 @@ export function ThreadView({
         <div className="split-pane">
           <div className="split-pane-header">
             <span className={`speaker-label ${thread.primary_provider}`}>
-              {pName} (주 에이전트, {thread.primary_model})
+              {pName} ({t("주 에이전트", "Primary")}, {thread.primary_model})
             </span>
-            <span className="topbar-meta">{thread.primary_sid ? "세션 유지 중" : "대기"}</span>
+            <span className="topbar-meta">{thread.primary_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
           </div>
           <div className="messages-scroll">
             {primaryTurns.length === 0 ? (
-              <div className="empty-state">주 에이전트 대화가 아직 없습니다.</div>
+              <div className="empty-state">{t("주 에이전트 대화가 아직 없습니다.", "No primary agent messages yet.")}</div>
             ) : (
               primaryTurns.map((turn) =>
                 turn.role === "user" ? (
@@ -934,11 +981,11 @@ export function ThreadView({
                       <button
                         type="button"
                         className="user-rewind-btn"
-                        title="이 시점으로 되돌리고 수정하기"
+                        title={t("이 시점으로 되돌리고 수정하기", "Rewind to this point and edit")}
                         onClick={() => onRewind(turn.id)}
                       >
                         <RotateCcw size={12} />
-                        <span>되돌리기</span>
+                        <span>{t("되돌리기", "Rewind")}</span>
                       </button>
                     )}
                     <div className="user-bubble">{turn.prompt}</div>
@@ -963,14 +1010,17 @@ export function ThreadView({
         <div className="split-pane">
           <div className="split-pane-header">
             <span className={`speaker-label ${thread.verifier_provider}`}>
-              {vName} (검증 에이전트, {thread.verifier_model})
+              {vName} ({t("검증 에이전트", "Verifier")}, {thread.verifier_model})
             </span>
-            <span className="topbar-meta">{thread.verifier_sid ? "세션 유지 중" : "대기"}</span>
+            <span className="topbar-meta">{thread.verifier_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
           </div>
           <div className="messages-scroll">
             {verifierTurns.length === 0 ? (
               <div className="empty-state">
-                검증 기록이 아직 없습니다. 코드 변경 시 자동 검증되거나 왼쪽 응답에서 검증 보내기를 누르세요.
+                {t(
+                  "검증 기록이 아직 없습니다. 코드 변경 시 자동 검증되거나 왼쪽 응답에서 검증 보내기를 누르세요.",
+                  "No verification turns yet. Code changes auto-verify, or click Send to verify on a primary response."
+                )}
               </div>
             ) : (
               verifierTurns.map((turn) => (
@@ -1006,17 +1056,29 @@ export function ThreadView({
         <div className="empty-state">
           <h2>
             {lastClearIdx >= 0
-              ? "세션 문맥을 초기화했습니다"
+              ? t("세션 문맥을 초기화했습니다", "Session context cleared")
               : thread.mode === "pair"
-                ? `${providerName(thread.primary_provider)} 구현, ${providerName(thread.verifier_provider)} 검증 페어 세션`
-                : `${providerName(thread.primary_provider)} 단독 세션`}
+                ? t(
+                    `${providerName(thread.primary_provider)} 구현, ${providerName(thread.verifier_provider)} 검증 페어 세션`,
+                    `Pair session: ${providerName(thread.primary_provider)} primary, ${providerName(thread.verifier_provider)} verifier`
+                  )
+                : t(
+                    `${providerName(thread.primary_provider)} 단독 세션`,
+                    `${providerName(thread.primary_provider)} single session`
+                  )}
           </h2>
           <div>
             {lastClearIdx >= 0
-              ? "다음 메시지부터 깨끗한 새 대화로 시작합니다."
+              ? t("다음 메시지부터 깨끗한 새 대화로 시작합니다.", "The next message will start a fresh conversation.")
               : thread.mode === "pair"
-                ? "코드 변경 시에만 자동 교차 검증이 돌며, 단순 질문도 응답 하단 버튼으로 1클릭 검증을 보낼 수 있습니다."
-                : "하단 모델 버튼에서 Claude, Neon, Codex와 추론 강도(Effort)를 언제든 바꿀 수 있습니다."}
+                ? t(
+                    "코드 변경 시에만 자동 교차 검증이 돌며, 단순 질문도 응답 하단 버튼으로 1클릭 검증을 보낼 수 있습니다.",
+                    "Auto cross-verification runs only on code changes, and you can also send any response to verify in one click."
+                  )
+                : t(
+                    "하단 모델 버튼에서 Claude, Neon, Codex와 추론 강도(Effort)를 언제든 바꿀 수 있습니다.",
+                    "You can switch between Claude, Neon, Codex, and reasoning effort anytime from the bottom model selector."
+                  )}
           </div>
           {lastClearIdx >= 0 && hiddenPriorCount > 0 && (
             <button
@@ -1025,7 +1087,10 @@ export function ThreadView({
               style={{ marginTop: 14 }}
               onClick={() => setShowClearedHistory(true)}
             >
-              초기화 이전 대화 보기 ({hiddenPriorCount}턴)
+              {t(
+                `초기화 이전 대화 보기 (${hiddenPriorCount}턴)`,
+                `Show messages before clear (${hiddenPriorCount} ${hiddenPriorCount === 1 ? "turn" : "turns"})`
+              )}
             </button>
           )}
         </div>
@@ -1077,8 +1142,11 @@ export function ThreadView({
               onClick={() => setShowClearedHistory((v) => !v)}
             >
               {showClearedHistory
-                ? "초기화 이전 대화 숨기기"
-                : `초기화 이전 대화 보기 (${hiddenPriorCount}턴)`}
+                ? t("초기화 이전 대화 숨기기", "Hide messages before clear")
+                : t(
+                    `초기화 이전 대화 보기 (${hiddenPriorCount}턴)`,
+                    `Show messages before clear (${hiddenPriorCount} ${hiddenPriorCount === 1 ? "turn" : "turns"})`
+                  )}
             </button>
           </div>
         )}
@@ -1092,7 +1160,7 @@ export function ThreadView({
             prevAgentProvider = null;
             return (
               <div key={turn.id} className="clear-divider" role="separator">
-                <span>{turn.response || "세션 문맥을 초기화했습니다."}</span>
+                <span>{turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}</span>
               </div>
             );
           }
@@ -1105,11 +1173,11 @@ export function ThreadView({
                   <button
                     type="button"
                     className="user-rewind-btn"
-                    title="이 시점으로 되돌리고 수정하기"
+                    title={t("이 시점으로 되돌리고 수정하기", "Rewind to this point and edit")}
                     onClick={() => onRewind(turn.id)}
                   >
                     <RotateCcw size={12} />
-                    <span>되돌리기</span>
+                    <span>{t("되돌리기", "Rewind")}</span>
                   </button>
                 )}
                 <div className="user-bubble">{turn.prompt}</div>
@@ -1133,7 +1201,7 @@ export function ThreadView({
                   <span className="relay-line" />
                   <span className="relay-label">
                     {fromName} -&gt; {toName}
-                    {turn.role === "verifier" ? " (교차 검증)" : " (피드백 반영)"}
+                    {turn.role === "verifier" ? t(" (교차 검증)", " (Cross-verify)") : t(" (피드백 반영)", " (Apply feedback)")}
                   </span>
                   <span className="relay-line" />
                 </div>
@@ -1157,12 +1225,12 @@ export function ThreadView({
         type="button"
         className={`scroll-bottom-btn ${showJumpBtn ? "is-visible" : ""}`}
         onClick={jumpToBottom}
-        title="최신 메시지로 이동"
+        title={t("최신 메시지로 이동", "Jump to latest message")}
         aria-hidden={!showJumpBtn}
         tabIndex={showJumpBtn ? 0 : -1}
       >
         <ArrowDown size={13} />
-        <span>최신으로</span>
+        <span>{t("최신으로", "Latest")}</span>
       </button>
       </div>
     </PreviewLinkContext.Provider>

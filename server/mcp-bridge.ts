@@ -114,6 +114,27 @@ const TOOLS = [
     },
   },
   {
+    name: "bridge_close_session",
+    description:
+      "완료되었거나 더 이상 필요 없는 Bridge 세션을 닫습니다(기본은 아카이브로 사이드바에서 숨김, mode='delete' 지정 시 영구 삭제). 실행 중이면 먼저 안전하게 중단합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "닫을 대상 세션 ID" },
+        mode: {
+          type: "string",
+          enum: ["archive", "delete"],
+          description: "정리 방식 (기본: archive. delete는 워크트리와 대화 기록까지 영구 삭제)",
+        },
+        stopIfRunning: {
+          type: "boolean",
+          description: "실행 중인 세션일 경우 먼저 중단할지 여부 (기본: true)",
+        },
+      },
+      required: ["threadId"],
+    },
+  },
+  {
     name: "computer_windows",
     description: "맥 화면 크기, 현재 활성 앱, 열려 있는 창 목록과 좌표, 손쉬운 사용/화면 기록 권한 상태를 조회합니다.",
     inputSchema: { type: "object", properties: {} },
@@ -354,6 +375,34 @@ async function callTool(name: string, args: Record<string, unknown>) {
       target: "primary",
     });
     return { ok: true, threadId, status: "sent" };
+  }
+
+  if (name === "bridge_close_session") {
+    const threadId = String(args.threadId || "").trim();
+    if (!threadId) throw new Error("threadId가 필요합니다.");
+    const mode = args.mode === "delete" ? "delete" : "archive";
+    const stopIfRunning = args.stopIfRunning !== false;
+
+    const detail = await bridgeApi<{
+      thread: { id: string; title: string; running?: boolean; archived?: number };
+    }>(`/api/threads/${threadId}`);
+
+    let stoppedRunning = false;
+    if (detail.thread.running) {
+      if (!stopIfRunning) {
+        throw new Error(`세션(${detail.thread.title})이 아직 실행 중입니다. stopIfRunning=true로 중단 후 닫아 주세요.`);
+      }
+      await bridgeApi(`/api/threads/${threadId}/stop`, "POST", {});
+      stoppedRunning = true;
+    }
+
+    if (mode === "delete") {
+      await bridgeApi(`/api/threads/${threadId}`, "DELETE");
+      return { ok: true, threadId, title: detail.thread.title, action: "deleted", stoppedRunning };
+    }
+
+    await bridgeApi(`/api/threads/${threadId}`, "PATCH", { archived: true });
+    return { ok: true, threadId, title: detail.thread.title, action: "archived", stoppedRunning };
   }
 
   if (name === "computer_windows") {

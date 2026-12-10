@@ -838,4 +838,35 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     assert.equal(isClaudeSubagentEvent({ parent_tool_use_id: null }), false);
     assert.equal(isClaudeSubagentEvent({}), false);
   });
+
+  it("exposes defaultProvider, updates project default_provider, and registers bridge_close_session MCP tool", async () => {
+    const dbPath = path.join(os.tmpdir(), `bridge-oss-${Date.now()}.sqlite`);
+    tmpFiles.push(dbPath);
+    const { app } = createApp(dbPath);
+
+    const provRes = await app.request("/api/providers");
+    assert.equal(provRes.status, 200);
+    const provJson = (await provRes.json()) as {
+      providers: Array<{ id: string }>;
+      defaultProvider: string;
+    };
+    assert.ok(["claude", "agy", "codex"].includes(provJson.defaultProvider));
+
+    const { projects } = (await (await app.request("/api/projects")).json()) as {
+      projects: Array<{ id: string; default_provider: string }>;
+    };
+    const pid = projects[0].id;
+    const patchRes = await app.request(`/api/projects/${pid}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default_provider: "codex" }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as { project: { default_provider: string } };
+    assert.equal(patched.project.default_provider, "codex");
+
+    const mcpSource = fs.readFileSync(path.join(process.cwd(), "server/mcp-bridge.ts"), "utf8");
+    assert.ok(mcpSource.includes('name: "bridge_close_session"'));
+    assert.ok(mcpSource.includes('if (name === "bridge_close_session")'));
+  });
 });

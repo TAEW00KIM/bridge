@@ -276,7 +276,15 @@ export function createApp(
   app.get("/api/providers", async (c) => {
     const force = c.req.query("refresh") === "1";
     const providers = await getProvidersCatalog(force);
-    return c.json({ providers });
+    const installed = providers.filter((p) => p.installed).map((p) => p.id);
+    const envPref = process.env.BRIDGE_DEFAULT_PROVIDER?.trim().toLowerCase();
+    const defaultProvider =
+      envPref === "claude" || envPref === "agy" || envPref === "codex"
+        ? envPref
+        : installed.includes("claude")
+          ? "claude"
+          : installed[0] || "claude";
+    return c.json({ providers, defaultProvider });
   });
 
   app.get("/api/skills", (c) => {
@@ -532,6 +540,7 @@ export function createApp(
       group_name?: ProjectGroup;
       extra_dirs?: string[];
       instructions?: string;
+      default_provider?: Provider;
     };
     let extraDirsJson: string | undefined;
     if (Array.isArray(body.extra_dirs)) {
@@ -554,6 +563,10 @@ export function createApp(
       group_name: isProjectGroup(body.group_name) ? body.group_name : undefined,
       extra_dirs_json: extraDirsJson,
       instructions: typeof body.instructions === "string" ? body.instructions : undefined,
+      default_provider:
+        body.default_provider === "claude" || body.default_provider === "agy" || body.default_provider === "codex"
+          ? body.default_provider
+          : undefined,
     });
     if (!updated) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
     orchestrator.emitGlobal({ type: "projects_changed", projectId: updated.id });

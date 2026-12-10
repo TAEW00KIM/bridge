@@ -4223,6 +4223,19 @@ body.is-electron .topbar {
   .composer-bar {
     margin-top: 5px;
     padding-top: 3px;
+    gap: 4px;
+  }
+
+  .composer-controls {
+    overflow: hidden;
+  }
+
+  .composer-controls .flat-trigger,
+  .composer-right-controls .flat-trigger {
+    max-width: 155px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .composer-toolbar {
