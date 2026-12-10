@@ -1,0 +1,755 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import type {
+  ClaudePermMode,
+  EffortLevel,
+  HandoffRecord,
+  ProjectGroup,
+  ProjectRecord,
+  Provider,
+  ScheduleRecord,
+  ThreadMode,
+  ThreadRecord,
+  TurnRecord,
+  TurnRole,
+  TurnStatus,
+} from "./types.js";
+
+const DEFAULT_DB_PATH = path.resolve(process.cwd(), ".data/bridge.sqlite");
+
+export function inferProjectGroup(name: string, cwd: string): ProjectGroup {
+  const n = name.toLowerCase();
+  const c = cwd.toLowerCase();
+  const customRules = process.env.BRIDGE_GROUP_RULES?.trim();
+  if (customRules) {
+    for (const pair of customRules.split(",")) {
+      const [kwRaw, grpRaw] = pair.split(":");
+      const kw = kwRaw?.trim().toLowerCase();
+      const grp = grpRaw?.trim() as ProjectGroup | undefined;
+      if (kw && grp && (n.includes(kw) || c.includes(kw))) return grp;
+    }
+  }
+  if (n === "main" || c.endsWith("/desktop")) return "Main";
+  if (n.includes("work") || c.includes("/work/") || c.includes("/company/")) return "회사";
+  if (c.includes("/school/") || c.includes("/university/") || n.includes("thesis")) return "학교";
+  if (n.includes("personal") || n.includes("생활") || n.includes("life")) return "생활";
+  return "개발";
+}
+
+export class BridgeDB {
+  private db: DatabaseSync;
+
+  constructor(dbPath = process.env.BRIDGE_DB_PATH || DEFAULT_DB_PATH) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  private migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cwd TEXT NOT NULL UNIQUE,
+        group_name TEXT NOT NULL DEFAULT '개발',
+        default_mode TEXT NOT NULL DEFAULT 'pair',
+        default_provider TEXT NOT NULL DEFAULT 'agy',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS threads (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'pair',
+        primary_provider TEXT NOT NULL DEFAULT 'agy',
+        primary_model TEXT NOT NULL DEFAULT 'gemini-4-neon-high',
+        primary_sid TEXT,
+        verifier_provider TEXT NOT NULL DEFAULT 'claude',
+        verifier_model TEXT NOT NULL DEFAULT 'sonnet',
+        verifier_sid TEXT,
+        auto_verify INTEGER NOT NULL DEFAULT 0,
+        allow_tests INTEGER NOT NULL DEFAULT 1,
+        claude_perm_mode TEXT NOT NULL DEFAULT 'auto',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        provider TEXT,
+        model TEXT,
+        prompt TEXT NOT NULL,
+        response TEXT NOT NULL DEFAULT '',
+        thinking_text TEXT NOT NULL DEFAULT '',
+        tool_events_json TEXT NOT NULL DEFAULT '[]',
+        usage_json TEXT,
+        status TEXT NOT NULL DEFAULT 'running',
+        round INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS handoffs (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        from_turn_id TEXT NOT NULL,
+        to_turn_id TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        thread_id TEXT,
+        prompt TEXT NOT NULL,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        daily_time TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_handoffs_thread ON handoffs(thread_id, created_at ASC);
+    `);
+
+    const addedGroupCol = this.ensureColumn("projects", "group_name", "TEXT NOT NULL DEFAULT '개발'");
+    this.ensureColumn("projects", "extra_dirs_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("projects", "instructions", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("projects", "sort_order", "INTEGER");
+    this.ensureColumn("threads", "worktree_path", "TEXT");
+    this.ensureColumn("threads", "worktree_branch", "TEXT");
+    this.ensureColumn("threads", "primary_effort", "TEXT NOT NULL DEFAULT 'high'");
+    this.ensureColumn("threads", "verifier_effort", "TEXT NOT NULL DEFAULT 'medium'");
+    this.ensureColumn("threads", "pinned", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("threads", "archived", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("threads", "sort_order", "INTEGER");
+    this.ensureColumn("threads", "parent_thread_id", "TEXT");
+    this.ensureColumn("turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
+
+    if (addedGroupCol) {
+      const existingProjects = this.db.prepare("SELECT id, name, cwd FROM projects").all() as Array<{
+        id: string;
+        name: string;
+        cwd: string;
+      }>;
+      const stmt = this.db.prepare("UPDATE projects SET group_name = ? WHERE id = ?");
+      for (const p of existingProjects) {
+        stmt.run(inferProjectGroup(p.name, p.cwd), p.id);
+      }
+    }
+
+    // 서버 재시작 시 이전 실행 중 고착된 유령 턴을 안전하게 aborted로 복구
+    this.db.prepare("UPDATE turns SET status = 'aborted' WHERE status = 'running'").run();
+  }
+
+  private ensureColumn(table: string, col: string, typeDef: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${typeDef}`);
+      return true;
+    }
+    return false;
+  }
+
+  ensureDefaultProject(cwd: string) {
+    const countRow = this.db.prepare("SELECT COUNT(*) as cnt FROM projects").get() as { cnt: number };
+    if (countRow.cnt > 0) return;
+    const realCwd = fs.existsSync(cwd) ? fs.realpathSync(cwd) : cwd;
+    const name = path.basename(realCwd) || "workspace";
+    const proj = this.createProject({ name, cwd: realCwd, default_mode: "pair", default_provider: "agy" });
+    this.createThread({
+      project_id: proj.id,
+      title: "새 페어 세션 (Neon + Claude 검증)",
+      mode: "pair",
+      primary_provider: "agy",
+      primary_model: "gemini-4-neon-high",
+      verifier_provider: "claude",
+      verifier_model: "sonnet",
+    });
+  }
+
+  listProjects(): ProjectRecord[] {
+    return this.db
+      .prepare("SELECT * FROM projects ORDER BY COALESCE(sort_order, 999999) ASC, created_at DESC")
+      .all() as unknown as ProjectRecord[];
+  }
+
+  reorderProjects(orderedIds: string[]): void {
+    const stmt = this.db.prepare("UPDATE projects SET sort_order = ? WHERE id = ?");
+    orderedIds.forEach((id, idx) => {
+      stmt.run(idx, id);
+    });
+  }
+
+  reorderThreads(orderedIds: string[]): void {
+    const stmt = this.db.prepare("UPDATE threads SET sort_order = ? WHERE id = ?");
+    orderedIds.forEach((id, idx) => {
+      stmt.run(idx, id);
+    });
+  }
+
+  getProject(id: string): ProjectRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM projects WHERE id = ?")
+      .get(id) as unknown as ProjectRecord | undefined;
+  }
+
+  createProject(input: {
+    name: string;
+    cwd: string;
+    group_name?: ProjectGroup;
+    extra_dirs?: string[];
+    instructions?: string;
+    default_mode?: ThreadMode;
+    default_provider?: Provider;
+  }): ProjectRecord {
+    const resolved = fs.existsSync(input.cwd) ? fs.realpathSync(input.cwd) : path.resolve(input.cwd);
+    const existing = this.db
+      .prepare("SELECT * FROM projects WHERE cwd = ?")
+      .get(resolved) as unknown as ProjectRecord | undefined;
+    if (existing) return existing;
+
+    const cleanName = input.name.trim() || path.basename(resolved);
+    const extraDirs = Array.isArray(input.extra_dirs)
+      ? Array.from(new Set(input.extra_dirs.map((d) => d.trim()).filter(Boolean)))
+      : [];
+    const rec: ProjectRecord = {
+      id: crypto.randomUUID(),
+      name: cleanName,
+      cwd: resolved,
+      group_name: input.group_name ?? inferProjectGroup(cleanName, resolved),
+      extra_dirs_json: JSON.stringify(extraDirs),
+      instructions: input.instructions?.trim() ?? "",
+      default_mode: input.default_mode ?? "pair",
+      default_provider: input.default_provider ?? "agy",
+      created_at: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO projects (id, name, cwd, group_name, extra_dirs_json, instructions, default_mode, default_provider, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        rec.id,
+        rec.name,
+        rec.cwd,
+        rec.group_name,
+        rec.extra_dirs_json,
+        rec.instructions,
+        rec.default_mode,
+        rec.default_provider,
+        rec.created_at
+      );
+    return rec;
+  }
+
+  updateProject(
+    id: string,
+    patch: Partial<Pick<ProjectRecord, "name" | "group_name" | "extra_dirs_json" | "instructions">>
+  ): ProjectRecord | undefined {
+    const current = this.getProject(id);
+    if (!current) return undefined;
+    const defined = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined)
+    ) as typeof patch;
+    const next: ProjectRecord = { ...current, ...defined };
+    this.db
+      .prepare("UPDATE projects SET name = ?, group_name = ?, extra_dirs_json = ?, instructions = ? WHERE id = ?")
+      .run(next.name, next.group_name, next.extra_dirs_json ?? "[]", next.instructions ?? "", id);
+    return next;
+  }
+
+  deleteProject(id: string) {
+    this.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  }
+
+  listThreads(projectId?: string): ThreadRecord[] {
+    if (projectId) {
+      return this.db
+        .prepare(
+          "SELECT * FROM threads WHERE project_id = ? ORDER BY archived ASC, COALESCE(sort_order, CASE WHEN pinned = 1 THEN -100000 ELSE 100000 END) ASC, pinned DESC, updated_at DESC"
+        )
+        .all(projectId) as unknown as ThreadRecord[];
+    }
+    return this.db
+      .prepare(
+        "SELECT * FROM threads ORDER BY archived ASC, COALESCE(sort_order, CASE WHEN pinned = 1 THEN -100000 ELSE 100000 END) ASC, pinned DESC, updated_at DESC"
+      )
+      .all() as unknown as ThreadRecord[];
+  }
+
+  getThread(id: string): ThreadRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM threads WHERE id = ?")
+      .get(id) as unknown as ThreadRecord | undefined;
+  }
+
+  createThread(input: {
+    project_id: string;
+    title?: string;
+    mode?: ThreadMode;
+    primary_provider?: Provider;
+    primary_model?: string;
+    primary_effort?: EffortLevel;
+    verifier_provider?: Provider;
+    verifier_model?: string;
+    verifier_effort?: EffortLevel;
+    auto_verify?: boolean;
+    allow_tests?: boolean;
+    claude_perm_mode?: ClaudePermMode;
+    pinned?: boolean;
+    archived?: boolean;
+    parent_thread_id?: string | null;
+    worktree_path?: string | null;
+    worktree_branch?: string | null;
+  }): ThreadRecord {
+    const now = new Date().toISOString();
+    const mode: ThreadMode = input.mode ?? "pair";
+    const primaryProvider: Provider = input.primary_provider ?? (mode === "pair" ? "agy" : "claude");
+    const verifierProvider: Provider =
+      input.verifier_provider ?? (primaryProvider === "agy" ? "claude" : "agy");
+    const defaultModelFor = (p: Provider) =>
+      p === "claude" ? "sonnet" : p === "codex" ? "gpt-6.1-sol" : "gemini-4-neon-high";
+
+    const rec: ThreadRecord = {
+      id: crypto.randomUUID(),
+      project_id: input.project_id,
+      title: input.title?.trim() || (mode === "pair" ? "새 페어 세션" : "새 세션"),
+      mode,
+      primary_provider: primaryProvider,
+      primary_model: input.primary_model || defaultModelFor(primaryProvider),
+      primary_effort: input.primary_effort ?? "high",
+      primary_sid: null,
+      verifier_provider: verifierProvider,
+      verifier_model: input.verifier_model || defaultModelFor(verifierProvider),
+      verifier_effort: input.verifier_effort ?? "medium",
+      verifier_sid: null,
+      auto_verify: input.auto_verify ? 1 : 0,
+      allow_tests: input.allow_tests === false ? 0 : 1,
+      claude_perm_mode: input.claude_perm_mode ?? "auto",
+      pinned: input.pinned ? 1 : 0,
+      archived: input.archived ? 1 : 0,
+      parent_thread_id: input.parent_thread_id ?? null,
+      worktree_path: input.worktree_path ?? null,
+      worktree_branch: input.worktree_branch ?? null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO threads (
+          id, project_id, title, mode, primary_provider, primary_model, primary_effort, primary_sid,
+          verifier_provider, verifier_model, verifier_effort, verifier_sid, auto_verify, allow_tests,
+          claude_perm_mode, pinned, archived, parent_thread_id, worktree_path, worktree_branch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.project_id,
+        rec.title,
+        rec.mode,
+        rec.primary_provider,
+        rec.primary_model,
+        rec.primary_effort,
+        rec.primary_sid,
+        rec.verifier_provider,
+        rec.verifier_model,
+        rec.verifier_effort,
+        rec.verifier_sid,
+        rec.auto_verify,
+        rec.allow_tests,
+        rec.claude_perm_mode,
+        rec.pinned,
+        rec.archived,
+        rec.parent_thread_id ?? null,
+        rec.worktree_path,
+        rec.worktree_branch,
+        rec.created_at,
+        rec.updated_at
+      );
+    return rec;
+  }
+
+  updateThread(
+    id: string,
+    patch: Partial<
+      Pick<
+        ThreadRecord,
+        | "title"
+        | "mode"
+        | "primary_provider"
+        | "primary_model"
+        | "primary_effort"
+        | "primary_sid"
+        | "verifier_provider"
+        | "verifier_model"
+        | "verifier_effort"
+        | "verifier_sid"
+        | "auto_verify"
+        | "allow_tests"
+        | "claude_perm_mode"
+        | "pinned"
+        | "archived"
+        | "parent_thread_id"
+      >
+    >
+  ): ThreadRecord | undefined {
+    const current = this.getThread(id);
+    if (!current) return undefined;
+    const definedPatch = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined)
+    ) as typeof patch;
+    const next: ThreadRecord = {
+      ...current,
+      ...definedPatch,
+      updated_at: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE threads SET
+          title = ?, mode = ?, primary_provider = ?, primary_model = ?, primary_effort = ?, primary_sid = ?,
+          verifier_provider = ?, verifier_model = ?, verifier_effort = ?, verifier_sid = ?,
+          auto_verify = ?, allow_tests = ?, claude_perm_mode = ?, pinned = ?, archived = ?, parent_thread_id = ?, updated_at = ?
+        WHERE id = ?`
+      )
+      .run(
+        next.title,
+        next.mode,
+        next.primary_provider,
+        next.primary_model,
+        next.primary_effort,
+        next.primary_sid,
+        next.verifier_provider,
+        next.verifier_model,
+        next.verifier_effort,
+        next.verifier_sid,
+        next.auto_verify,
+        next.allow_tests,
+        next.claude_perm_mode,
+        next.pinned,
+        next.archived,
+        next.parent_thread_id ?? null,
+        next.updated_at,
+        id
+      );
+    return next;
+  }
+
+  deleteThread(id: string) {
+    this.db.prepare("UPDATE threads SET parent_thread_id = NULL WHERE parent_thread_id = ?").run(id);
+    this.db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+  }
+
+  listTurns(threadId: string): TurnRecord[] {
+    return this.db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC")
+      .all(threadId) as unknown as TurnRecord[];
+  }
+
+  getTurn(id: string): TurnRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM turns WHERE id = ?")
+      .get(id) as unknown as TurnRecord | undefined;
+  }
+
+  createTurn(input: {
+    thread_id: string;
+    role: TurnRole;
+    provider: Provider | null;
+    model: string | null;
+    prompt: string;
+    response?: string;
+    thinking_text?: string;
+    status?: TurnStatus;
+    round?: number;
+  }): TurnRecord {
+    const rec: TurnRecord = {
+      id: crypto.randomUUID(),
+      thread_id: input.thread_id,
+      role: input.role,
+      provider: input.provider,
+      model: input.model,
+      prompt: input.prompt,
+      response: input.response ?? "",
+      thinking_text: input.thinking_text ?? "",
+      tool_events_json: "[]",
+      usage_json: null,
+      status: input.status ?? "running",
+      round: input.round ?? 0,
+      created_at: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO turns (
+          id, thread_id, role, provider, model, prompt, response, thinking_text,
+          tool_events_json, usage_json, status, round, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.thread_id,
+        rec.role,
+        rec.provider,
+        rec.model,
+        rec.prompt,
+        rec.response,
+        rec.thinking_text,
+        rec.tool_events_json,
+        rec.usage_json,
+        rec.status,
+        rec.round,
+        rec.created_at
+      );
+    this.db
+      .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+      .run(rec.created_at, rec.thread_id);
+    return rec;
+  }
+
+  updateTurn(
+    id: string,
+    patch: Partial<Pick<TurnRecord, "response" | "thinking_text" | "tool_events_json" | "usage_json" | "status">>
+  ): TurnRecord | undefined {
+    const cur = this.getTurn(id);
+    if (!cur) return undefined;
+    const next: TurnRecord = { ...cur, ...patch };
+    this.db
+      .prepare(
+        "UPDATE turns SET response = ?, thinking_text = ?, tool_events_json = ?, usage_json = ?, status = ? WHERE id = ?"
+      )
+      .run(next.response, next.thinking_text, next.tool_events_json, next.usage_json, next.status, id);
+    return next;
+  }
+
+  createHandoff(input: {
+    thread_id: string;
+    from_turn_id: string;
+    to_turn_id: string;
+    round: number;
+    verdict: "pass" | "revise" | "error";
+  }): HandoffRecord {
+    const rec: HandoffRecord = {
+      id: crypto.randomUUID(),
+      ...input,
+      created_at: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO handoffs (id, thread_id, from_turn_id, to_turn_id, round, verdict, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(rec.id, rec.thread_id, rec.from_turn_id, rec.to_turn_id, rec.round, rec.verdict, rec.created_at);
+    return rec;
+  }
+
+  listHandoffs(threadId: string): HandoffRecord[] {
+    return this.db
+      .prepare("SELECT * FROM handoffs WHERE thread_id = ? ORDER BY created_at ASC")
+      .all(threadId) as unknown as HandoffRecord[];
+  }
+
+  getLatestTurn(threadId: string): TurnRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(threadId) as unknown as TurnRecord | undefined;
+  }
+
+  rewindThreadToTurn(
+    threadId: string,
+    userTurnId: string
+  ): {
+    thread: ThreadRecord;
+    removedTurns: TurnRecord[];
+    removedHandoffs: HandoffRecord[];
+    prevPrimarySid: string | null;
+    prevVerifierSid: string | null;
+    restoredPrompt: string;
+  } | null {
+    const thread = this.getThread(threadId);
+    if (!thread) return null;
+    const turns = this.listTurns(threadId);
+    const idx = turns.findIndex((t) => t.id === userTurnId);
+    if (idx < 0 || turns[idx].role !== "user") return null;
+
+    const removedTurns = turns.slice(idx);
+    const removedIds = new Set(removedTurns.map((t) => t.id));
+    const allHandoffs = this.listHandoffs(threadId);
+    const removedHandoffs = allHandoffs.filter(
+      (h) => removedIds.has(h.from_turn_id) || removedIds.has(h.to_turn_id)
+    );
+    const prevPrimarySid = thread.primary_sid;
+    const prevVerifierSid = thread.verifier_sid;
+    const restoredPrompt = turns[idx].prompt;
+
+    const delTurn = this.db.prepare("DELETE FROM turns WHERE id = ?");
+    const delHandoff = this.db.prepare("DELETE FROM handoffs WHERE id = ?");
+    this.db.exec("BEGIN");
+    try {
+      for (const h of removedHandoffs) delHandoff.run(h.id);
+      for (const t of removedTurns) delTurn.run(t.id);
+      this.db
+        .prepare("UPDATE threads SET primary_sid = NULL, verifier_sid = NULL, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), threadId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    const updated = this.getThread(threadId)!;
+    return {
+      thread: updated,
+      removedTurns,
+      removedHandoffs,
+      prevPrimarySid,
+      prevVerifierSid,
+      restoredPrompt,
+    };
+  }
+
+  restoreRewindSnapshot(
+    threadId: string,
+    snapshot: {
+      removedTurns: TurnRecord[];
+      removedHandoffs: HandoffRecord[];
+      prevPrimarySid: string | null;
+      prevVerifierSid: string | null;
+    }
+  ): ThreadRecord | undefined {
+    const thread = this.getThread(threadId);
+    if (!thread) return undefined;
+    const insTurn = this.db.prepare(
+      `INSERT OR IGNORE INTO turns (
+        id, thread_id, role, provider, model, prompt, response, thinking_text,
+        tool_events_json, usage_json, status, round, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insHandoff = this.db.prepare(
+      `INSERT OR IGNORE INTO handoffs (
+        id, thread_id, from_turn_id, to_turn_id, round, verdict, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const t of snapshot.removedTurns) {
+        insTurn.run(
+          t.id,
+          t.thread_id,
+          t.role,
+          t.provider,
+          t.model,
+          t.prompt,
+          t.response,
+          t.thinking_text ?? "",
+          t.tool_events_json ?? "[]",
+          t.usage_json ?? null,
+          t.status,
+          t.round,
+          t.created_at
+        );
+      }
+      for (const h of snapshot.removedHandoffs) {
+        insHandoff.run(h.id, h.thread_id, h.from_turn_id, h.to_turn_id, h.round, h.verdict, h.created_at);
+      }
+      this.db
+        .prepare("UPDATE threads SET primary_sid = ?, verifier_sid = ?, updated_at = ? WHERE id = ?")
+        .run(snapshot.prevPrimarySid, snapshot.prevVerifierSid, new Date().toISOString(), threadId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getThread(threadId);
+  }
+
+  listSchedules(): ScheduleRecord[] {
+    return this.db
+      .prepare("SELECT * FROM schedules ORDER BY created_at DESC")
+      .all() as unknown as ScheduleRecord[];
+  }
+
+  getSchedule(id: string): ScheduleRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM schedules WHERE id = ?")
+      .get(id) as unknown as ScheduleRecord | undefined;
+  }
+
+  createSchedule(input: {
+    name: string;
+    project_id: string;
+    thread_id?: string | null;
+    prompt: string;
+    interval_minutes?: number;
+    daily_time?: string | null;
+    enabled?: boolean;
+  }): ScheduleRecord {
+    const rec: ScheduleRecord = {
+      id: crypto.randomUUID(),
+      name: input.name.trim() || input.prompt.slice(0, 32),
+      project_id: input.project_id,
+      thread_id: input.thread_id ?? null,
+      prompt: input.prompt.trim(),
+      interval_minutes: Math.max(5, Math.min(10080, Math.round(input.interval_minutes ?? 60))),
+      daily_time: input.daily_time?.trim() || null,
+      enabled: input.enabled === false ? 0 : 1,
+      last_run_at: null,
+      created_at: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO schedules (id, name, project_id, thread_id, prompt, interval_minutes, daily_time, enabled, last_run_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.name,
+        rec.project_id,
+        rec.thread_id,
+        rec.prompt,
+        rec.interval_minutes,
+        rec.daily_time,
+        rec.enabled,
+        rec.last_run_at,
+        rec.created_at
+      );
+    return rec;
+  }
+
+  updateSchedule(
+    id: string,
+    patch: Partial<Pick<ScheduleRecord, "name" | "prompt" | "interval_minutes" | "daily_time" | "enabled" | "last_run_at" | "thread_id">>
+  ): ScheduleRecord | undefined {
+    const cur = this.getSchedule(id);
+    if (!cur) return undefined;
+    const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    const next: ScheduleRecord = { ...cur, ...defined };
+    this.db
+      .prepare(
+        `UPDATE schedules SET name = ?, prompt = ?, interval_minutes = ?, daily_time = ?, enabled = ?, last_run_at = ?, thread_id = ? WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.prompt,
+        next.interval_minutes,
+        next.daily_time,
+        next.enabled,
+        next.last_run_at,
+        next.thread_id,
+        id
+      );
+    return next;
+  }
+
+  deleteSchedule(id: string) {
+    this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
+  }
+}

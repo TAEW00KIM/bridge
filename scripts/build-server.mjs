@@ -1,0 +1,52 @@
+import { build } from "esbuild";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, "..");
+
+await Promise.all([
+  build({
+    entryPoints: [path.join(root, "server/index.ts")],
+    outfile: path.join(root, "dist-server/index.mjs"),
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    packages: "external",
+    sourcemap: false,
+    logLevel: "info",
+  }),
+  build({
+    entryPoints: [path.join(root, "server/mcp-bridge.ts")],
+    outfile: path.join(root, "dist-server/mcp-bridge.mjs"),
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    packages: "external",
+    sourcemap: false,
+    logLevel: "info",
+  }),
+]);
+
+// Compile native macOS Computer Use helper incrementally when on macOS
+if (process.platform === "darwin") {
+  const swiftSrc = path.join(root, "scripts/mac-gui.swift");
+  const binOut = path.join(root, "dist-server/mac-gui");
+  if (fs.existsSync(swiftSrc)) {
+    const needsBuild =
+      !fs.existsSync(binOut) ||
+      fs.statSync(swiftSrc).mtimeMs > fs.statSync(binOut).mtimeMs;
+    if (needsBuild) {
+      execFileSync(
+        "swiftc",
+        ["-O", "-framework", "AppKit", "-framework", "ApplicationServices", swiftSrc, "-o", binOut],
+        { stdio: "inherit" }
+      );
+      console.log(`  dist-server/mac-gui  (compiled)`);
+    }
+  }
+}

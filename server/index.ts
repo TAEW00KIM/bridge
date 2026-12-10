@@ -1,0 +1,1889 @@
+import { serve } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { Hono } from "hono";
+import { compress } from "hono/compress";
+import { streamSSE } from "hono/streaming";
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { BridgeDB } from "./db.js";
+import {
+  collectThreadArtifacts,
+  discoverClaudeCodeProjects,
+  inspectProjectEnv,
+  inspectThreadContext,
+  listDirectories,
+  listInstalledSkills,
+  listLocalClaudeSessions,
+  listProjectWorkspaceDetails,
+} from "./env-inspect.js";
+import { createThreadWorktree, getGitSnapshot, listProjectFiles, removeThreadWorktree } from "./git.js";
+import { Orchestrator } from "./orchestrator.js";
+import { getProvidersCatalog } from "./providers.js";
+import { getClaudeBackgroundTaskSummary, runClaudeAdapter } from "./adapters/claude.js";
+import { warmupAgyDaemon } from "./adapters/agy.js";
+import { killAllTrackedChildren } from "./adapters/proc.js";
+import {
+  getTailscaleHostInfo,
+  isLoopbackIp,
+  verifyTailscalePeer,
+  type TailscaleHostInfo,
+} from "./tailscale.js";
+import { TerminalManager } from "./terminal.js";
+import { generateSmartSessionTitle } from "./title-gen.js";
+import type { ClaudePermMode, EffortLevel, ProjectGroup, Provider, ThreadMode } from "./types.js";
+
+function isProjectGroup(v: unknown): v is ProjectGroup {
+  return v === "Main" || v === "회사" || v === "개발" || v === "학교" || v === "생활";
+}
+
+const execFileAsync = promisify(execFile);
+
+function isProvider(v: unknown): v is Provider {
+  return v === "claude" || v === "agy" || v === "codex";
+}
+
+function isThreadMode(v: unknown): v is ThreadMode {
+  return v === "single" || v === "pair";
+}
+
+function isClaudePermMode(v: unknown): v is ClaudePermMode {
+  return v === "acceptEdits" || v === "auto" || v === "plan" || v === "dontAsk";
+}
+
+function isEffortLevel(v: unknown): v is EffortLevel {
+  return v === "low" || v === "medium" || v === "high" || v === "max";
+}
+
+const ALLOWED_UPLOAD_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".heic",
+  ".heif",
+  ".tif",
+  ".tiff",
+  ".bmp",
+  ".pdf",
+  ".txt",
+  ".md",
+  ".json",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".py",
+  ".swift",
+]);
+
+const CONVERT_TO_JPEG_EXTS = new Set([".heic", ".heif", ".tif", ".tiff", ".bmp"]);
+const IMAGE_UPLOAD_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+function sniffImageExt(buf: Buffer, dataUri?: string): string | null {
+  if (buf.length >= 12) {
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return ".png";
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return ".jpg";
+    if (buf.subarray(0, 4).toString("ascii") === "GIF8") return ".gif";
+    if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+      return ".webp";
+    }
+    if (
+      (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+      (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+    ) {
+      return ".tiff";
+    }
+    if (buf[0] === 0x42 && buf[1] === 0x4d) return ".bmp";
+    if (buf.subarray(4, 8).toString("ascii") === "ftyp") {
+      const brand = buf.subarray(8, 12).toString("ascii").toLowerCase();
+      if (["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"].includes(brand)) {
+        return ".heic";
+      }
+    }
+  }
+  const m = dataUri?.match(/^data:image\/([a-z0-9.+-]+);base64,/i);
+  if (m) {
+    const sub = m[1].toLowerCase();
+    if (sub === "png") return ".png";
+    if (sub === "jpeg" || sub === "jpg") return ".jpg";
+    if (sub === "webp") return ".webp";
+    if (sub === "gif") return ".gif";
+    if (sub === "heic" || sub === "heic-sequence") return ".heic";
+    if (sub === "heif" || sub === "heif-sequence") return ".heif";
+    if (sub === "tiff" || sub === "tif") return ".tiff";
+    if (sub === "bmp" || sub === "x-ms-bmp") return ".bmp";
+  }
+  return null;
+}
+
+async function convertImageToJpegWithSips(inputPath: string, outputPath: string): Promise<void> {
+  let maxDim = 0;
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", inputPath], {
+      timeout: 10_000,
+    });
+    const w = Number(stdout.match(/pixelWidth:\s*(\d+)/)?.[1] || 0);
+    const h = Number(stdout.match(/pixelHeight:\s*(\d+)/)?.[1] || 0);
+    maxDim = Math.max(w, h);
+  } catch {
+    maxDim = 0;
+  }
+  const sipsArgs = ["-s", "format", "jpeg", "-s", "formatOptions", "88"];
+  if (maxDim > 2048) {
+    sipsArgs.push("-Z", "2048");
+  }
+  sipsArgs.push(inputPath, "--out", outputPath);
+  await execFileAsync("/usr/bin/sips", sipsArgs, { timeout: 25_000 });
+}
+
+function buildAllowedHosts(remoteInfo?: TailscaleHostInfo | null): Set<string> {
+  const hosts = new Set<string>(["127.0.0.1", "localhost"]);
+  if (remoteInfo?.ip) hosts.add(remoteInfo.ip.toLowerCase());
+  if (remoteInfo?.dnsName) hosts.add(remoteInfo.dnsName.toLowerCase());
+  if (remoteInfo?.shortHost) hosts.add(remoteInfo.shortHost.toLowerCase());
+  return hosts;
+}
+
+function isAllowedHost(hostHeader: string | undefined, allowedHosts: Set<string>): boolean {
+  if (!hostHeader) return true;
+  const hostname = hostHeader.split(":")[0].toLowerCase();
+  return allowedHosts.has(hostname);
+}
+
+function isAllowedOrigin(originHeader: string | undefined, allowedHosts: Set<string>): boolean {
+  if (!originHeader) return true;
+  try {
+    const u = new URL(originHeader);
+    return (u.protocol === "http:" || u.protocol === "https:") && allowedHosts.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function createApp(
+  dbPath?: string,
+  remoteInfo?: TailscaleHostInfo | null,
+  listenPort = Number(process.env.PORT || 4173)
+) {
+  const db = new BridgeDB(dbPath);
+  db.ensureDefaultProject(process.cwd());
+  const orchestrator = new Orchestrator(db);
+  const terminals = new TerminalManager();
+  const lastRewindByThread = new Map<
+    string,
+    {
+      undoToken: string;
+      removedTurns: ReturnType<BridgeDB["listTurns"]>;
+      removedHandoffs: ReturnType<BridgeDB["listHandoffs"]>;
+      prevPrimarySid: string | null;
+      prevVerifierSid: string | null;
+    }
+  >();
+  const allowedHosts = buildAllowedHosts(remoteInfo);
+
+  const app = new Hono();
+
+  // Gzip/deflate compression for static assets & JSON APIs (skip SSE streams so tokens flush immediately)
+  const compressMw = compress();
+  app.use("*", async (c, next) => {
+    if (c.req.path === "/api/events" || c.req.path.endsWith("/stream")) {
+      return next();
+    }
+    return compressMw(c, next);
+  });
+
+  // Tailscale 원격 접속 시 본인 Tailnet 기기(whois)만 허용
+  app.use("*", async (c, next) => {
+    const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
+    const remoteIp = incoming?.socket?.remoteAddress;
+    if (remoteIp && !isLoopbackIp(remoteIp)) {
+      if (!remoteInfo?.ownerLogin) {
+        return c.text("원격 접속이 비활성화되어 있습니다.", 403);
+      }
+      const verified = await verifyTailscalePeer(remoteIp, remoteInfo.ownerLogin);
+      if (!verified.ok) {
+        return c.text("허용되지 않은 Tailscale 기기입니다.", 403);
+      }
+    }
+    await next();
+  });
+
+  // DNS rebinding 및 외부 사이트 CSRF 차단
+  app.use("/api/*", async (c, next) => {
+    if (!isAllowedHost(c.req.header("host"), allowedHosts)) {
+      return c.json({ error: "허용되지 않은 Host 헤더입니다." }, 403);
+    }
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      const secFetchSite = (c.req.header("sec-fetch-site") || "").toLowerCase();
+      if (secFetchSite === "cross-site") {
+        return c.json({ error: "교차 사이트 요청이 차단되었습니다." }, 403);
+      }
+      if (!isAllowedOrigin(c.req.header("origin"), allowedHosts)) {
+        return c.json({ error: "허용되지 않은 Origin입니다." }, 403);
+      }
+    }
+    await next();
+  });
+
+  app.get("/api/health", (c) => {
+    const mem = process.memoryUsage();
+    const activeThreadIds = orchestrator.getActiveThreadIds();
+    const waitingApprovalIds = orchestrator.getWaitingApprovalThreadIds();
+    const claudeBg = getClaudeBackgroundTaskSummary();
+    return c.json({
+      ok: true,
+      pid: process.pid,
+      rssMB: Math.round(mem.rss / 1024 / 1024),
+      heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+      cwd: process.cwd(),
+      activeRuns: activeThreadIds.length,
+      activeBackgroundTasks: claudeBg.activeBackgroundTasks,
+      activeThreadIds,
+      waitingApprovalIds,
+      remoteUrl: remoteInfo?.ip ? `http://${remoteInfo.ip}:${listenPort}` : null,
+      remoteDnsUrl: remoteInfo?.dnsName ? `http://${remoteInfo.dnsName}:${listenPort}` : null,
+      tailscaleOwner: remoteInfo?.ownerLogin ?? null,
+    });
+  });
+
+  app.get("/api/providers", async (c) => {
+    const force = c.req.query("refresh") === "1";
+    const providers = await getProvidersCatalog(force);
+    return c.json({ providers });
+  });
+
+  app.get("/api/skills", (c) => {
+    return c.json({ skills: listInstalledSkills() });
+  });
+
+  app.get("/api/usage", async (c) => {
+    const agyBin = path.join(os.homedir(), ".local/bin/agy");
+    const agyQuota: Array<{ group: string; metric: string; remaining: string; resetAt: string }> = [];
+    try {
+      const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+      const { stdout } = await execFileAsync(bin, ["usage"], { timeout: 8000 });
+      for (const line of stdout.split("\n")) {
+        const parts = line.split("\t").map((s) => s.trim());
+        if (parts.length >= 3 && parts[0] && parts[2]) {
+          agyQuota.push({
+            group: parts[0],
+            metric: parts[1],
+            remaining: parts[2],
+            resetAt: parts[3] || "",
+          });
+        }
+      }
+    } catch {
+      // agy usage unavailable
+    }
+    const mem = process.memoryUsage();
+    return c.json({
+      agyQuota,
+      server: {
+        rssMB: Math.round(mem.rss / 1024 / 1024),
+        activeRuns: orchestrator.getActiveThreadIds().length,
+      },
+    });
+  });
+
+  app.get("/api/fs/list", (c) => {
+    const dir = c.req.query("dir");
+    return c.json(listDirectories(dir || undefined));
+  });
+
+  const uploadsDir = path.resolve(process.cwd(), ".data/uploads");
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  // 7일 이상 지난 임시 업로드 파일 정리
+  try {
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(uploadsDir)) {
+      const full = path.join(uploadsDir, name);
+      const st = fs.statSync(full);
+      if (st.isFile() && st.mtimeMs < cutoff) fs.rmSync(full, { force: true });
+    }
+  } catch {
+    // ignore cleanup error
+  }
+
+  app.get("/api/events", (c) => {
+    c.header("X-Accel-Buffering", "no");
+    c.header("Cache-Control", "no-cache, no-transform");
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      const unsub = orchestrator.subscribeGlobal((ev) => {
+        if (closed) return;
+        void stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }).catch(() => {
+          closed = true;
+        });
+      });
+      const timer = setInterval(() => {
+        if (closed) return;
+        void stream.writeSSE({ event: "ping", data: "{}" }).catch(() => {
+          closed = true;
+        });
+      }, 20_000);
+      stream.onAbort(() => {
+        closed = true;
+        clearInterval(timer);
+        unsub();
+      });
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => resolve());
+      });
+    });
+  });
+
+  app.post("/api/uploads", async (c) => {
+    const body = (await c.req.json()) as { name?: string; dataBase64?: string };
+    if (!body.name || !body.dataBase64) {
+      return c.json({ error: "파일 이름과 데이터가 필요합니다." }, 400);
+    }
+    const rawB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "");
+    const buf = Buffer.from(rawB64, "base64");
+    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
+      return c.json({ error: "파일 크기는 25MB 이하여야 합니다." }, 400);
+    }
+    const rawExt = path.extname(body.name).toLowerCase();
+    const sniffedExt = sniffImageExt(buf, body.dataBase64);
+    const ext = sniffedExt && (!rawExt || CONVERT_TO_JPEG_EXTS.has(sniffedExt))
+      ? sniffedExt
+      : rawExt || sniffedExt || ".png";
+    if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+      return c.json({ error: `허용되지 않은 파일 형식입니다: ${ext}` }, 400);
+    }
+
+    if (CONVERT_TO_JPEG_EXTS.has(ext)) {
+      const tmpIn = path.join(uploadsDir, `${crypto.randomUUID()}-src${ext}`);
+      const filename = `${crypto.randomUUID()}.jpg`;
+      const outPath = path.join(uploadsDir, filename);
+      try {
+        fs.writeFileSync(tmpIn, buf);
+        await convertImageToJpegWithSips(tmpIn, outPath);
+        const stat = fs.statSync(outPath);
+        return c.json({
+          filename,
+          name: body.name,
+          path: outPath,
+          url: `/api/uploads/${filename}`,
+          size: stat.size,
+          isImage: true,
+        });
+      } catch (err) {
+        return c.json(
+          { error: `이미지 변환(${ext} -> .jpg)에 실패했습니다: ${err instanceof Error ? err.message : String(err)}` },
+          400
+        );
+      } finally {
+        try {
+          fs.rmSync(tmpIn, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const filename = `${crypto.randomUUID()}${ext}`;
+    const fullPath = path.join(uploadsDir, filename);
+    fs.writeFileSync(fullPath, buf);
+    return c.json({
+      filename,
+      name: body.name,
+      path: fullPath,
+      url: `/api/uploads/${filename}`,
+      size: buf.length,
+      isImage: IMAGE_UPLOAD_EXTS.has(ext),
+    });
+  });
+
+  app.get("/api/uploads/:filename", (c) => {
+    const raw = path.basename(c.req.param("filename"));
+    const full = path.join(uploadsDir, raw);
+    if (!fs.existsSync(full)) return c.json({ error: "파일을 찾을 수 없습니다." }, 404);
+    const ext = path.extname(raw).toLowerCase();
+    const mime =
+      ext === ".png"
+        ? "image/png"
+        : ext === ".jpg" || ext === ".jpeg"
+          ? "image/jpeg"
+          : ext === ".webp"
+            ? "image/webp"
+            : ext === ".gif"
+              ? "image/gif"
+              : "application/octet-stream";
+    return new Response(fs.readFileSync(full), { headers: { "Content-Type": mime } });
+  });
+
+  app.get("/api/projects", (c) => {
+    return c.json({ projects: db.listProjects() });
+  });
+
+  app.post("/api/reorder", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      projects?: unknown;
+      threads?: unknown;
+    };
+    const projectIds = Array.isArray(body.projects)
+      ? body.projects.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : [];
+    const threadIds = Array.isArray(body.threads)
+      ? body.threads.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : [];
+    if (projectIds.length > 0) {
+      db.reorderProjects(projectIds);
+    }
+    if (threadIds.length > 0) {
+      db.reorderThreads(threadIds);
+    }
+    if (projectIds.length > 0 || threadIds.length > 0) {
+      orchestrator.emitGlobal({ type: "threads_changed" });
+    }
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/projects", async (c) => {
+    const body = (await c.req.json()) as {
+      name?: string;
+      cwd?: string;
+      group_name?: ProjectGroup;
+      default_mode?: ThreadMode;
+      default_provider?: Provider;
+    };
+    if (!body.cwd || typeof body.cwd !== "string") {
+      return c.json({ error: "cwd 경로가 필요합니다." }, 400);
+    }
+    const expanded = body.cwd.startsWith("~/")
+      ? path.join(process.env.HOME || "", body.cwd.slice(2))
+      : body.cwd;
+    if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
+      return c.json({ error: `존재하지 않는 디렉터리입니다: ${expanded}` }, 400);
+    }
+    const project = db.createProject({
+      name: body.name || path.basename(expanded),
+      cwd: expanded,
+      group_name: isProjectGroup(body.group_name) ? body.group_name : undefined,
+      default_mode: body.default_mode,
+      default_provider: body.default_provider,
+    });
+    orchestrator.emitGlobal({ type: "projects_changed", projectId: project.id });
+    return c.json({ project }, 201);
+  });
+
+  app.patch("/api/projects/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as {
+      name?: string;
+      group_name?: ProjectGroup;
+      extra_dirs?: string[];
+      instructions?: string;
+    };
+    let extraDirsJson: string | undefined;
+    if (Array.isArray(body.extra_dirs)) {
+      const home = fs.realpathSync(os.homedir());
+      const cleaned: string[] = [];
+      for (const raw of body.extra_dirs) {
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        const expanded = raw.trim().startsWith("~/") ? path.join(home, raw.trim().slice(2)) : path.resolve(raw.trim());
+        if (fs.existsSync(expanded) && fs.statSync(expanded).isDirectory()) {
+          const real = fs.realpathSync(expanded);
+          if ((real === home || real.startsWith(home + path.sep)) && !cleaned.includes(real)) {
+            cleaned.push(real);
+          }
+        }
+      }
+      extraDirsJson = JSON.stringify(cleaned);
+    }
+    const updated = db.updateProject(id, {
+      name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : undefined,
+      group_name: isProjectGroup(body.group_name) ? body.group_name : undefined,
+      extra_dirs_json: extraDirsJson,
+      instructions: typeof body.instructions === "string" ? body.instructions : undefined,
+    });
+    if (!updated) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    orchestrator.emitGlobal({ type: "projects_changed", projectId: updated.id });
+    return c.json({ project: updated });
+  });
+
+  app.get("/api/projects/:id/workspace", (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const details = listProjectWorkspaceDetails(project.cwd);
+    let extraDirs: string[] = [];
+    try {
+      const parsed = JSON.parse(project.extra_dirs_json || "[]");
+      if (Array.isArray(parsed)) extraDirs = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      extraDirs = [];
+    }
+    return c.json({ workspace: { ...details, extraDirs, instructions: project.instructions || "" } });
+  });
+
+  app.put("/api/projects/:id/claude-md", async (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json()) as { content?: string };
+    if (typeof body.content !== "string") return c.json({ error: "content 문자열이 필요합니다." }, 400);
+    if (Buffer.byteLength(body.content, "utf8") > 200_000) {
+      return c.json({ error: "CLAUDE.md 크기는 200KB를 초과할 수 없습니다." }, 413);
+    }
+    const realCwd = fs.existsSync(project.cwd) ? fs.realpathSync(project.cwd) : path.resolve(project.cwd);
+    const target = path.join(realCwd, "CLAUDE.md");
+    if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+      return c.json({ error: "심볼릭 링크 CLAUDE.md는 직접 덮어쓸 수 없습니다." }, 403);
+    }
+    fs.writeFileSync(target, body.content, "utf8");
+    return c.json({ ok: true, path: target, bytes: Buffer.byteLength(body.content, "utf8") });
+  });
+
+  app.put("/api/projects/:id/memory", async (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json()) as { name?: string; content?: string };
+    const rawName = (body.name || "").trim();
+    if (!rawName || rawName.includes("/") || rawName.includes("\\") || rawName.includes("..")) {
+      return c.json({ error: "유효한 메모리 파일 이름이 필요합니다." }, 400);
+    }
+    const safeName = rawName.endsWith(".md") ? rawName : `${rawName}.md`;
+    if (typeof body.content !== "string") return c.json({ error: "content 문자열이 필요합니다." }, 400);
+    const details = listProjectWorkspaceDetails(project.cwd);
+    fs.mkdirSync(details.memoryDir, { recursive: true });
+    const target = path.join(details.memoryDir, safeName);
+    fs.writeFileSync(target, body.content, "utf8");
+    return c.json({ ok: true, name: safeName, path: target });
+  });
+
+  app.get("/api/import/claude-code", (c) => {
+    const preview = discoverClaudeCodeProjects();
+    return c.json({ preview });
+  });
+
+  app.post("/api/import/claude-code", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      importPresets?: boolean;
+      importExtraFolders?: boolean;
+      importSchedules?: boolean;
+    };
+    const preview = discoverClaudeCodeProjects();
+    const doPresets = body.importPresets !== false;
+    const doExtras = body.importExtraFolders !== false;
+    const doSchedules = body.importSchedules !== false;
+
+    const importedProjects: string[] = [];
+    const updatedExtras: string[] = [];
+    const importedSchedules: string[] = [];
+
+    if (doPresets) {
+      for (const preset of preview.presets) {
+        if (!preset.exists) continue;
+        const existing = db.listProjects().find((p) => p.cwd === preset.cwd);
+        if (!existing) {
+          db.createProject({
+            name: preset.name,
+            cwd: preset.cwd,
+            extra_dirs: preset.extraFolders,
+            default_provider: "claude",
+          });
+          importedProjects.push(preset.name);
+        }
+      }
+    }
+
+    if (doExtras) {
+      for (const proj of db.listProjects()) {
+        const discovered = preview.extraFoldersByCwd[proj.cwd] ?? [];
+        if (discovered.length === 0) continue;
+        let current: string[] = [];
+        try {
+          const parsed = JSON.parse(proj.extra_dirs_json || "[]");
+          if (Array.isArray(parsed)) current = parsed.filter((x): x is string => typeof x === "string");
+        } catch {
+          current = [];
+        }
+        const merged = Array.from(new Set([...current, ...discovered]));
+        if (merged.length > current.length) {
+          db.updateProject(proj.id, { extra_dirs_json: JSON.stringify(merged) });
+          updatedExtras.push(`${proj.name} (+${merged.length - current.length})`);
+        }
+      }
+    }
+
+    if (doSchedules) {
+      const existingSchedNames = new Set(db.listSchedules().map((s) => s.name));
+      for (const task of preview.scheduledTasks) {
+        if (existingSchedNames.has(task.displayName)) continue;
+        const normCwd = fs.existsSync(task.cwd) ? fs.realpathSync(task.cwd) : path.resolve(task.cwd);
+        let proj = db.listProjects().find((p) => p.cwd === normCwd);
+        if (!proj && fs.existsSync(normCwd)) {
+          proj = db.createProject({ name: path.basename(normCwd), cwd: normCwd, default_provider: "claude" });
+        }
+        if (!proj) continue;
+        db.createSchedule({
+          name: task.displayName,
+          project_id: proj.id,
+          prompt: task.prompt,
+          interval_minutes: task.intervalMinutes,
+          daily_time: task.dailyTime,
+          enabled: task.enabled,
+        });
+        existingSchedNames.add(task.displayName);
+        importedSchedules.push(task.displayName);
+      }
+    }
+
+    orchestrator.emitGlobal({ type: "projects_changed" });
+    return c.json({
+      ok: true,
+      importedProjects,
+      updatedExtras,
+      importedSchedules,
+    });
+  });
+
+  app.delete("/api/projects/:id", async (c) => {
+    const id = c.req.param("id");
+    const project = db.getProject(id);
+    if (project) {
+      const threads = db.listThreads(id);
+      for (const t of threads) {
+        await orchestrator.abortAndWait(t.id);
+        if (t.worktree_path) {
+          await removeThreadWorktree(project.cwd, t.worktree_path, t.worktree_branch);
+        }
+      }
+    }
+    db.deleteProject(id);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/projects/:id/git", async (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const threadId = c.req.query("threadId");
+    const thread = threadId ? db.getThread(threadId) : undefined;
+    const snapshot = await getGitSnapshot(thread?.worktree_path || project.cwd);
+    return c.json(snapshot);
+  });
+
+  app.get("/api/projects/:id/files", async (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const threadId = c.req.query("threadId");
+    const thread = threadId ? db.getThread(threadId) : undefined;
+    const q = c.req.query("q") || "";
+    const files = await listProjectFiles(thread?.worktree_path || project.cwd, q, 40);
+    return c.json({ files });
+  });
+
+  app.get("/api/projects/:id/env", (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const report = inspectProjectEnv(project.cwd, orchestrator.getRuntimeMetas(project.id));
+    return c.json(report);
+  });
+
+  app.get("/api/projects/:id/claude-sessions", (c) => {
+    const project = db.getProject(c.req.param("id"));
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const sessions = listLocalClaudeSessions(project.cwd);
+    return c.json({ sessions });
+  });
+
+  app.get("/api/threads", (c) => {
+    const projectId = c.req.query("projectId");
+    const threads = db.listThreads(projectId || undefined).map((t) => {
+      const running = orchestrator.isRunning(t.id);
+      return {
+        ...t,
+        running,
+        waitingApproval: orchestrator.hasPendingPermission(t.id),
+        subagents: running ? orchestrator.getLiveSubagents(t.id) : [],
+      };
+    });
+    return c.json({ threads });
+  });
+
+  app.post("/api/threads", async (c) => {
+    const body = (await c.req.json()) as {
+      project_id?: string;
+      title?: string;
+      mode?: ThreadMode;
+      primary_provider?: Provider;
+      primary_model?: string;
+      primary_effort?: EffortLevel;
+      verifier_provider?: Provider;
+      verifier_model?: string;
+      verifier_effort?: EffortLevel;
+      auto_verify?: boolean;
+      allow_tests?: boolean;
+      claude_perm_mode?: ClaudePermMode;
+      pinned?: boolean;
+      parent_thread_id?: string | null;
+      use_worktree?: boolean;
+    };
+    if (!body.project_id) return c.json({ error: "project_id가 필요합니다." }, 400);
+    const project = db.getProject(body.project_id);
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+
+    let parentThreadId: string | null = null;
+    if (typeof body.parent_thread_id === "string" && body.parent_thread_id.trim()) {
+      const parent = db.getThread(body.parent_thread_id.trim());
+      if (parent) parentThreadId = parent.id;
+    }
+
+    let worktreePath: string | null = null;
+    let worktreeBranch: string | null = null;
+    if (body.use_worktree) {
+      try {
+        const slug = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const wt = await createThreadWorktree(project.cwd, slug);
+        worktreePath = wt.worktreePath;
+        worktreeBranch = wt.branch;
+      } catch (err) {
+        return c.json(
+          { error: `git worktree 생성 실패: ${err instanceof Error ? err.message : String(err)}` },
+          400
+        );
+      }
+    }
+
+    const thread = db.createThread({
+      project_id: body.project_id,
+      title: body.title,
+      mode: isThreadMode(body.mode) ? body.mode : undefined,
+      primary_provider: isProvider(body.primary_provider) ? body.primary_provider : undefined,
+      primary_model: typeof body.primary_model === "string" ? body.primary_model : undefined,
+      primary_effort: isEffortLevel(body.primary_effort) ? body.primary_effort : undefined,
+      verifier_provider: isProvider(body.verifier_provider) ? body.verifier_provider : undefined,
+      verifier_model: typeof body.verifier_model === "string" ? body.verifier_model : undefined,
+      verifier_effort: isEffortLevel(body.verifier_effort) ? body.verifier_effort : undefined,
+      auto_verify: body.auto_verify,
+      allow_tests: body.allow_tests,
+      claude_perm_mode: isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined,
+      pinned: body.pinned,
+      parent_thread_id: parentThreadId,
+      worktree_path: worktreePath,
+      worktree_branch: worktreeBranch,
+    });
+    orchestrator.emitGlobal({ type: "threads_changed", threadId: thread.id });
+    return c.json({ thread: { ...thread, running: false } }, 201);
+  });
+
+  const SUBAGENT_TOOLS = new Set(["invoke_subagent", "Agent", "Task"]);
+
+  function stripToolDetails(rawJson: string): string {
+    if (!rawJson || rawJson === "[]" || !rawJson.includes('"detail"')) return rawJson;
+    try {
+      const arr = JSON.parse(rawJson) as Array<Record<string, unknown>>;
+      if (!Array.isArray(arr)) return rawJson;
+      return JSON.stringify(
+        arr.map(({ id, name, summary, status, detail }) =>
+          typeof name === "string" && SUBAGENT_TOOLS.has(name) && typeof detail === "string"
+            ? { id, name, summary, status, detail: detail.slice(0, 1200) }
+            : { id, name, summary, status }
+        )
+      );
+    } catch {
+      return rawJson;
+    }
+  }
+
+  app.get("/api/threads/:id", (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const project = db.getProject(thread.project_id);
+    const turns = db.listTurns(id).map((t) => {
+      const base = t.status === "running" ? { ...t, ...(orchestrator.getLiveTurnOverlay(t.id) ?? {}) } : t;
+      return {
+        ...base,
+        tool_events_json: stripToolDetails(base.tool_events_json),
+      };
+    });
+    const handoffs = db.listHandoffs(id);
+    return c.json({
+      thread: {
+        ...thread,
+        running: orchestrator.isRunning(id),
+        waitingApproval: orchestrator.hasPendingPermission(id),
+        subagents: orchestrator.isRunning(id) ? orchestrator.getLiveSubagents(id) : [],
+      },
+      project,
+      turns,
+      handoffs,
+    });
+  });
+
+  app.get("/api/threads/:id/context", (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const project = db.getProject(thread.project_id);
+    const cwd = thread.worktree_path || project?.cwd || process.cwd();
+    const turns = db.listTurns(id);
+    type LatestUsageShape = {
+      context_used?: number;
+      context_size?: number;
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_tokens?: number;
+      thinking_tokens?: number;
+    };
+    let latestUsage: LatestUsageShape | null = null;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i].role === "primary" && turns[i].usage_json) {
+        try {
+          const parsed = JSON.parse(turns[i].usage_json!) as LatestUsageShape | null;
+          if (parsed && (parsed.context_used || parsed.input_tokens || parsed.cache_read_tokens)) {
+            latestUsage = parsed;
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const report = inspectThreadContext({
+      cwd,
+      provider: thread.primary_provider,
+      model: thread.primary_model,
+      sessionId: thread.primary_sid,
+      latestUsage,
+    });
+    return c.json({ context: report });
+  });
+
+  app.get("/api/threads/:id/artifacts", (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const project = db.getProject(thread.project_id);
+    const cwd = thread.worktree_path || project?.cwd || process.cwd();
+    const turns = db.listTurns(id);
+    const artifacts = collectThreadArtifacts(turns, cwd);
+    return c.json({ artifacts });
+  });
+
+  app.patch("/api/threads/:id", async (c) => {
+    const id = c.req.param("id");
+    const existing = db.getThread(id);
+    if (!existing) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const nextPrimaryProvider = isProvider(body.primary_provider) ? body.primary_provider : undefined;
+    const nextVerifierProvider = isProvider(body.verifier_provider) ? body.verifier_provider : undefined;
+
+    const nextParentThreadId =
+      body.parent_thread_id === null
+        ? null
+        : typeof body.parent_thread_id === "string" && body.parent_thread_id.trim() && body.parent_thread_id.trim() !== id
+          ? db.getThread(body.parent_thread_id.trim())?.id
+          : undefined;
+
+    const updated = db.updateThread(id, {
+      title: typeof body.title === "string" ? body.title : undefined,
+      parent_thread_id: nextParentThreadId,
+      mode: isThreadMode(body.mode) ? body.mode : undefined,
+      primary_provider: nextPrimaryProvider,
+      primary_model: typeof body.primary_model === "string" ? body.primary_model : undefined,
+      primary_effort: isEffortLevel(body.primary_effort) ? body.primary_effort : undefined,
+      primary_sid:
+        nextPrimaryProvider && nextPrimaryProvider !== existing.primary_provider ? null : undefined,
+      verifier_provider: nextVerifierProvider,
+      verifier_model: typeof body.verifier_model === "string" ? body.verifier_model : undefined,
+      verifier_effort: isEffortLevel(body.verifier_effort) ? body.verifier_effort : undefined,
+      verifier_sid:
+        nextVerifierProvider && nextVerifierProvider !== existing.verifier_provider ? null : undefined,
+      auto_verify: typeof body.auto_verify === "boolean" ? (body.auto_verify ? 1 : 0) : undefined,
+      allow_tests: typeof body.allow_tests === "boolean" ? (body.allow_tests ? 1 : 0) : undefined,
+      claude_perm_mode: isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined,
+      pinned: typeof body.pinned === "boolean" ? (body.pinned ? 1 : 0) : undefined,
+      archived: typeof body.archived === "boolean" ? (body.archived ? 1 : 0) : undefined,
+    });
+    if (!updated) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    orchestrator.emitThreadUpdated(updated);
+    return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) } });
+  });
+
+  app.post("/api/threads/:id/auto-title", async (c) => {
+    const id = c.req.param("id");
+    const existing = db.getThread(id);
+    if (!existing) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const turns = db.listTurns(id);
+    const firstUser = turns.find((t) => t.role === "user")?.prompt || existing.title;
+    const firstReply = turns.find((t) => t.role === "primary" && t.response)?.response || "";
+    const smart = await generateSmartSessionTitle(firstUser, firstReply);
+    if (!smart) return c.json({ error: "자동 제목 생성에 실패했습니다." }, 500);
+    const updated = db.updateThread(id, { title: smart });
+    if (updated) {
+      orchestrator.emitThreadUpdated(updated);
+    }
+    return c.json({ thread: { ...(updated ?? existing), running: orchestrator.isRunning(id) }, title: smart });
+  });
+
+  app.delete("/api/threads/:id", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    await orchestrator.abortAndWait(id);
+    if (thread?.worktree_path) {
+      const project = db.getProject(thread.project_id);
+      if (project) await removeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch);
+    }
+    db.deleteThread(id);
+    orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/threads/:id/messages", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as {
+      prompt?: string;
+      target?: "primary" | "verifier";
+      autoVerify?: boolean;
+      maxRounds?: number;
+      attachments?: string[];
+      steer?: boolean;
+      interrupt?: boolean;
+    };
+    const prompt = body.prompt?.trim();
+    if (!prompt) return c.json({ error: "메시지가 비어 있습니다." }, 400);
+    const targetRole = body.target ?? "primary";
+    const wasRunning = orchestrator.isRunning(id);
+    const willInterrupt = Boolean(wasRunning && body.interrupt);
+    const canSteer = Boolean(!willInterrupt && body.steer && orchestrator.canSteer(id, targetRole));
+    if (wasRunning && !canSteer && !willInterrupt) {
+      return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
+    }
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    lastRewindByThread.delete(id);
+
+    void orchestrator
+      .sendUserMessage(id, prompt, {
+        target: targetRole,
+        autoVerify: body.autoVerify,
+        maxRounds: body.maxRounds,
+        attachments: Array.isArray(body.attachments)
+          ? body.attachments.filter((x): x is string => typeof x === "string")
+          : undefined,
+        steer: canSteer,
+        interrupt: willInterrupt,
+      })
+      .catch((err) => {
+        console.error("[orchestrator] sendUserMessage error:", err);
+      });
+
+    return c.json({ accepted: true, steered: wasRunning && canSteer, interrupted: willInterrupt }, 202);
+  });
+
+  app.post("/api/threads/:id/rewind", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { turnId?: string };
+    const turnId = typeof body.turnId === "string" ? body.turnId.trim() : "";
+    if (!turnId) return c.json({ error: "turnId가 필요합니다." }, 400);
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (orchestrator.isRunning(id)) {
+      await orchestrator.abortAndWait(id);
+    }
+    const rewound = db.rewindThreadToTurn(id, turnId);
+    if (!rewound) {
+      return c.json({ error: "되돌릴 수 있는 사용자 메시지를 찾지 못했습니다." }, 404);
+    }
+    const undoToken = crypto.randomUUID();
+    lastRewindByThread.set(id, {
+      undoToken,
+      removedTurns: rewound.removedTurns,
+      removedHandoffs: rewound.removedHandoffs,
+      prevPrimarySid: rewound.prevPrimarySid,
+      prevVerifierSid: rewound.prevVerifierSid,
+    });
+    orchestrator.emitThreadUpdated(rewound.thread);
+    orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+    return c.json({
+      ok: true,
+      thread: { ...rewound.thread, running: false },
+      turns: db.listTurns(id).map((t) => ({ ...t, tool_events_json: stripToolDetails(t.tool_events_json) })),
+      handoffs: db.listHandoffs(id),
+      restoredPrompt: rewound.restoredPrompt,
+      removedCount: rewound.removedTurns.length,
+      undoToken,
+    });
+  });
+
+  app.post("/api/threads/:id/rewind/undo", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { undoToken?: string };
+    const snap = lastRewindByThread.get(id);
+    if (!snap || (body.undoToken && body.undoToken !== snap.undoToken)) {
+      return c.json({ error: "복원할 되돌리기 기록이 없습니다." }, 404);
+    }
+    if (orchestrator.isRunning(id)) {
+      await orchestrator.abortAndWait(id);
+    }
+    const restored = db.restoreRewindSnapshot(id, snap);
+    if (!restored) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    lastRewindByThread.delete(id);
+    orchestrator.emitThreadUpdated(restored);
+    orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+    return c.json({
+      ok: true,
+      thread: { ...restored, running: false },
+      turns: db.listTurns(id).map((t) => ({ ...t, tool_events_json: stripToolDetails(t.tool_events_json) })),
+      handoffs: db.listHandoffs(id),
+    });
+  });
+
+  app.post("/api/threads/:id/handoff", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as {
+      fromTurnId?: string;
+      target?: "primary" | "verifier";
+      note?: string;
+    };
+    if (!body.fromTurnId || (body.target !== "primary" && body.target !== "verifier")) {
+      return c.json({ error: "fromTurnId와 target이 필요합니다." }, 400);
+    }
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const fromTurn = db.getTurn(body.fromTurnId);
+    if (!fromTurn || fromTurn.thread_id !== id) {
+      return c.json({ error: "해당 스레드에 속한 턴을 찾을 수 없습니다." }, 404);
+    }
+    if (orchestrator.isRunning(id)) {
+      return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
+    }
+    void orchestrator.handoffTurn(id, body.fromTurnId, body.target, body.note).catch((err) => {
+      console.error("[orchestrator] handoff error:", err);
+    });
+    return c.json({ accepted: true }, 202);
+  });
+
+  app.post("/api/threads/:id/retry", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as { turnId?: string };
+    if (!body.turnId) return c.json({ error: "turnId가 필요합니다." }, 400);
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const turn = db.getTurn(body.turnId);
+    if (!turn || turn.thread_id !== id || (turn.role !== "primary" && turn.role !== "verifier")) {
+      return c.json({ error: "재시도할 수 있는 에이전트 턴이 아닙니다." }, 404);
+    }
+    if (orchestrator.isRunning(id)) {
+      return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
+    }
+    void orchestrator.retryTurn(id, body.turnId).catch((err) => {
+      console.error("[orchestrator] retry error:", err);
+    });
+    return c.json({ accepted: true }, 202);
+  });
+
+  app.post("/api/threads/:id/abort", (c) => {
+    const stopped = orchestrator.abort(c.req.param("id"));
+    return c.json({ stopped });
+  });
+
+  app.post("/api/threads/:id/permissions/:reqId", async (c) => {
+    const id = c.req.param("id");
+    const reqId = c.req.param("reqId");
+    const body = (await c.req.json().catch(() => ({}))) as { optionId?: string | null };
+    const ok = orchestrator.resolvePermission(
+      id,
+      reqId,
+      typeof body.optionId === "string" ? body.optionId : null
+    );
+    if (!ok) return c.json({ error: "대기 중인 승인 요청을 찾을 수 없습니다." }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/threads/:id/reset-session", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as { role?: "primary" | "verifier" | "both" };
+    const role = body.role ?? "both";
+    if (orchestrator.isRunning(id)) {
+      await orchestrator.abortAndWait(id);
+    }
+    const patch: { primary_sid?: null; verifier_sid?: null } = {};
+    if (role === "primary" || role === "both") patch.primary_sid = null;
+    if (role === "verifier" || role === "both") patch.verifier_sid = null;
+    const updated = db.updateThread(id, patch);
+    if (!updated) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const clearTurn = db.createTurn({
+      thread_id: id,
+      role: "system",
+      provider: null,
+      model: null,
+      prompt: "/clear",
+      response:
+        role === "verifier"
+          ? "검증기 세션 문맥을 초기화했습니다. 다음 검증부터 새 대화로 시작합니다."
+          : "세션 문맥을 초기화했습니다. 다음 메시지부터 새 대화로 시작합니다.",
+      status: "done",
+      round: 0,
+    });
+    orchestrator.emitThreadUpdated(updated);
+    orchestrator.emitTurnCreated(id, clearTurn);
+    return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) }, clearTurn });
+  });
+
+  app.post("/api/threads/:id/compact", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (orchestrator.isRunning(id)) {
+      return c.json({ error: "실행 중인 작업이 끝난 뒤 압축할 수 있습니다." }, 409);
+    }
+    const project = db.getProject(thread.project_id);
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      role?: "primary" | "verifier";
+      focus?: string;
+    };
+    const role = body.role === "verifier" ? "verifier" : "primary";
+    const provider = role === "verifier" ? thread.verifier_provider : thread.primary_provider;
+    const model = role === "verifier" ? thread.verifier_model : thread.primary_model;
+    const sid = role === "verifier" ? thread.verifier_sid : thread.primary_sid;
+    const focus = typeof body.focus === "string" ? body.focus.trim() : "";
+
+    if (!sid) {
+      return c.json({ error: "압축할 활성 세션이 아직 없습니다. 대화를 시작한 뒤 실행해 주세요." }, 400);
+    }
+
+    if (provider === "agy") {
+      try {
+        const agyBin = path.join(os.homedir(), ".local/bin/agy");
+        const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+        const { stdout, stderr } = await execFileAsync(bin, ["conversations", "compact", "-y", sid], {
+          cwd: thread.worktree_path || project.cwd,
+          timeout: 30_000,
+        });
+        const msg = (stdout || stderr || "").trim() || `AGY 대화를 압축했습니다 (${sid.slice(0, 8)}).`;
+        const compactTurn = db.createTurn({
+          thread_id: id,
+          role: "system",
+          provider: null,
+          model: null,
+          prompt: "/compact",
+          response: msg,
+          status: "done",
+          round: 0,
+        });
+        orchestrator.emitTurnCreated(id, compactTurn);
+        return c.json({ ok: true, provider, message: msg });
+      } catch (err) {
+        return c.json(
+          { error: `AGY 압축 실패: ${err instanceof Error ? err.message : String(err)}` },
+          500
+        );
+      }
+    }
+
+    if (provider === "claude") {
+      const prompt = focus ? `/compact ${focus}` : "/compact";
+      let extraDirs: string[] = [];
+      try {
+        const parsedDirs = JSON.parse(project.extra_dirs_json || "[]");
+        if (Array.isArray(parsedDirs)) {
+          extraDirs = parsedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
+        }
+      } catch {
+        extraDirs = [];
+      }
+      const effort = role === "verifier" ? thread.verifier_effort : thread.primary_effort;
+      const res = await runClaudeAdapter({
+        cwd: thread.worktree_path || project.cwd,
+        prompt,
+        model,
+        effort,
+        role,
+        sessionId: sid,
+        allowTests: Boolean(thread.allow_tests),
+        readOnly: role === "verifier",
+        claudePermMode: thread.claude_perm_mode,
+        extraDirs,
+        projectInstructions: (project.instructions || "").trim() || undefined,
+      });
+      if (res.isError) {
+        return c.json({ error: res.errorMessage || "Claude 압축 실패" }, 500);
+      }
+      const msg = res.response?.trim() || `Claude 세션 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
+      const compactTurn = db.createTurn({
+        thread_id: id,
+        role: "system",
+        provider: null,
+        model: null,
+        prompt: "/compact",
+        response: msg.slice(0, 200),
+        status: "done",
+        round: 0,
+      });
+      orchestrator.emitTurnCreated(id, compactTurn);
+      return c.json({
+        ok: true,
+        provider,
+        message: msg,
+      });
+    }
+
+    return c.json(
+      { error: "Codex CLI는 수동 compact를 지원하지 않습니다. /clear 또는 /new를 사용해 주세요." },
+      400
+    );
+  });
+
+  app.post("/api/threads/:id/fork-claude", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json()) as { role?: "primary" | "verifier"; sourceSessionId?: string };
+    if (!body.sourceSessionId?.trim()) {
+      return c.json({ error: "sourceSessionId가 필요합니다." }, 400);
+    }
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const role = body.role ?? (thread.verifier_provider === "claude" ? "verifier" : "primary");
+    orchestrator.queueFork(id, role, body.sourceSessionId);
+    return c.json({ ok: true, role, queuedFork: body.sourceSessionId.trim() });
+  });
+
+  app.get("/api/threads/:id/stream", (c) => {
+    const id = c.req.param("id");
+    c.header("X-Accel-Buffering", "no");
+    c.header("Cache-Control", "no-cache, no-transform");
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      const unsubscribe = orchestrator.subscribe(id, (ev) => {
+        if (closed) return;
+        void stream
+          .writeSSE({
+            event: ev.type,
+            data: JSON.stringify(ev),
+          })
+          .catch(() => {
+            closed = true;
+          });
+      });
+
+      await stream
+        .writeSSE({
+          event: "run_state",
+          data: JSON.stringify({
+            type: "run_state",
+            threadId: id,
+            running: orchestrator.isRunning(id),
+          }),
+        })
+        .catch(() => {
+          closed = true;
+        });
+
+      for (const perm of orchestrator.getPendingPermissions(id)) {
+        await stream
+          .writeSSE({
+            event: "permission_request",
+            data: JSON.stringify({ type: "permission_request", threadId: id, request: perm }),
+          })
+          .catch(() => {
+            closed = true;
+          });
+      }
+
+      const timer = setInterval(() => {
+        if (closed) return;
+        void stream.writeSSE({ event: "ping", data: "{}" }).catch(() => {
+          closed = true;
+        });
+      }, 15_000);
+
+      stream.onAbort(() => {
+        closed = true;
+        clearInterval(timer);
+        unsubscribe();
+      });
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => resolve());
+      });
+    });
+  });
+
+  const SECRET_FILE_RE =
+    /^\.env(\.|$)|\.p8$|\.pem$|\.key$|^application-.*\.(yml|yaml|properties)$|credentials|secret|oauth[-_]?token|oauth_creds|^auth\.json$|^\.claude\.json$|^hosts\.yml$|_history$|^id_(rsa|ed25519|ecdsa)|^\.npmrc$|^\.netrc$|^cookies$/i;
+
+  const SENSITIVE_DIR_SEGMENTS = new Set([
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".appstoreconnect",
+    ".codex",
+    ".docker",
+    "Keychains",
+  ]);
+
+  function isSecretOrSensitivePath(absPath: string): boolean {
+    const baseName = path.basename(absPath);
+    if (SECRET_FILE_RE.test(baseName)) return true;
+    const parts = absPath.split(path.sep);
+    if (parts.some((seg) => SENSITIVE_DIR_SEGMENTS.has(seg))) return true;
+    // Block ~/.config/gh and ~/.gemini credential files while still allowing ~/.claude/projects/*/memory/*.md preview
+    if (absPath.includes(`${path.sep}.config${path.sep}gh${path.sep}`)) return true;
+    return false;
+  }
+
+  type PreviewKind = "markdown" | "image" | "pdf" | "html" | "code" | "text" | "binary";
+
+  const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif"]);
+  const MARKDOWN_EXTS = new Set([".md", ".mdx", ".markdown"]);
+  const CODE_EXTS = new Set([
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".css", ".scss", ".less",
+    ".py", ".swift", ".kt", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".hpp",
+    ".sh", ".zsh", ".bash", ".yml", ".yaml", ".toml", ".xml", ".sql", ".graphql",
+    ".rb", ".php", ".dockerfile", ".makefile", ".gradle", ".plist",
+  ]);
+  const MIME_BY_EXT: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".pdf": "application/pdf",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+  };
+
+  function classifyFileKind(filePath: string, sampleBuf?: Buffer): PreviewKind {
+    const ext = path.extname(filePath).toLowerCase();
+    if (MARKDOWN_EXTS.has(ext)) return "markdown";
+    if (IMAGE_EXTS.has(ext)) return "image";
+    if (ext === ".pdf") return "pdf";
+    if (ext === ".html" || ext === ".htm") return "html";
+    if (CODE_EXTS.has(ext)) return "code";
+    if (sampleBuf) {
+      const len = Math.min(sampleBuf.length, 4096);
+      for (let i = 0; i < len; i++) {
+        if (sampleBuf[i] === 0) return "binary";
+      }
+    }
+    return "text";
+  }
+
+  function resolveHomeConfinedFile(rawPath: string): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string } {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return { ok: false, status: 400, error: "path 쿼리가 필요합니다." };
+    const expanded = trimmed.startsWith("~/")
+      ? path.join(os.homedir(), trimmed.slice(2))
+      : trimmed;
+    const homeReal = fs.realpathSync(os.homedir());
+    const resolved = path.resolve(expanded);
+    if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
+      return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
+    }
+    if (isSecretOrSensitivePath(resolved)) {
+      return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
+    }
+    try {
+      const realPath = fs.realpathSync(resolved);
+      if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
+        return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
+      }
+      if (isSecretOrSensitivePath(realPath)) {
+        return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
+      }
+      const st = fs.statSync(realPath);
+      if (!st.isFile()) return { ok: false, status: 400, error: "파일이 아닙니다." };
+      return { ok: true, realPath };
+    } catch {
+      return { ok: false, status: 404, error: "파일을 찾을 수 없습니다." };
+    }
+  }
+
+  function buildFilePreviewPayload(displayPath: string, targetReal: string) {
+    const st = fs.statSync(targetReal);
+    const ext = path.extname(targetReal).toLowerCase();
+    const preliminary = classifyFileKind(targetReal);
+    if (preliminary === "image" || preliminary === "pdf") {
+      return {
+        path: displayPath,
+        absPath: targetReal,
+        size: st.size,
+        kind: preliminary,
+        truncated: false,
+        content: "",
+        rawUrl: `/api/files/raw?path=${encodeURIComponent(targetReal)}`,
+      };
+    }
+    const maxRead = 240_000;
+    const truncated = st.size > maxRead;
+    const fd = fs.openSync(targetReal, "r");
+    const buf = Buffer.alloc(Math.min(st.size, maxRead));
+    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const slice = buf.subarray(0, bytes);
+    const kind = classifyFileKind(targetReal, slice);
+    if (kind === "binary") {
+      return {
+        path: displayPath,
+        absPath: targetReal,
+        size: st.size,
+        kind: "binary" as PreviewKind,
+        truncated: false,
+        content: `[바이너리 파일(${ext || "unknown"}, ${st.size.toLocaleString()} B)은 텍스트로 미리볼 수 없습니다.]`,
+        rawUrl: `/api/files/raw?path=${encodeURIComponent(targetReal)}`,
+      };
+    }
+    return {
+      path: displayPath,
+      absPath: targetReal,
+      size: st.size,
+      kind,
+      truncated,
+      content: slice.toString("utf8"),
+      rawUrl: `/api/files/raw?path=${encodeURIComponent(targetReal)}`,
+    };
+  }
+
+  app.get("/api/projects/:id/file", (c) => {
+    const proj = db.getProject(c.req.param("id"));
+    if (!proj) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const rel = String(c.req.query("path") || "").trim();
+    if (!rel) return c.json({ error: "path 쿼리가 필요합니다." }, 400);
+    if (isSecretOrSensitivePath(rel)) {
+      return c.json({
+        path: rel,
+        kind: "text",
+        redacted: true,
+        content: "[보안상 비밀 파일 내용은 화면에 표시하지 않습니다.]",
+      });
+    }
+    try {
+      const rootReal = fs.realpathSync(proj.cwd);
+      const targetAbs = path.resolve(rootReal, rel);
+      if (targetAbs !== rootReal && !targetAbs.startsWith(rootReal + path.sep)) {
+        return c.json({ error: "프로젝트 폴더 밖 파일은 열 수 없습니다." }, 403);
+      }
+      const targetReal = fs.realpathSync(targetAbs);
+      if (targetReal !== rootReal && !targetReal.startsWith(rootReal + path.sep)) {
+        return c.json({ error: "프로젝트 폴더 밖 파일은 열 수 없습니다." }, 403);
+      }
+      if (isSecretOrSensitivePath(targetReal)) {
+        return c.json({
+          path: rel,
+          kind: "text",
+          redacted: true,
+          content: "[보안상 비밀 파일 내용은 화면에 표시하지 않습니다.]",
+        });
+      }
+      const st = fs.statSync(targetReal);
+      if (!st.isFile()) return c.json({ error: "파일이 아닙니다." }, 400);
+      return c.json(buildFilePreviewPayload(rel, targetReal));
+    } catch {
+      return c.json({ error: "파일을 읽을 수 없습니다." }, 404);
+    }
+  });
+
+  app.get("/api/files/read", (c) => {
+    const rawPath = String(c.req.query("path") || "");
+    const res = resolveHomeConfinedFile(rawPath);
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    try {
+      return c.json(buildFilePreviewPayload(res.realPath, res.realPath));
+    } catch {
+      return c.json({ error: "파일을 읽을 수 없습니다." }, 404);
+    }
+  });
+
+  app.get("/api/files/raw", (c) => {
+    const rawPath = String(c.req.query("path") || "");
+    const res = resolveHomeConfinedFile(rawPath);
+    if (!res.ok) return c.text(res.error, res.status);
+    const ext = path.extname(res.realPath).toLowerCase();
+    const mime = MIME_BY_EXT[ext] || "application/octet-stream";
+    try {
+      const st = fs.statSync(res.realPath);
+      if (st.size > 30 * 1024 * 1024) {
+        return c.text("30MB를 초과하는 파일은 미리볼 수 없습니다.", 413);
+      }
+      const rawBytes = fs.readFileSync(res.realPath);
+      const isHtml = ext === ".html" || ext === ".htm";
+      const isSvg = ext === ".svg";
+      let body: BodyInit = rawBytes;
+      if (isHtml) {
+        const theme = c.req.query("theme") === "dark" ? "dark" : "light";
+        const themeStyle =
+          theme === "dark"
+            ? `<style data-bridge-theme>:root{color-scheme:dark;--background:#1f1e1c;--foreground:#eceae4;--card:#292724;--card-foreground:#eceae4;--popover:#292724;--popover-foreground:#eceae4;--muted:#302e2a;--muted-foreground:#a4a096;--secondary:#302e2a;--secondary-foreground:#eceae4;--accent:#36332e;--accent-foreground:#eceae4;--primary:#d97757;--primary-foreground:#ffffff;--border:#3c3934;--input:#3c3934;--ring:#d97757;--code-foreground:#eceae4;--destructive:#e05a47;--error:#e05a47;--warning:#e5a93c;--success:#3fb950;--chart-1:#d97757;--chart-2:#3fb950;--chart-3:#5b8def;--chart-4:#e5a93c;--chart-5:#a78bfa;}</style>`
+            : `<style data-bridge-theme>:root{color-scheme:light;--background:#faf9f5;--foreground:#1f1e1c;--card:#ffffff;--card-foreground:#1f1e1c;--popover:#ffffff;--popover-foreground:#1f1e1c;--muted:#f2f0ea;--muted-foreground:#6b6860;--secondary:#f2f0ea;--secondary-foreground:#1f1e1c;--accent:#ece9e0;--accent-foreground:#1f1e1c;--primary:#c86443;--primary-foreground:#ffffff;--border:#e5e2d9;--input:#e5e2d9;--ring:#c86443;--code-foreground:#1f1e1c;--destructive:#c93b2b;--error:#c93b2b;--warning:#b87a14;--success:#1c7f56;--chart-1:#c86443;--chart-2:#1c7f56;--chart-3:#2f7cf6;--chart-4:#b87a14;--chart-5:#7c5ce7;}</style>`;
+        const htmlStr = rawBytes.toString("utf8");
+        body = /<head[^>]*>/i.test(htmlStr)
+          ? htmlStr.replace(/<head([^>]*)>/i, `<head$1>${themeStyle}`)
+          : `${themeStyle}${htmlStr}`;
+      }
+      const headers: Record<string, string> = {
+        "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-cache",
+        // Null-origin sandbox isolates HTML/SVG from Bridge APIs while allowing full CSS/fonts/CDN visualization libs
+        "Content-Security-Policy": isHtml
+          ? "sandbox allow-scripts allow-forms; connect-src 'none'"
+          : isSvg
+            ? "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+            : "sandbox",
+      };
+      return new Response(body, {
+        status: 200,
+        headers,
+      });
+    } catch {
+      return c.text("파일을 읽을 수 없습니다.", 404);
+    }
+  });
+
+  // Interactive macOS PTY Terminal endpoints for RightDrawer
+  app.post("/api/terminals", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      cwd?: string;
+      projectId?: string;
+      threadId?: string;
+      cols?: number;
+      rows?: number;
+      forceNew?: boolean;
+    };
+    let cwd = body.cwd?.trim() || "";
+    if (!cwd && body.threadId) {
+      const th = db.getThread(body.threadId);
+      if (th?.worktree_path && fs.existsSync(th.worktree_path)) cwd = th.worktree_path;
+      else if (th) {
+        const p = db.getProject(th.project_id);
+        if (p) cwd = p.cwd;
+      }
+    }
+    if (!cwd && body.projectId) {
+      const p = db.getProject(body.projectId);
+      if (p) cwd = p.cwd;
+    }
+    if (!cwd) cwd = process.cwd();
+    const session = terminals.createOrGet(
+      cwd,
+      Number(body.cols || 80),
+      Number(body.rows || 24),
+      Boolean(body.forceNew)
+    );
+    return c.json({ session });
+  });
+
+  app.get("/api/terminals/:id/stream", (c) => {
+    const id = c.req.param("id");
+    const session = terminals.get(id);
+    if (!session) return c.json({ error: "터미널 세션을 찾을 수 없습니다." }, 404);
+    c.header("X-Accel-Buffering", "no");
+    c.header("Cache-Control", "no-cache, no-transform");
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      const queued: Array<{ type: "output" | "exit"; data?: string; code?: number | null }> = [];
+      let replaying = true;
+      // Subscribe BEFORE snapshotting scrollback so zero bytes are lost in between
+      const unsub = terminals.subscribe(id, (ev) => {
+        if (closed) return;
+        if (replaying) {
+          queued.push(ev);
+          return;
+        }
+        void stream
+          .writeSSE({
+            event: ev.type,
+            data: JSON.stringify(ev.type === "output" ? { data: ev.data ?? "" } : { code: ev.code ?? 0 }),
+          })
+          .catch(() => {
+            closed = true;
+          });
+      });
+
+      const scrollback = terminals.getScrollback(id);
+      await stream.writeSSE({ event: "replay", data: JSON.stringify({ data: scrollback }) });
+      replaying = false;
+      for (const ev of queued) {
+        if (closed) break;
+        await stream.writeSSE({
+          event: ev.type,
+          data: JSON.stringify(ev.type === "output" ? { data: ev.data ?? "" } : { code: ev.code ?? 0 }),
+        });
+      }
+      if (!session.alive) {
+        unsub();
+        await stream.writeSSE({ event: "exit", data: JSON.stringify({ code: 0 }) });
+        return;
+      }
+      const hb = setInterval(() => {
+        if (closed) return;
+        void stream.writeSSE({ event: "ping", data: "ok" }).catch(() => {
+          closed = true;
+        });
+      }, 20_000);
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          closed = true;
+          clearInterval(hb);
+          unsub();
+          resolve();
+        });
+      });
+    });
+  });
+
+  app.post("/api/terminals/:id/input", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { data?: string };
+    if (typeof body.data !== "string") return c.json({ error: "data 문자열이 필요합니다." }, 400);
+    const ok = terminals.write(id, body.data);
+    if (!ok) return c.json({ error: "터미널 세션이 종료되었거나 없습니다." }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/terminals/:id/resize", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { cols?: number; rows?: number };
+    const cols = Number(body.cols || 80);
+    const rows = Number(body.rows || 24);
+    const ok = terminals.resize(id, cols, rows);
+    if (!ok) return c.json({ error: "터미널 세션이 종료되었거나 없습니다." }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/terminals/:id", (c) => {
+    const id = c.req.param("id");
+    terminals.kill(id);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/board", (c) => {
+    const projects = db.listProjects();
+    const projMap = new Map(projects.map((p) => [p.id, p]));
+    const threads = db.listThreads().filter((t) => !t.archived);
+    const items = threads.map((t) => {
+      const latest = db.getLatestTurn(t.id);
+      const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
+      const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
+      return {
+        thread: {
+          ...t,
+          running: orchestrator.isRunning(t.id),
+          waitingApproval: orchestrator.hasPendingPermission(t.id),
+        },
+        project: projMap.get(t.project_id) ?? null,
+        pendingPermissions: orchestrator.getPendingPermissions(t.id),
+        lastTurn: latest
+          ? {
+              role: latest.role,
+              provider: latest.provider,
+              status: latest.status,
+              snippet: rawText.replace(/\s+/g, " ").trim().slice(0, 180),
+              created_at: latest.created_at,
+            }
+          : null,
+      };
+    });
+    return c.json({ items, schedules: db.listSchedules() });
+  });
+
+  const runScheduleNow = async (schedId: string) => {
+    const sched = db.getSchedule(schedId);
+    if (!sched) throw new Error("예약 작업을 찾을 수 없습니다.");
+    const proj = db.getProject(sched.project_id);
+    if (!proj) throw new Error("대상 프로젝트를 찾을 수 없습니다.");
+    let targetThread = sched.thread_id ? db.getThread(sched.thread_id) : undefined;
+    if (!targetThread || targetThread.archived) {
+      const existing = db.listThreads(proj.id).find((t) => !t.archived);
+      targetThread =
+        existing ??
+        db.createThread({
+          project_id: proj.id,
+          title: sched.name,
+          mode: proj.default_mode,
+          primary_provider: proj.default_provider,
+        });
+    }
+    if (orchestrator.isRunning(targetThread.id)) {
+      return { skipped: true, reason: "already_running", threadId: targetThread.id };
+    }
+    db.updateSchedule(sched.id, { last_run_at: new Date().toISOString(), thread_id: targetThread.id });
+    void orchestrator
+      .sendUserMessage(targetThread.id, `[예약 작업: ${sched.name}]\n${sched.prompt}`, {
+        target: "primary",
+        autoVerify: false,
+      })
+      .catch(() => {});
+    return { ok: true, threadId: targetThread.id };
+  };
+
+  app.get("/api/schedules", (c) => c.json({ schedules: db.listSchedules() }));
+
+  app.post("/api/schedules", async (c) => {
+    const body = (await c.req.json()) as {
+      name?: string;
+      project_id?: string;
+      thread_id?: string | null;
+      prompt?: string;
+      interval_minutes?: number;
+      daily_time?: string | null;
+      enabled?: boolean;
+    };
+    if (!body.project_id || !body.prompt?.trim()) {
+      return c.json({ error: "project_id와 prompt가 필요합니다." }, 400);
+    }
+    if (!db.getProject(body.project_id)) {
+      return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    }
+    const schedule = db.createSchedule({
+      name: body.name || body.prompt.slice(0, 32),
+      project_id: body.project_id,
+      thread_id: body.thread_id ?? null,
+      prompt: body.prompt,
+      interval_minutes: body.interval_minutes,
+      daily_time: body.daily_time ?? null,
+      enabled: body.enabled,
+    });
+    return c.json({ schedule }, 201);
+  });
+
+  app.patch("/api/schedules/:id", async (c) => {
+    const body = (await c.req.json()) as {
+      name?: string;
+      prompt?: string;
+      interval_minutes?: number;
+      daily_time?: string | null;
+      enabled?: boolean;
+    };
+    const updated = db.updateSchedule(c.req.param("id"), {
+      name: typeof body.name === "string" ? body.name : undefined,
+      prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+      interval_minutes: typeof body.interval_minutes === "number" ? body.interval_minutes : undefined,
+      daily_time: body.daily_time !== undefined ? body.daily_time : undefined,
+      enabled: typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : undefined,
+    });
+    if (!updated) return c.json({ error: "예약 작업을 찾을 수 없습니다." }, 404);
+    return c.json({ schedule: updated });
+  });
+
+  app.delete("/api/schedules/:id", (c) => {
+    db.deleteSchedule(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/schedules/:id/run", async (c) => {
+    try {
+      const out = await runScheduleNow(c.req.param("id"));
+      return c.json(out);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "실행 실패" }, 400);
+    }
+  });
+
+  // Lightweight local scheduler ticker (checks every 30s; disabled in unit tests)
+  if (!process.env.NODE_TEST_CONTEXT) {
+    const schedTimer = setInterval(() => {
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const todayKey = now.toISOString().slice(0, 10);
+      for (const s of db.listSchedules()) {
+        if (!s.enabled) continue;
+        if (s.daily_time) {
+          const ranToday = s.last_run_at && s.last_run_at.slice(0, 10) === todayKey;
+          if (!ranToday && hhmm === s.daily_time) {
+            void runScheduleNow(s.id).catch(() => {});
+          }
+        } else {
+          const lastMs = s.last_run_at ? Date.parse(s.last_run_at) : 0;
+          if (Date.now() - lastMs >= s.interval_minutes * 60_000) {
+            void runScheduleNow(s.id).catch(() => {});
+          }
+        }
+      }
+    }, 30_000);
+    schedTimer.unref?.();
+  }
+
+  const distDir = path.resolve(process.cwd(), "dist");
+  if (fs.existsSync(distDir)) {
+    app.use("/assets/*", async (c, next) => {
+      await next();
+      if (c.res.status === 200) {
+        c.header("Cache-Control", "public, max-age=31536000, immutable");
+      }
+    });
+    app.use("/", async (c, next) => {
+      await next();
+      if (c.res.status === 200) {
+        c.header("Cache-Control", "no-cache");
+      }
+    });
+    app.use("/index.html", async (c, next) => {
+      await next();
+      if (c.res.status === 200) {
+        c.header("Cache-Control", "no-cache");
+      }
+    });
+    app.use("/*", serveStatic({ root: "./dist" }));
+    app.get("*", (c) => {
+      c.header("Cache-Control", "no-cache");
+      const html = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
+      return c.html(html);
+    });
+  }
+
+  return { app, db, orchestrator, terminals };
+}
+
+const isMain =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+if (isMain) {
+  void (async () => {
+    const port = Number(process.env.PORT || 4173);
+    const host = "127.0.0.1";
+    const remoteEnabled = process.env.BRIDGE_REMOTE !== "0";
+    const remoteInfo = remoteEnabled ? await getTailscaleHostInfo() : null;
+    const { app, orchestrator, terminals } = createApp(undefined, remoteInfo, port);
+    const servers: Array<ReturnType<typeof serve>> = [];
+
+    const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+      console.log(`[bridge-server] listening on http://${host}:${info.port}`);
+      const warmTimer = setTimeout(() => warmupAgyDaemon(), 600);
+      warmTimer.unref?.();
+    });
+    servers.push(localServer);
+
+    if (remoteInfo?.ip) {
+      try {
+        const tsServer = serve({ fetch: app.fetch, port, hostname: remoteInfo.ip }, (info) => {
+          console.log(
+            `[bridge-server] tailscale remote on http://${remoteInfo.ip}:${info.port} (owner: ${remoteInfo.ownerLogin})`
+          );
+        });
+        tsServer.on("error", (err) => {
+          console.warn(`[bridge-server] tailscale listener skipped: ${err.message}`);
+        });
+        servers.push(tsServer);
+      } catch (err) {
+        console.warn(
+          `[bridge-server] tailscale listener failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    const shutdown = () => {
+      orchestrator.abortAll();
+      terminals.disposeAll();
+      killAllTrackedChildren();
+      for (const s of servers) s.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    process.on("exit", () => killAllTrackedChildren());
+  })();
+}

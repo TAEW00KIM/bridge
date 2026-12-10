@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-server/
+.build/
+.data/
+.bridge-worktrees/
+*.sqlite
+*.sqlite-*
+.DS_Store

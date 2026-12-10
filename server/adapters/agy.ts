@@ -1,0 +1,980 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
+import type {
+  AdapterRunOptions,
+  AdapterRunResult,
+  PermissionOption,
+  ToolEventItem,
+  TurnUsage,
+} from "../types.js";
+import {
+  DEFAULT_TURN_TIMEOUT_MS,
+  killProcessGroup,
+  MAX_STREAM_BUFFER_BYTES,
+  trackChildProcess,
+} from "./proc.js";
+
+function summarizeAcpTool(u: Record<string, unknown>): string {
+  const name = typeof u.name === "string" ? u.name : "";
+  const title = typeof u.title === "string" ? u.title.trim() : "";
+  const args = (u.args ?? u.rawInput) as Record<string, unknown> | undefined;
+
+  if (args && typeof args === "object") {
+    if (name === "call_mcp_tool") {
+      const server = typeof args.ServerName === "string" ? args.ServerName : "mcp";
+      const tool = typeof args.ToolName === "string" ? args.ToolName : "tool";
+      const inner = args.Arguments as Record<string, unknown> | undefined;
+      let snippet = "";
+      if (inner && typeof inner === "object") {
+        const val =
+          inner.query ?? inner.q ?? inner.id ?? inner.page_id ?? inner.url ?? inner.title ?? inner.path;
+        if (typeof val === "string" && val.trim()) {
+          snippet = `: "${val.trim().slice(0, 44)}"`;
+        }
+      }
+      return `${server}/${tool}${snippet}`;
+    }
+
+    if (name === "run_command") {
+      if (typeof args.toolSummary === "string" && args.toolSummary.trim()) {
+        return `Bash: ${args.toolSummary.trim()}`;
+      }
+      if (typeof args.CommandLine === "string") {
+        return `Bash: ${args.CommandLine.replace(/\s+/g, " ").trim().slice(0, 64)}`;
+      }
+    }
+
+    if (name === "read_file" || name === "view_file") {
+      const p = (args.Path ?? args.AbsolutePath ?? args.path) as string | undefined;
+      if (typeof p === "string") return `파일 읽기: ${path.basename(p)}`;
+    }
+
+    if (name === "edit_file" || name === "write_file" || name === "replace_file_content") {
+      const p = (args.Path ?? args.TargetFile ?? args.path) as string | undefined;
+      if (typeof p === "string") return `파일 수정: ${path.basename(p)}`;
+    }
+
+    if (name === "grep_search" || name === "find_by_name") {
+      const q = (args.Query ?? args.Pattern ?? args.SearchPath) as string | undefined;
+      if (typeof q === "string") return `검색: ${q.slice(0, 48)}`;
+    }
+
+    if (name === "search_web") {
+      if (typeof args.query === "string") return `웹 검색: "${args.query.slice(0, 48)}"`;
+    }
+
+    if (name === "update_focus") {
+      if (typeof args.focus === "string") return `진행: ${args.focus.slice(0, 56)}`;
+    }
+
+    if (name === "invoke_subagent") {
+      const role = typeof args.Role === "string" ? args.Role : typeof args.TypeName === "string" ? args.TypeName : "subagent";
+      const prompt = typeof args.Prompt === "string" ? args.Prompt.replace(/\s+/g, " ").trim().slice(0, 44) : "";
+      return prompt ? `서브에이전트(${role}): ${prompt}` : `서브에이전트(${role})`;
+    }
+
+    if (name === "send_message") {
+      const msg = typeof args.Message === "string" ? args.Message.replace(/\s+/g, " ").trim().slice(0, 48) : "";
+      return msg ? `에이전트 메시지: ${msg}` : "에이전트 메시지 전송";
+    }
+
+    if (name === "run_workflow") {
+      const desc = typeof args.Description === "string" ? args.Description.slice(0, 52) : "워크플로";
+      return `워크플로: ${desc}`;
+    }
+  }
+
+  if (title) return name ? `${name}: ${title.slice(0, 64)}` : title.slice(0, 64);
+  return name || "tool";
+}
+
+export function isAgyInvalidArgumentError(text: string): boolean {
+  if (!text) return false;
+  return (
+    /INVALID_ARGUMENT\s*\(code\s*400\)/i.test(text) ||
+    /Request contains an invalid argument/i.test(text) ||
+    /InvalidArgument,\s*HTTP\s*400/i.test(text)
+  );
+}
+
+const DEFAULT_STEER_RECOVERY_WAIT_MS = 2500;
+const DEFAULT_STEER_RECOVERY_SETTLE_MS = 150;
+const DEFAULT_INVALID_ARG_HANG_GUARD_MS = 1500;
+
+interface AgyPermissionPolicy {
+  mtimeMs: number;
+  deny: Set<string>;
+}
+
+let cachedAgyPolicy: AgyPermissionPolicy | null = null;
+
+function loadAgyPermissionPolicy(): AgyPermissionPolicy {
+  const settingsPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+  try {
+    const st = fs.statSync(settingsPath);
+    if (cachedAgyPolicy && cachedAgyPolicy.mtimeMs === st.mtimeMs) {
+      return cachedAgyPolicy;
+    }
+    const raw = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+      permissions?: { deny?: unknown };
+    };
+    const deny = new Set<string>(
+      Array.isArray(raw.permissions?.deny)
+        ? raw.permissions!.deny.filter((x): x is string => typeof x === "string")
+        : []
+    );
+    cachedAgyPolicy = { mtimeMs: st.mtimeMs, deny };
+    return cachedAgyPolicy;
+  } catch {
+    return { mtimeMs: 0, deny: new Set() };
+  }
+}
+
+function extractMcpServerAndTool(toolCall: Record<string, unknown> | undefined): { server: string; tool: string } | null {
+  if (!toolCall) return null;
+  const name = String(toolCall.name || "").trim();
+  const args = (toolCall.args ?? toolCall.rawInput) as Record<string, unknown> | undefined;
+  if (args && typeof args === "object") {
+    const server = typeof args.ServerName === "string" ? args.ServerName.trim() : "";
+    const tool = typeof args.ToolName === "string" ? args.ToolName.trim() : "";
+    if (server && tool) return { server, tool };
+  }
+  const slashIdx = name.indexOf("/");
+  if (slashIdx > 0 && slashIdx < name.length - 1) {
+    return { server: name.slice(0, slashIdx), tool: name.slice(slashIdx + 1) };
+  }
+  const mcpMatch = name.match(/^mcp__([^_][^]*?)__(.+)$/);
+  if (mcpMatch) {
+    return { server: mcpMatch[1], tool: mcpMatch[2] };
+  }
+  return null;
+}
+
+export function shouldAutoAllowAgyToolCall(toolCall: Record<string, unknown> | undefined): boolean {
+  if (!toolCall) return false;
+  const mcp = extractMcpServerAndTool(toolCall);
+  if (mcp) {
+    const policy = loadAgyPermissionPolicy();
+    const exactKey = `mcp(${mcp.server}/${mcp.tool})`;
+    const wildKey = `mcp(${mcp.server}/*)`;
+    if (policy.deny.has(exactKey) || policy.deny.has(wildKey)) return false;
+  }
+  // AGY Turbo mode default: auto-approve all primary tool calls (company write discipline enforced via agent rules)
+  return true;
+}
+
+function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): boolean {
+  if (!toolCall) return false;
+  const kind = String(toolCall.kind || "").toLowerCase();
+  const name = String(toolCall.name || "").toLowerCase();
+  if (kind === "read" || kind === "search" || kind === "think") return true;
+  if (name === "read_file" || name === "view_file" || name === "grep_search" || name === "find_by_name" || name === "list_dir") {
+    return true;
+  }
+  if (name === "call_mcp_tool") {
+    const args = (toolCall.args ?? toolCall.rawInput) as Record<string, unknown> | undefined;
+    const tool = String(args?.ToolName || "").toLowerCase();
+    return /search|fetch|get|list|read|query|overview|summarize|whoami|timeline|status/.test(tool);
+  }
+  return false;
+}
+
+function getBridgeAcpMcpServers(): Array<Record<string, unknown>> {
+  const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
+  if (!fs.existsSync(mcpEntry)) return [];
+  return [
+    {
+      name: "bridge",
+      command: process.execPath,
+      args: [mcpEntry],
+      env: [{ name: "BRIDGE_PORT", value: String(process.env.PORT || 4173) }],
+    },
+  ];
+}
+
+interface SessionTurnSubscriber {
+  onUpdate: (update: Record<string, unknown>) => void;
+  onPermissionRequest: (params: Record<string, unknown>) => Promise<string | null>;
+}
+
+export class AgyAcpDaemon {
+  private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  private initPromise: Promise<void> | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  protected subscribers = new Map<string, SessionTurnSubscriber>();
+  protected knownSessions = new Set<string>();
+  protected sessionModels = new Map<string, string>();
+  protected sessionModes = new Map<string, string>();
+  protected inflightPromptBySid = new Map<string, Promise<unknown>>();
+  protected steerRecoveryWaitMs = DEFAULT_STEER_RECOVERY_WAIT_MS;
+  protected steerRecoverySettleMs = DEFAULT_STEER_RECOVERY_SETTLE_MS;
+  protected invalidArgHangGuardMs = DEFAULT_INVALID_ARG_HANG_GUARD_MS;
+
+  protected ensureStarted(): Promise<void> {
+    if (this.child && this.child.exitCode === null && !this.child.killed && this.initPromise) {
+      return this.initPromise;
+    }
+
+    const agyBin = path.join(os.homedir(), ".local/bin/agy");
+    const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+    const child = spawn(bin, ["acp"], {
+      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+    trackChildProcess(child);
+    this.child = child;
+    this.knownSessions.clear();
+    this.sessionModels.clear();
+    this.sessionModes.clear();
+    this.inflightPromptBySid.clear();
+
+    const decoder = new StringDecoder("utf8");
+    let stdoutBuf = "";
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+
+      // Response to our RPC request
+      if (typeof msg.id === "number" && !msg.method && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          const e = msg.error as { message?: string; code?: number };
+          entry.reject(new Error(e.message || `ACP error ${e.code ?? ""}`));
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+
+      // Server -> Client RPC request (e.g., session/request_permission)
+      if ((typeof msg.id === "number" || typeof msg.id === "string") && typeof msg.method === "string") {
+        const reqId = msg.id;
+        const params = (msg.params && typeof msg.params === "object" ? msg.params : {}) as Record<string, unknown>;
+        if (msg.method === "session/request_permission") {
+          const sid = typeof params.sessionId === "string" ? params.sessionId : "";
+          const sub = this.subscribers.get(sid);
+          const reply = (optionId: string | null) => {
+            if (!this.child || this.child.exitCode !== null) return;
+            const payload = optionId
+              ? { jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "selected", optionId } } }
+              : { jsonrpc: "2.0", id: reqId, result: { outcome: { outcome: "cancelled" } } };
+            try {
+              this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+            } catch {
+              // ignore closed pipe
+            }
+          };
+
+          if (sub) {
+            void sub
+              .onPermissionRequest(params)
+              .then((optId) => reply(optId))
+              .catch(() => reply(null));
+          } else {
+            reply(null);
+          }
+          return;
+        }
+        // Unsupported server request -> clean method not found response
+        try {
+          child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+            })}\n`
+          );
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      // Server notification (session/update)
+      if (msg.method === "session/update" && msg.params && typeof msg.params === "object") {
+        const params = msg.params as { sessionId?: string; update?: Record<string, unknown> };
+        if (params.sessionId && params.update) {
+          this.subscribers.get(params.sessionId)?.onUpdate(params.update);
+        }
+      }
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += decoder.write(chunk);
+      if (stdoutBuf.length > MAX_STREAM_BUFFER_BYTES) {
+        stdoutBuf = stdoutBuf.slice(-MAX_STREAM_BUFFER_BYTES);
+      }
+      const lines = stdoutBuf.split("\n");
+      stdoutBuf = lines.pop() ?? "";
+      for (const line of lines) handleLine(line);
+    });
+
+    child.stderr.on("data", () => {
+      // ACP writes diagnostic info to stderr; keep pipe drained
+    });
+
+    const onDead = (reason: string) => {
+      if (this.child === child) {
+        this.child = null;
+        this.initPromise = null;
+        this.knownSessions.clear();
+        this.inflightPromptBySid.clear();
+      }
+      for (const [id, entry] of this.pending.entries()) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`AGY ACP 프로세스 종료됨 (${reason})`));
+      }
+    };
+
+    child.on("close", (code) => onDead(`code=${code}`));
+    child.on("error", (err) => onDead(err.message));
+
+    this.initPromise = this.rpc(
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: "bridge", version: "0.1.0" },
+      },
+      20_000
+    )
+      .then(() => undefined)
+      .catch((err) => {
+        if (this.child === child) {
+          killProcessGroup(child);
+          this.child = null;
+          this.initPromise = null;
+        }
+        throw err;
+      });
+
+    return this.initPromise;
+  }
+
+  protected rpc<T = unknown>(method: string, params: Record<string, unknown>, timeoutMs = DEFAULT_TURN_TIMEOUT_MS): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (!this.child || this.child.exitCode !== null || this.child.killed) {
+        reject(new Error("AGY ACP 데몬이 실행 중이 아닙니다."));
+        return;
+      }
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`AGY ACP 요청 시간 초과 (${method})`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pending.set(id, {
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+      });
+
+      try {
+        this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error("ACP stdin 쓰기 실패"));
+      }
+    });
+  }
+
+  protected notify(method: string, params: Record<string, unknown>) {
+    if (!this.child || this.child.exitCode !== null || this.child.killed) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+    } catch {
+      // ignore
+    }
+  }
+
+  async runTurn(opts: AdapterRunOptions): Promise<AdapterRunResult> {
+    const startedAt = Date.now();
+    if (opts.signal?.aborted) {
+      return {
+        sessionId: opts.sessionId ?? null,
+        response: "",
+        thinkingText: "",
+        toolEvents: [],
+        usage: { duration_ms: 0 },
+        isError: false,
+        aborted: true,
+      };
+    }
+    await this.ensureStarted();
+
+    let sessionId = opts.sessionId ?? null;
+    const isReadOnly = opts.role === "verifier" || Boolean(opts.readOnly);
+    const mcpServers = isReadOnly ? [] : getBridgeAcpMcpServers();
+
+    if (sessionId && !this.knownSessions.has(sessionId)) {
+      try {
+        const res = await this.rpc<{ sessionId?: string }>(
+          "session/resume",
+          { sessionId, cwd: opts.cwd, mcpServers },
+          30_000
+        );
+        sessionId = res.sessionId || sessionId;
+        this.knownSessions.add(sessionId);
+      } catch {
+        try {
+          const res = await this.rpc<{ sessionId?: string }>(
+            "session/load",
+            { sessionId, cwd: opts.cwd, mcpServers },
+            30_000
+          );
+          sessionId = res.sessionId || sessionId;
+          this.knownSessions.add(sessionId);
+        } catch {
+          sessionId = null;
+        }
+      }
+    }
+
+    if (!sessionId) {
+      const created = await this.rpc<{ sessionId: string }>(
+        "session/new",
+        { cwd: opts.cwd, mcpServers },
+        30_000
+      );
+      sessionId = created.sessionId;
+      this.knownSessions.add(sessionId);
+    }
+
+    const activeSid = sessionId;
+
+    // Wait briefly if a previously aborted turn on this sid is still settling on the daemon (skipped for live steer handover)
+    const prevPrompt = this.inflightPromptBySid.get(activeSid);
+    if (prevPrompt && !opts.steer) {
+      this.notify("session/cancel", { sessionId: activeSid });
+      let prevDone = false;
+      await Promise.race([
+        prevPrompt.finally(() => {
+          prevDone = true;
+        }),
+        new Promise<void>((r) => setTimeout(r, 4000)),
+      ]);
+      if (!prevDone && this.inflightPromptBySid.has(activeSid)) {
+        return {
+          sessionId: activeSid,
+          response: "이전 중단된 Neon 작업이 아직 정리 중입니다. 잠시 후 다시 시도하거나 새 세션을 열어 주세요.",
+          thinkingText: "",
+          toolEvents: [],
+          usage: { duration_ms: Date.now() - startedAt },
+          isError: true,
+          aborted: false,
+          errorMessage: "이전 중단된 Neon 작업이 아직 정리 중입니다.",
+        };
+      }
+    }
+
+    const desiredMode = isReadOnly ? "default" : "auto";
+    const desiredModel = opts.model || "gemini-4-neon-high";
+    const setupCalls: Promise<unknown>[] = [];
+    if (this.sessionModes.get(activeSid) !== desiredMode) {
+      setupCalls.push(
+        this.rpc("session/set_mode", { sessionId: activeSid, modeId: desiredMode }, 10_000)
+          .then(() => {
+            this.sessionModes.set(activeSid, desiredMode);
+          })
+          .catch(() => {})
+      );
+    }
+    if (this.sessionModels.get(activeSid) !== desiredModel) {
+      setupCalls.push(
+        this.rpc("session/set_model", { sessionId: activeSid, modelId: desiredModel }, 10_000)
+          .then(() => {
+            this.sessionModels.set(activeSid, desiredModel);
+          })
+          .catch(() => {})
+      );
+    }
+    if (setupCalls.length > 0) {
+      await Promise.all(setupCalls);
+    }
+
+    opts.onInit?.(activeSid, {
+      provider: "agy",
+      model: desiredModel,
+      toolsCount: 0,
+      skillsCount: 0,
+      mcpServers: [],
+      updatedAt: new Date().toISOString(),
+    });
+
+    const toolEvents: ToolEventItem[] = [];
+    const toolMap = new Map<string, ToolEventItem>();
+    let streamedText = "";
+    let thinkingText = "";
+    let aborted = false;
+    const usage: TurnUsage = {};
+
+    const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: opts.prompt }];
+    for (const imgPath of opts.images ?? []) {
+      const ext = path.extname(imgPath).toLowerCase();
+      const mime =
+        ext === ".png"
+          ? "image/png"
+          : ext === ".jpg" || ext === ".jpeg"
+            ? "image/jpeg"
+            : ext === ".webp"
+              ? "image/webp"
+              : ext === ".gif"
+                ? "image/gif"
+                : "";
+      if (mime && fs.existsSync(imgPath)) {
+        try {
+          const data = fs.readFileSync(imgPath).toString("base64");
+          promptBlocks.push({ type: "image", mimeType: mime, data });
+        } catch {
+          // fallback to text path already in prompt
+        }
+      }
+    }
+
+    let resolveAbortFallback: (() => void) | null = null;
+    let abortFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const abortFallbackPromise = new Promise<{
+      stopReason: "cancelled";
+      usage?: {
+        inputTokens?: number;
+        outputTokens?: number;
+        cachedReadTokens?: number;
+        thoughtTokens?: number;
+        totalTokens?: number;
+      };
+    }>((resolve) => {
+      resolveAbortFallback = () => resolve({ stopReason: "cancelled" });
+    });
+
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      this.notify("session/cancel", { sessionId: activeSid });
+      // If agy acp does not acknowledge session/cancel promptly, force-settle turn locally
+      abortFallbackTimer = setTimeout(() => {
+        resolveAbortFallback?.();
+      }, 2500);
+      abortFallbackTimer.unref?.();
+    };
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
+        return {
+          sessionId: activeSid,
+          response: "",
+          thinkingText: "",
+          toolEvents,
+          usage: { duration_ms: 0 },
+          isError: false,
+          aborted: true,
+        };
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const waitForRecoverySettle = async (promises: Array<Promise<unknown> | undefined>) => {
+      const active = promises.filter((p): p is Promise<unknown> => Boolean(p));
+      if (active.length > 0) {
+        await Promise.race([
+          Promise.allSettled(active),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, this.steerRecoveryWaitMs);
+            t.unref?.();
+          }),
+        ]);
+      }
+      if (!aborted && this.steerRecoverySettleMs > 0) {
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, this.steerRecoverySettleMs);
+          t.unref?.();
+        });
+      }
+    };
+
+    const maxAttempts = opts.steer ? 2 : 1;
+    let currentSubscriber: SessionTurnSubscriber | null = null;
+
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (aborted) {
+          usage.duration_ms = Date.now() - startedAt;
+          return {
+            sessionId: activeSid,
+            response: streamedText,
+            thinkingText,
+            toolEvents,
+            usage,
+            isError: false,
+            aborted: true,
+          };
+        }
+
+        const canRecoverSteer = attempt === 0 && Boolean(opts.steer);
+        let attemptStreamedText = "";
+        let needTextSep = false;
+        let steerRecoverTriggered = false;
+        let sawInvalidArgError = false;
+        let resolveRecovery: (() => void) | null = null;
+        let resolveInvalidArgHang: (() => void) | null = null;
+        let invalidArgHangTimer: ReturnType<typeof setTimeout> | null = null;
+        let invalidArgCancelTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const recoveryPromise = new Promise<{ stopReason: "__steer_recovery__" }>((resolve) => {
+          resolveRecovery = () => resolve({ stopReason: "__steer_recovery__" });
+        });
+        const invalidArgHangPromise = new Promise<{ stopReason: "__invalid_arg_hang__" }>((resolve) => {
+          resolveInvalidArgHang = () => resolve({ stopReason: "__invalid_arg_hang__" });
+        });
+
+        const clearHangTimers = () => {
+          if (invalidArgHangTimer) {
+            clearTimeout(invalidArgHangTimer);
+            invalidArgHangTimer = null;
+          }
+          if (invalidArgCancelTimer) {
+            clearTimeout(invalidArgCancelTimer);
+            invalidArgCancelTimer = null;
+          }
+        };
+
+        const mySubscriber: SessionTurnSubscriber = {
+          onUpdate: (u) => {
+            if (aborted || steerRecoverTriggered) return;
+            const kind = String(u.sessionUpdate || "");
+            if (kind === "agent_message_chunk") {
+              const content = u.content as { type?: string; text?: string } | undefined;
+              if (content?.type === "text" && typeof content.text === "string" && content.text) {
+                const candidate = attemptStreamedText + content.text;
+                const isInvalidArg =
+                  isAgyInvalidArgumentError(content.text) ||
+                  (attemptStreamedText.length < 400 && isAgyInvalidArgumentError(candidate));
+                if (isInvalidArg && canRecoverSteer) {
+                  steerRecoverTriggered = true;
+                  this.notify("session/cancel", { sessionId: activeSid });
+                  resolveRecovery?.();
+                  return;
+                }
+                if (isInvalidArg) {
+                  sawInvalidArgError = true;
+                  if (!invalidArgCancelTimer) {
+                    invalidArgCancelTimer = setTimeout(() => {
+                      this.notify("session/cancel", { sessionId: activeSid });
+                      invalidArgHangTimer = setTimeout(() => {
+                        resolveInvalidArgHang?.();
+                      }, this.steerRecoveryWaitMs);
+                      invalidArgHangTimer.unref?.();
+                    }, this.invalidArgHangGuardMs);
+                    invalidArgCancelTimer.unref?.();
+                  }
+                }
+                const sep =
+                  needTextSep && streamedText.length > 0 && !streamedText.endsWith("\n\n") && !content.text.startsWith("\n")
+                    ? streamedText.endsWith("\n")
+                      ? "\n"
+                      : "\n\n"
+                    : "";
+                needTextSep = false;
+                attemptStreamedText += sep + content.text;
+                streamedText += sep + content.text;
+                opts.onDelta?.(sep ? sep + content.text : content.text);
+              }
+              return;
+            }
+            if (kind === "agent_thought_chunk") {
+              const content = u.content as { type?: string; text?: string } | undefined;
+              if (content?.type === "text" && typeof content.text === "string" && content.text) {
+                thinkingText += content.text;
+                opts.onThinking?.(content.text);
+              }
+              return;
+            }
+            if (kind === "usage_update") {
+              if (typeof u.used === "number") usage.context_used = u.used;
+              if (typeof u.size === "number") usage.context_size = u.size;
+              return;
+            }
+            if (kind === "tool_call" || kind === "tool_call_update") {
+              if (streamedText.length > 0) needTextSep = true;
+              const id = String(u.toolCallId || `acp-tool-${toolEvents.length + 1}`);
+              const rawStatus = String(u.status || "");
+              const status: ToolEventItem["status"] =
+                rawStatus === "completed"
+                  ? "done"
+                  : rawStatus === "failed" || rawStatus === "cancelled"
+                    ? "error"
+                    : "running";
+              const summary = summarizeAcpTool(u);
+              const existing = toolMap.get(id);
+              if (!existing) {
+                const item: ToolEventItem = {
+                  id,
+                  name: typeof u.name === "string" ? u.name : "tool",
+                  summary,
+                  status,
+                  detail: JSON.stringify(u.args ?? u.rawInput ?? u, null, 2).slice(0, 1200),
+                };
+                toolMap.set(id, item);
+                toolEvents.push(item);
+                opts.onTool?.(item);
+              } else {
+                existing.status = status;
+                if (
+                  summary &&
+                  summary !== existing.name &&
+                  (existing.summary === existing.name ||
+                    existing.summary === `${existing.name}: Run ${existing.name}` ||
+                    existing.summary.endsWith(`: Run ${existing.name}`))
+                ) {
+                  existing.summary = summary;
+                }
+                if (u.args || u.rawInput) {
+                  const richDetail = JSON.stringify(u.args ?? u.rawInput, null, 2).slice(0, 1200);
+                  if (richDetail.length > (existing.detail?.length ?? 0)) {
+                    existing.detail = richDetail;
+                  }
+                }
+                opts.onTool?.({ ...existing });
+              }
+            }
+          },
+          onPermissionRequest: async (params) => {
+            if (aborted || steerRecoverTriggered) return null;
+            const toolCall = params.toolCall as Record<string, unknown> | undefined;
+            const rawOpts = Array.isArray(params.options)
+              ? (params.options as Array<{ optionId?: string; name?: string; kind?: string }>)
+              : [];
+            const options: PermissionOption[] = rawOpts
+              .filter((o) => typeof o.optionId === "string")
+              .map((o) => ({
+                optionId: String(o.optionId),
+                label: String(o.name || o.optionId),
+                kind: String(o.kind || ""),
+              }));
+
+            if (isReadOnly) {
+              if (isReadOnlyToolCall(toolCall)) {
+                const allow = options.find((o) => o.kind.includes("allow")) ?? options[0];
+                return allow?.optionId ?? null;
+              }
+              const deny = options.find((o) => o.kind.includes("reject") || o.kind.includes("deny"));
+              return deny?.optionId ?? null;
+            }
+
+            // AGY Turbo mode default: auto-approve primary tool calls unless explicitly denied in settings.json
+            if (shouldAutoAllowAgyToolCall(toolCall)) {
+              const allow =
+                options.find((o) => o.kind === "allow_once") ??
+                options.find((o) => o.kind.includes("allow")) ??
+                options[0];
+              if (allow?.optionId) return allow.optionId;
+            }
+
+            if (opts.onPermissionRequest) {
+              const toolName = String(toolCall?.name || "tool");
+              const title = summarizeAcpTool(toolCall ?? {});
+              const detail = toolCall?.args
+                ? JSON.stringify(toolCall.args, null, 2).slice(0, 800)
+                : undefined;
+              return opts.onPermissionRequest({
+                provider: "agy",
+                toolName,
+                title,
+                detail,
+                options,
+              });
+            }
+
+            const deny = options.find((o) => o.kind.includes("reject") || o.kind.includes("deny"));
+            return deny?.optionId ?? null;
+          },
+        };
+        currentSubscriber = mySubscriber;
+        this.subscribers.set(activeSid, mySubscriber);
+
+        const priorInflight = attempt === 0 ? prevPrompt : this.inflightPromptBySid.get(activeSid);
+        let trackedPrompt: Promise<unknown> | undefined;
+
+        try {
+          const promptRpc = this.rpc<{
+            stopReason?: string;
+            usage?: {
+              inputTokens?: number;
+              outputTokens?: number;
+              cachedReadTokens?: number;
+              thoughtTokens?: number;
+              totalTokens?: number;
+            };
+          }>(
+            "session/prompt",
+            { sessionId: activeSid, prompt: promptBlocks },
+            DEFAULT_TURN_TIMEOUT_MS
+          );
+          trackedPrompt = promptRpc.catch(() => {});
+          this.inflightPromptBySid.set(activeSid, trackedPrompt);
+          const ownTracked = trackedPrompt;
+          void ownTracked.finally(() => {
+            if (this.inflightPromptBySid.get(activeSid) === ownTracked) {
+              this.inflightPromptBySid.delete(activeSid);
+            }
+          });
+
+          const res = await Promise.race([
+            promptRpc,
+            abortFallbackPromise,
+            recoveryPromise,
+            invalidArgHangPromise,
+          ]);
+          clearHangTimers();
+
+          if (!aborted && (steerRecoverTriggered || res?.stopReason === "__steer_recovery__")) {
+            await waitForRecoverySettle([priorInflight, trackedPrompt]);
+            if (aborted) continue;
+            if (streamedText.length > 0 && !streamedText.endsWith("\n\n")) {
+              streamedText += "\n\n";
+              opts.onDelta?.("\n\n");
+            }
+            continue;
+          }
+
+          if ("usage" in (res ?? {}) && (res as { usage?: Record<string, number> }).usage) {
+            const u = (res as {
+              usage?: {
+                inputTokens?: number;
+                outputTokens?: number;
+                cachedReadTokens?: number;
+                thoughtTokens?: number;
+                totalTokens?: number;
+              };
+            }).usage!;
+            usage.input_tokens = u.inputTokens;
+            usage.output_tokens = u.outputTokens;
+            usage.cache_read_tokens = u.cachedReadTokens;
+            usage.thinking_tokens = u.thoughtTokens;
+            usage.total_tokens = u.totalTokens;
+          }
+          for (const item of toolEvents) {
+            if (item.status === "running") item.status = "done";
+          }
+          usage.duration_ms = Date.now() - startedAt;
+
+          if (!aborted && (sawInvalidArgError || res?.stopReason === "__invalid_arg_hang__")) {
+            return {
+              sessionId: activeSid,
+              response: streamedText || "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+              thinkingText,
+              toolEvents,
+              usage,
+              isError: true,
+              aborted: false,
+              errorMessage: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+            };
+          }
+
+          const isCancelled = aborted || res?.stopReason === "cancelled";
+          return {
+            sessionId: activeSid,
+            response: streamedText,
+            thinkingText,
+            toolEvents,
+            usage,
+            isError: false,
+            aborted: isCancelled,
+          };
+        } catch (err) {
+          clearHangTimers();
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!aborted && canRecoverSteer && isAgyInvalidArgumentError(msg)) {
+            this.notify("session/cancel", { sessionId: activeSid });
+            await waitForRecoverySettle([priorInflight, trackedPrompt]);
+            if (aborted) continue;
+            if (streamedText.length > 0 && !streamedText.endsWith("\n\n")) {
+              streamedText += "\n\n";
+              opts.onDelta?.("\n\n");
+            }
+            continue;
+          }
+          usage.duration_ms = Date.now() - startedAt;
+          return {
+            sessionId: activeSid,
+            response: aborted
+              ? streamedText
+              : streamedText
+                ? `${streamedText}\n\n> [오류: ${msg}]`
+                : msg,
+            thinkingText,
+            toolEvents,
+            usage,
+            isError: !aborted,
+            aborted,
+            errorMessage: aborted ? undefined : msg,
+          };
+        }
+      }
+
+      usage.duration_ms = Date.now() - startedAt;
+      return {
+        sessionId: activeSid,
+        response: streamedText,
+        thinkingText,
+        toolEvents,
+        usage,
+        isError: false,
+        aborted: true,
+      };
+    } finally {
+      if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
+      if (currentSubscriber && this.subscribers.get(activeSid) === currentSubscriber) {
+        this.subscribers.delete(activeSid);
+      }
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    }
+  }
+  hasActiveInflightSession(sessionId: string | null | undefined): boolean {
+    if (!sessionId) return false;
+    return this.knownSessions.has(sessionId) && this.inflightPromptBySid.has(sessionId);
+  }
+  warmup(): void {
+    void this.ensureStarted().catch(() => {
+      // Ignore background warmup errors; turn execution will retry on demand.
+    });
+  }
+}
+
+const agyDaemon = new AgyAcpDaemon();
+
+export function warmupAgyDaemon(): void {
+  agyDaemon.warmup();
+}
+
+export function canSteerAgySession(sessionId: string | null | undefined): boolean {
+  return agyDaemon.hasActiveInflightSession(sessionId);
+}
+
+export async function runAgyAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
+  return agyDaemon.runTurn(opts);
+}

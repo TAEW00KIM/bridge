@@ -1,0 +1,481 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MAC_GUI_BIN = path.join(__dirname, "mac-gui");
+
+const PORT = Number(process.env.BRIDGE_PORT || process.env.PORT || 4173);
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+interface McpContentBlock {
+  type: "text" | "image";
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
+
+async function runMacGui(args: string[]): Promise<Record<string, unknown>> {
+  if (!fs.existsSync(MAC_GUI_BIN)) {
+    throw new Error(`mac-gui 바이너리가 없습니다: ${MAC_GUI_BIN} (npm run build:server 필요)`);
+  }
+  const { stdout } = await execFileAsync(MAC_GUI_BIN, args, {
+    timeout: 15_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return JSON.parse(stdout.trim()) as Record<string, unknown>;
+}
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE_URL}${endpoint}`, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(String(data.error || `Bridge API error (${res.status})`));
+  }
+  return data as T;
+}
+
+const TOOLS = [
+  {
+    name: "bridge_list_projects",
+    description: "Bridge에 등록된 프로젝트 목록(이름, 경로, 그룹)을 조회합니다.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "bridge_list_sessions",
+    description: "Bridge의 작업 세션 목록(제목, 프로젝트, 실행 중 여부, 모델)을 조회합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "프로젝트 이름 필터(부분 일치, 선택)" },
+        includeArchived: { type: "boolean", description: "아카이브된 세션 포함 여부" },
+      },
+    },
+  },
+  {
+    name: "bridge_spawn_session",
+    description:
+      "지정한 프로젝트에 새 Bridge 작업 세션을 생성하고 백그라운드로 지시를 실행합니다. 큰 작업이나 병렬 작업을 Main에서 위임할 때 사용합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "대상 프로젝트 이름 (예: frontend, api-server, docs)" },
+        prompt: { type: "string", description: "새 세션에 전달할 작업 지시(목표, 허용 파일, 완료 기준 포함)" },
+        title: { type: "string", description: "세션 제목(생략 시 지시 앞부분)" },
+        mode: { type: "string", enum: ["single", "pair"], description: "단독 또는 페어 모드" },
+        provider: { type: "string", enum: ["claude", "agy", "codex"], description: "주 에이전트 선택" },
+        model: { type: "string", description: "모델 ID (예: opus, sonnet, gemini-4-neon-high, gpt-6.1-sol)" },
+        effort: { type: "string", enum: ["low", "medium", "high", "max"], description: "추론 강도" },
+        auto_verify: { type: "boolean", description: "페어 자동 검증 여부" },
+        use_worktree: { type: "boolean", description: "독립 git worktree 브랜치 격리 여부" },
+        parentThreadId: { type: "string", description: "상위 부모 세션 ID (생략 시 현재 실행 중인 세션 자동 연결)" },
+      },
+      required: ["project", "prompt"],
+    },
+  },
+  {
+    name: "bridge_get_session",
+    description: "특정 Bridge 세션의 실행 상태와 최근 턴 응답을 조회합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "세션 ID" },
+        lastTurns: { type: "number", description: "가져올 최근 턴 수 (기본 4)" },
+      },
+      required: ["threadId"],
+    },
+  },
+  {
+    name: "bridge_send_to_session",
+    description: "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "대상 세션 ID" },
+        prompt: { type: "string", description: "보낼 메시지" },
+      },
+      required: ["threadId", "prompt"],
+    },
+  },
+  {
+    name: "computer_windows",
+    description: "맥 화면 크기, 현재 활성 앱, 열려 있는 창 목록과 좌표, 손쉬운 사용/화면 기록 권한 상태를 조회합니다.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "computer_screenshot",
+    description: "현재 맥 전체 화면을 캡처해 이미지와 논리 좌표 크기를 반환합니다. 클릭 전 화면 확인에 사용합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxWidth: { type: "number", description: "이미지 최대 가로 픽셀 (기본 1280)" },
+      },
+    },
+  },
+  {
+    name: "computer_click",
+    description: "맥 화면의 논리 좌표 (x, y)를 클릭(left, right, double)합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number", description: "논리 X 좌표" },
+        y: { type: "number", description: "논리 Y 좌표" },
+        button: { type: "string", enum: ["left", "right", "double"], description: "클릭 종류 (기본 left)" },
+      },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "computer_scroll",
+    description: "맥 화면의 (x, y) 위치에서 위(+)/아래(-)로 스크롤합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number", description: "논리 X 좌표" },
+        y: { type: "number", description: "논리 Y 좌표" },
+        deltaY: { type: "number", description: "스크롤 줄 수 (음수=아래, 양수=위)" },
+      },
+      required: ["x", "y", "deltaY"],
+    },
+  },
+  {
+    name: "computer_type",
+    description: "현재 포커스된 맥 입력창에 텍스트를 입력합니다(한글과 영문 모두 지원).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "입력할 텍스트" },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "computer_key",
+    description: "키 또는 단축키 조합을 누릅니다(예: enter, escape, tab, cmd+c, cmd+v, cmd+l, cmd+shift+p).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        combo: { type: "string", description: "키 조합 (예: enter, cmd+k)" },
+      },
+      required: ["combo"],
+    },
+  },
+  {
+    name: "computer_activate_app",
+    description: "지정한 맥 앱을 앞으로 가져옵니다(예: Safari, Finder, Terminal, Notes).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", description: "앱 이름" },
+      },
+      required: ["app"],
+    },
+  },
+];
+
+async function callTool(name: string, args: Record<string, unknown>) {
+  if (name === "bridge_list_projects") {
+    const { projects } = await bridgeApi<{
+      projects: Array<{ id: string; name: string; cwd: string; group_name: string }>;
+    }>("/api/projects");
+    return projects.map((p) => ({ id: p.id, name: p.name, group: p.group_name, cwd: p.cwd }));
+  }
+
+  if (name === "bridge_list_sessions") {
+    const [{ projects }, { threads }] = await Promise.all([
+      bridgeApi<{ projects: Array<{ id: string; name: string; group_name: string }> }>("/api/projects"),
+      bridgeApi<{
+        threads: Array<{
+          id: string;
+          project_id: string;
+          title: string;
+          mode: string;
+          primary_provider: string;
+          primary_model: string;
+          running?: boolean;
+          pinned?: number;
+          archived?: number;
+          updated_at: string;
+        }>;
+      }>("/api/threads"),
+    ]);
+    const projMap = new Map(projects.map((p) => [p.id, p]));
+    const filterProj = typeof args.project === "string" ? args.project.trim().toLowerCase() : "";
+    const includeArchived = Boolean(args.includeArchived);
+    return threads
+      .filter((t) => includeArchived || !t.archived)
+      .map((t) => ({
+        threadId: t.id,
+        title: t.title,
+        project: projMap.get(t.project_id)?.name || "",
+        group: projMap.get(t.project_id)?.group_name || "",
+        mode: t.mode,
+        provider: t.primary_provider,
+        model: t.primary_model,
+        running: Boolean(t.running),
+        pinned: Boolean(t.pinned),
+        updated_at: t.updated_at,
+      }))
+      .filter((t) => !filterProj || t.project.toLowerCase().includes(filterProj));
+  }
+
+  if (name === "bridge_spawn_session") {
+    const projQuery = String(args.project || "").trim().toLowerCase();
+    const prompt = String(args.prompt || "").trim();
+    if (!projQuery || !prompt) throw new Error("project와 prompt가 필요합니다.");
+    const { projects } = await bridgeApi<{
+      projects: Array<{
+        id: string;
+        name: string;
+        cwd: string;
+        default_mode: string;
+        default_provider: string;
+      }>;
+    }>("/api/projects");
+    const target =
+      projects.find((p) => p.name.toLowerCase() === projQuery) ||
+      projects.find((p) => p.name.toLowerCase().includes(projQuery)) ||
+      projects.find((p) => p.cwd.toLowerCase().includes(projQuery));
+    if (!target) {
+      throw new Error(
+        `프로젝트를 찾지 못했습니다: "${args.project}". 등록된 프로젝트: ${projects.map((p) => p.name).join(", ")}`
+      );
+    }
+
+    let parentThreadId =
+      typeof args.parentThreadId === "string" && args.parentThreadId.trim()
+        ? args.parentThreadId.trim()
+        : undefined;
+    if (!parentThreadId) {
+      try {
+        const [{ activeThreadIds = [] }, { threads: allThreads = [] }] = await Promise.all([
+          bridgeApi<{ activeThreadIds?: string[] }>("/api/health"),
+          bridgeApi<{ threads?: Array<{ id: string; project_id: string; parent_thread_id?: string | null }> }>(
+            "/api/threads"
+          ),
+        ]);
+        const activeSet = new Set(activeThreadIds);
+        const sameProjActive = allThreads.filter(
+          (t) => activeSet.has(t.id) && t.project_id === target.id && !t.parent_thread_id
+        );
+        if (sameProjActive.length > 0) {
+          parentThreadId = sameProjActive[0].id;
+        } else {
+          const sameProjAnyActive = allThreads.filter((t) => activeSet.has(t.id) && t.project_id === target.id);
+          if (sameProjAnyActive.length > 0) {
+            parentThreadId = sameProjAnyActive[0].parent_thread_id || sameProjAnyActive[0].id;
+          } else if (activeThreadIds.length === 1) {
+            parentThreadId = activeThreadIds[0];
+          }
+        }
+      } catch {
+        // ignore auto parent inference failure
+      }
+    }
+
+    const { thread } = await bridgeApi<{ thread: { id: string; title: string; mode: string; auto_verify: number } }>(
+      "/api/threads",
+      "POST",
+      {
+        project_id: target.id,
+        title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : prompt.slice(0, 38),
+        mode: args.mode || target.default_mode,
+        primary_provider: args.provider || target.default_provider,
+        primary_model: typeof args.model === "string" ? args.model : undefined,
+        primary_effort: typeof args.effort === "string" ? args.effort : "high",
+        auto_verify: typeof args.auto_verify === "boolean" ? args.auto_verify : target.default_mode === "pair",
+        parent_thread_id: parentThreadId,
+        use_worktree: Boolean(args.use_worktree),
+      }
+    );
+
+    await bridgeApi(`/api/threads/${thread.id}/messages`, "POST", {
+      prompt,
+      target: "primary",
+      autoVerify: thread.mode === "pair" && Boolean(thread.auto_verify),
+    });
+
+    return {
+      ok: true,
+      threadId: thread.id,
+      title: thread.title,
+      project: target.name,
+      status: "started",
+    };
+  }
+
+  if (name === "bridge_get_session") {
+    const threadId = String(args.threadId || "").trim();
+    const lastTurns = Math.min(Math.max(Number(args.lastTurns || 4), 1), 20);
+    const detail = await bridgeApi<{
+      thread: { id: string; title: string; running?: boolean; primary_provider: string; primary_model: string };
+      project: { name: string; cwd: string };
+      turns: Array<{ id: string; role: string; provider: string | null; status: string; prompt: string; response: string; created_at: string }>;
+    }>(`/api/threads/${threadId}`);
+    return {
+      threadId: detail.thread.id,
+      title: detail.thread.title,
+      project: detail.project.name,
+      running: Boolean(detail.thread.running),
+      provider: detail.thread.primary_provider,
+      model: detail.thread.primary_model,
+      turns: detail.turns.slice(-lastTurns).map((t) => ({
+        role: t.role,
+        provider: t.provider,
+        status: t.status,
+        text: (t.role === "user" ? t.prompt : t.response).slice(0, 4000),
+        created_at: t.created_at,
+      })),
+    };
+  }
+
+  if (name === "bridge_send_to_session") {
+    const threadId = String(args.threadId || "").trim();
+    const prompt = String(args.prompt || "").trim();
+    if (!threadId || !prompt) throw new Error("threadId와 prompt가 필요합니다.");
+    await bridgeApi(`/api/threads/${threadId}/messages`, "POST", {
+      prompt,
+      target: "primary",
+    });
+    return { ok: true, threadId, status: "sent" };
+  }
+
+  if (name === "computer_windows") {
+    return runMacGui(["windows"]);
+  }
+
+  if (name === "computer_screenshot") {
+    const maxW = Math.min(Math.max(Number(args.maxWidth || 1280), 640), 1920);
+    const outPath = path.join(os.tmpdir(), `bridge-screen-${Date.now()}.jpg`);
+    const meta = await runMacGui(["screenshot", outPath, String(maxW)]);
+    const data = fs.readFileSync(outPath).toString("base64");
+    const blocks: McpContentBlock[] = [
+      { type: "image", data, mimeType: "image/jpeg" },
+      { type: "text", text: JSON.stringify(meta, null, 2) },
+    ];
+    return { __mcpBlocks: blocks };
+  }
+
+  if (name === "computer_click") {
+    const x = Number(args.x);
+    const y = Number(args.y);
+    const button = typeof args.button === "string" ? args.button : "left";
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("유효한 x, y 좌표가 필요합니다.");
+    return runMacGui(["click", String(x), String(y), button]);
+  }
+
+  if (name === "computer_scroll") {
+    const x = Number(args.x);
+    const y = Number(args.y);
+    const deltaY = Math.round(Number(args.deltaY || -5));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("유효한 x, y 좌표가 필요합니다.");
+    return runMacGui(["scroll", String(x), String(y), String(deltaY)]);
+  }
+
+  if (name === "computer_type") {
+    const text = String(args.text ?? "");
+    if (!text) throw new Error("text가 필요합니다.");
+    return runMacGui(["type", text]);
+  }
+
+  if (name === "computer_key") {
+    const combo = String(args.combo || "").trim();
+    if (!combo) throw new Error("combo가 필요합니다.");
+    return runMacGui(["key", combo]);
+  }
+
+  if (name === "computer_activate_app") {
+    const app = String(args.app || "").trim();
+    if (!app) throw new Error("app 이름이 필요합니다.");
+    return runMacGui(["activate", app]);
+  }
+
+  throw new Error(`알 수 없는 도구: ${name}`);
+}
+
+function send(obj: Record<string, unknown>) {
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req: JsonRpcRequest;
+  try {
+    req = JSON.parse(trimmed) as JsonRpcRequest;
+  } catch {
+    return;
+  }
+  const id = req.id;
+  const method = req.method || "";
+
+  if (method === "notifications/initialized" || id === undefined || id === null) {
+    return;
+  }
+
+  try {
+    if (method === "initialize") {
+      send({
+        id,
+        result: {
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "bridge", version: "0.1.0" },
+        },
+      });
+      return;
+    }
+
+    if (method === "tools/list") {
+      send({ id, result: { tools: TOOLS } });
+      return;
+    }
+
+    if (method === "tools/call") {
+      const params = req.params as { name?: string; arguments?: Record<string, unknown> } | undefined;
+      const out = await callTool(String(params?.name || ""), params?.arguments ?? {});
+      const maybeBlocks =
+        out && typeof out === "object" && "__mcpBlocks" in out
+          ? (out as { __mcpBlocks: McpContentBlock[] }).__mcpBlocks
+          : null;
+      send({
+        id,
+        result: {
+          content: maybeBlocks ?? [{ type: "text", text: JSON.stringify(out, null, 2) }],
+        },
+      });
+      return;
+    }
+
+    send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
+  } catch (err) {
+    if (method === "tools/call") {
+      send({
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+        },
+      });
+    } else {
+      send({ id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } });
+    }
+  }
+});

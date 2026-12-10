@@ -1,0 +1,375 @@
+import type {
+  BoardItem,
+  ClaudeCodeImportPreview,
+  ClaudePermMode,
+  DirectoryListing,
+  EffortLevel,
+  GitSnapshot,
+  HandoffRecord,
+  HealthInfo,
+  LocalClaudeSessionSummary,
+  ProjectEnvReport,
+  ProjectGroup,
+  ProjectRecord,
+  ProjectWorkspaceDetails,
+  Provider,
+  ProviderInfo,
+  ScheduleRecord,
+  ThreadArtifactItem,
+  ThreadContextReport,
+  ThreadMode,
+  ThreadRecord,
+  TurnRecord,
+  UploadedAttachment,
+  UsageReport,
+} from "./types";
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `요청 실패 (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () => req<HealthInfo>("/api/health"),
+
+  getUsage: () => req<UsageReport>("/api/usage"),
+
+  listProviders: (refresh = false) =>
+    req<{ providers: ProviderInfo[] }>(refresh ? "/api/providers?refresh=1" : "/api/providers"),
+
+  listSkills: () =>
+    req<{ skills: Array<{ name: string; description: string; providers: Array<"claude" | "agy"> }> }>("/api/skills"),
+
+  listDirs: (dir?: string) =>
+    req<DirectoryListing>(dir ? `/api/fs/list?dir=${encodeURIComponent(dir)}` : "/api/fs/list"),
+
+  listProjects: () => req<{ projects: ProjectRecord[] }>("/api/projects"),
+
+  createProject: (body: {
+    name?: string;
+    cwd: string;
+    group_name?: ProjectGroup;
+    default_mode?: ThreadMode;
+    default_provider?: Provider;
+  }) =>
+    req<{ project: ProjectRecord }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateProject: (
+    id: string,
+    body: Partial<{ name: string; group_name: ProjectGroup; extra_dirs: string[]; instructions: string }>
+  ) =>
+    req<{ project: ProjectRecord }>(`/api/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  getProjectWorkspace: (projectId: string) =>
+    req<{ workspace: ProjectWorkspaceDetails }>(`/api/projects/${projectId}/workspace`),
+
+  saveProjectClaudeMd: (projectId: string, content: string) =>
+    req<{ ok: boolean; path: string; bytes: number }>(`/api/projects/${projectId}/claude-md`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+
+  saveProjectMemory: (projectId: string, name: string, content: string) =>
+    req<{ ok: boolean; name: string; path: string }>(`/api/projects/${projectId}/memory`, {
+      method: "PUT",
+      body: JSON.stringify({ name, content }),
+    }),
+
+  previewClaudeCodeImport: () =>
+    req<{ preview: ClaudeCodeImportPreview }>("/api/import/claude-code"),
+
+  runClaudeCodeImport: (body?: {
+    importPresets?: boolean;
+    importExtraFolders?: boolean;
+    importSchedules?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      importedProjects: string[];
+      updatedExtras: string[];
+      importedSchedules: string[];
+    }>("/api/import/claude-code", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+
+  deleteProject: (id: string) => req<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
+
+  reorder: (body: { projects?: string[]; threads?: string[] }) =>
+    req<{ ok: boolean }>("/api/reorder", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getGit: (projectId: string, threadId?: string) =>
+    req<GitSnapshot>(
+      threadId
+        ? `/api/projects/${projectId}/git?threadId=${encodeURIComponent(threadId)}`
+        : `/api/projects/${projectId}/git`
+    ),
+
+  getEnv: (projectId: string) => req<ProjectEnvReport>(`/api/projects/${projectId}/env`),
+
+  listProjectFiles: (projectId: string, q: string, threadId?: string) => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (threadId) params.set("threadId", threadId);
+    return req<{ files: string[] }>(`/api/projects/${projectId}/files?${params.toString()}`);
+  },
+
+  uploadFile: (name: string, dataBase64: string) =>
+    req<UploadedAttachment>("/api/uploads", {
+      method: "POST",
+      body: JSON.stringify({ name, dataBase64 }),
+    }),
+
+  listClaudeSessions: (projectId: string) =>
+    req<{ sessions: LocalClaudeSessionSummary[] }>(`/api/projects/${projectId}/claude-sessions`),
+
+  listThreads: (projectId?: string) =>
+    req<{ threads: ThreadRecord[] }>(
+      projectId ? `/api/threads?projectId=${encodeURIComponent(projectId)}` : "/api/threads"
+    ),
+
+  getThreadContext: (id: string) => req<{ context: ThreadContextReport }>(`/api/threads/${id}/context`),
+
+  getThreadArtifacts: (id: string) => req<{ artifacts: ThreadArtifactItem[] }>(`/api/threads/${id}/artifacts`),
+
+  autoTitleThread: (id: string) =>
+    req<{ thread: ThreadRecord; title: string }>(`/api/threads/${id}/auto-title`, { method: "POST" }),
+
+  createThread: (body: {
+    project_id: string;
+    title?: string;
+    mode?: ThreadMode;
+    primary_provider?: Provider;
+    primary_model?: string;
+    primary_effort?: EffortLevel;
+    verifier_provider?: Provider;
+    verifier_model?: string;
+    verifier_effort?: EffortLevel;
+    auto_verify?: boolean;
+    allow_tests?: boolean;
+    claude_perm_mode?: ClaudePermMode;
+    pinned?: boolean;
+    use_worktree?: boolean;
+  }) =>
+    req<{ thread: ThreadRecord }>("/api/threads", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getThreadDetail: (id: string) =>
+    req<{
+      thread: ThreadRecord;
+      project: ProjectRecord;
+      turns: TurnRecord[];
+      handoffs: HandoffRecord[];
+    }>(`/api/threads/${id}`),
+
+  updateThread: (
+    id: string,
+    body: Partial<{
+      title: string;
+      mode: ThreadMode;
+      primary_provider: Provider;
+      primary_model: string;
+      primary_effort: EffortLevel;
+      verifier_provider: Provider;
+      verifier_model: string;
+      verifier_effort: EffortLevel;
+      auto_verify: boolean;
+      allow_tests: boolean;
+      claude_perm_mode: ClaudePermMode;
+      pinned: boolean;
+      archived: boolean;
+    }>
+  ) =>
+    req<{ thread: ThreadRecord }>(`/api/threads/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  deleteThread: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}`, { method: "DELETE" }),
+
+  sendMessage: (
+    threadId: string,
+    body: {
+      prompt: string;
+      target?: "primary" | "verifier";
+      autoVerify?: boolean;
+      maxRounds?: number;
+      attachments?: string[];
+      steer?: boolean;
+      interrupt?: boolean;
+    }
+  ) =>
+    req<{ accepted: boolean; steered?: boolean; interrupted?: boolean }>(`/api/threads/${threadId}/messages`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  rewindThread: (threadId: string, turnId: string) =>
+    req<{
+      ok: boolean;
+      thread: ThreadRecord;
+      turns: TurnRecord[];
+      handoffs: HandoffRecord[];
+      restoredPrompt: string;
+      removedCount: number;
+      undoToken: string;
+    }>(`/api/threads/${threadId}/rewind`, {
+      method: "POST",
+      body: JSON.stringify({ turnId }),
+    }),
+
+  undoRewindThread: (threadId: string, undoToken: string) =>
+    req<{
+      ok: boolean;
+      thread: ThreadRecord;
+      turns: TurnRecord[];
+      handoffs: HandoffRecord[];
+    }>(`/api/threads/${threadId}/rewind/undo`, {
+      method: "POST",
+      body: JSON.stringify({ undoToken }),
+    }),
+
+  handoff: (
+    threadId: string,
+    body: { fromTurnId: string; target: "primary" | "verifier"; note?: string }
+  ) =>
+    req<{ accepted: boolean }>(`/api/threads/${threadId}/handoff`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  retryTurn: (threadId: string, turnId: string) =>
+    req<{ accepted: boolean }>(`/api/threads/${threadId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ turnId }),
+    }),
+
+  abort: (threadId: string) =>
+    req<{ stopped: boolean }>(`/api/threads/${threadId}/abort`, { method: "POST" }),
+
+  resolvePermission: (threadId: string, requestId: string, optionId: string | null) =>
+    req<{ ok: boolean }>(`/api/threads/${threadId}/permissions/${requestId}`, {
+      method: "POST",
+      body: JSON.stringify({ optionId }),
+    }),
+
+  resetSession: (threadId: string, role: "primary" | "verifier" | "both") =>
+    req<{ thread: ThreadRecord; clearTurn?: TurnRecord }>(`/api/threads/${threadId}/reset-session`, {
+      method: "POST",
+      body: JSON.stringify({ role }),
+    }),
+
+  compactSession: (threadId: string, body?: { role?: "primary" | "verifier"; focus?: string }) =>
+    req<{ ok: boolean; provider: Provider; message: string }>(`/api/threads/${threadId}/compact`, {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+
+  getBoard: () => req<{ items: BoardItem[]; schedules: ScheduleRecord[] }>("/api/board"),
+
+  getProjectFile: (projectId: string, filePath: string) =>
+    req<{
+      path: string;
+      absPath?: string;
+      size?: number;
+      kind?: "markdown" | "image" | "pdf" | "html" | "code" | "text" | "binary";
+      truncated?: boolean;
+      redacted?: boolean;
+      content: string;
+      rawUrl?: string;
+    }>(`/api/projects/${projectId}/file?path=${encodeURIComponent(filePath)}`),
+
+  readLocalFile: (absPath: string) =>
+    req<{
+      path: string;
+      absPath?: string;
+      size?: number;
+      kind?: "markdown" | "image" | "pdf" | "html" | "code" | "text" | "binary";
+      truncated?: boolean;
+      redacted?: boolean;
+      content: string;
+      rawUrl?: string;
+    }>(`/api/files/read?path=${encodeURIComponent(absPath)}`),
+
+  createTerminal: (body: {
+    cwd?: string;
+    projectId?: string;
+    threadId?: string;
+    cols?: number;
+    rows?: number;
+    forceNew?: boolean;
+  }) =>
+    req<{ session: { id: string; cwd: string; alive: boolean; createdAt: string; lastActiveAt: number } }>(
+      "/api/terminals",
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+
+  sendTerminalInput: (id: string, data: string) =>
+    req<{ ok: boolean }>(`/api/terminals/${id}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    }),
+
+  resizeTerminal: (id: string, cols: number, rows: number) =>
+    req<{ ok: boolean }>(`/api/terminals/${id}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    }),
+
+  deleteTerminal: (id: string) => req<{ ok: boolean }>(`/api/terminals/${id}`, { method: "DELETE" }),
+
+  createSchedule: (body: {
+    name: string;
+    project_id: string;
+    prompt: string;
+    interval_minutes?: number;
+    daily_time?: string | null;
+  }) =>
+    req<{ schedule: ScheduleRecord }>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  updateSchedule: (
+    id: string,
+    body: Partial<{ name: string; prompt: string; interval_minutes: number; daily_time: string | null; enabled: boolean }>
+  ) =>
+    req<{ schedule: ScheduleRecord }>(`/api/schedules/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  deleteSchedule: (id: string) => req<{ ok: boolean }>(`/api/schedules/${id}`, { method: "DELETE" }),
+
+  runScheduleNow: (id: string) =>
+    req<{ ok?: boolean; skipped?: boolean; threadId?: string }>(`/api/schedules/${id}/run`, {
+      method: "POST",
+    }),
+
+  forkClaude: (threadId: string, role: "primary" | "verifier", sourceSessionId: string) =>
+    req<{ ok: boolean }>(`/api/threads/${threadId}/fork-claude`, {
+      method: "POST",
+      body: JSON.stringify({ role, sourceSessionId }),
+    }),
+};

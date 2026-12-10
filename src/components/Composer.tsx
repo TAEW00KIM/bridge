@@ -1,0 +1,1570 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Paperclip,
+  Plus,
+  ShieldCheck,
+  Square,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import type {
+  EffortLevel,
+  ModelOption,
+  PermissionRequestItem,
+  Provider,
+  ProviderInfo,
+  ThreadMode,
+  ThreadRecord,
+  UploadedAttachment,
+} from "../types";
+
+export interface AgentBandItem {
+  id: string;
+  label: string;
+  startedAt: number;
+  finishedAt?: number;
+  status: "running" | "done" | "error" | "waiting";
+  threadId?: string;
+}
+
+export type SlashAction =
+  | { type: "go"; query: string }
+  | { type: "compact"; focus: string }
+  | { type: "clear" }
+  | { type: "model"; query: string }
+  | { type: "effort"; level: string }
+  | { type: "group"; group: string }
+  | { type: "usage" }
+  | { type: "status" }
+  | { type: "verify" }
+  | { type: "stop" }
+  | { type: "drawer"; tab: "files" | "browser" | "terminal" | "diff" | "env" | "session" }
+  | { type: "split" }
+  | { type: "new"; title: string }
+  | { type: "spawn"; projectQuery: string; prompt: string }
+  | { type: "archive" }
+  | { type: "export" }
+  | { type: "find" }
+  | { type: "rename"; title: string }
+  | { type: "pin" }
+  | { type: "help" };
+
+interface ComposerProps {
+  thread: ThreadRecord;
+  projectId: string;
+  providers: ProviderInfo[];
+  running: boolean;
+  runStage: string;
+  agentBandItems: AgentBandItem[];
+  pendingPermissions: PermissionRequestItem[];
+  concurrentRuns: number;
+  idleNudge: { show: boolean; contextTokens: number; idleMinutes: number };
+  onSend: (
+    prompt: string,
+    target: "primary" | "verifier",
+    attachments: string[],
+    opts?: { steer?: boolean; interrupt?: boolean }
+  ) => Promise<boolean> | void;
+  prefillRequest?: { text: string; nonce: number } | null;
+  onAbort: () => void;
+  onResolvePermission: (requestId: string, optionId: string | null) => void;
+  onSlashAction: (action: SlashAction) => void;
+  onSelectThread?: (threadId: string) => void;
+  onStartFreshSession?: () => void;
+  onUpdateThread: (patch: {
+    mode?: ThreadMode;
+    primary_provider?: Provider;
+    primary_model?: string;
+    primary_effort?: EffortLevel;
+    verifier_provider?: Provider;
+    verifier_model?: string;
+    verifier_effort?: EffortLevel;
+    auto_verify?: boolean;
+    allow_tests?: boolean;
+  }) => void;
+}
+
+const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string }> = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Med" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
+];
+
+const SLASH_COMMANDS: Array<{ cmd: string; desc: string; insert: string }> = [
+  { cmd: "/go", desc: "세션 바로 이동 (초성 검색, 실행 중 즉시 동작)", insert: "/go " },
+  { cmd: "/handoff", desc: "세션 클리어 전 메모리 정리 및 검색 서버 반영 (스킬)", insert: "/handoff" },
+  { cmd: "/compact", desc: "현재 세션 문맥 압축 (Claude / AGY 지원)", insert: "/compact" },
+  { cmd: "/clear", desc: "현재 세션 문맥 초기화 (새 대화 ID로 시작)", insert: "/clear" },
+  { cmd: "/model", desc: "모델 변경 (예: /model opus, neon, sonnet, codex)", insert: "/model " },
+  { cmd: "/effort", desc: "추론 강도 변경 (low, medium, high, max)", insert: "/effort " },
+  { cmd: "/group", desc: "현재 프로젝트 그룹 변경 (Main, 회사, 개발, 학교, 생활)", insert: "/group " },
+  { cmd: "/usage", desc: "현재 세션 토큰과 Gemini/AGY 잔여 한도 조회", insert: "/usage" },
+  { cmd: "/status", desc: "현재 세션 설정, 모델, ID, 브랜치 확인", insert: "/status" },
+  { cmd: "/verify", desc: "마지막 주 에이전트 응답을 검증기에 수동 보내기", insert: "/verify" },
+  { cmd: "/stop", desc: "실행 중인 작업 즉시 중단", insert: "/stop" },
+  { cmd: "/files", desc: "우측 문서 미리보기 패널 열기", insert: "/files" },
+  { cmd: "/browser", desc: "우측 브라우저 패널 열기", insert: "/browser" },
+  { cmd: "/terminal", desc: "우측 터미널 패널 열기", insert: "/terminal" },
+  { cmd: "/diff", desc: "우측 Diff 패널 열기", insert: "/diff" },
+  { cmd: "/env", desc: "우측 환경(MCP, 규칙) 패널 열기", insert: "/env" },
+  { cmd: "/session", desc: "우측 세션 관리 및 포크 패널 열기", insert: "/session" },
+  { cmd: "/fork", desc: "기존 Claude.app 세션 복제 패널 열기", insert: "/fork" },
+  { cmd: "/split", desc: "통합 보기와 분할 보기 전환", insert: "/split" },
+  { cmd: "/new", desc: "현재 프로젝트에 새 세션 만들기", insert: "/new" },
+  { cmd: "/spawn", desc: "다른 프로젝트에 작업 세션 실행 (예: /spawn frontend 지시)", insert: "/spawn " },
+  { cmd: "/archive", desc: "현재 세션 아카이브", insert: "/archive" },
+  { cmd: "/find", desc: "현재 대화 내 텍스트 검색 (Cmd+F)", insert: "/find" },
+  { cmd: "/export", desc: "현재 대화를 Markdown 파일로 내보내기", insert: "/export" },
+  { cmd: "/rename", desc: "현재 세션 이름 변경 (예: /rename 새 이름)", insert: "/rename " },
+  { cmd: "/pin", desc: "현재 세션 상단 고정 토글", insert: "/pin" },
+  { cmd: "/help", desc: "사용 가능한 기본 명령어 보기", insert: "/help" },
+];
+
+function shortProvider(p: Provider): string {
+  return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
+}
+
+function formatEffortShort(e?: EffortLevel): string {
+  if (!e) return "High";
+  if (e === "low") return "Low";
+  if (e === "medium") return "Medium";
+  if (e === "max") return "Max";
+  return "High";
+}
+
+function splitModelLabel(label: string): { main: string; tier: string } {
+  const m = label.match(/^(.+?)\s*\(([^)]+)\)$/);
+  if (m) return { main: m[1].trim(), tier: m[2].trim() };
+  return { main: label, tier: "" };
+}
+
+function pickCompactModels(providerId: Provider, models: ModelOption[], showAll: boolean): ModelOption[] {
+  if (showAll || providerId !== "agy" || models.length <= 6) return models;
+  const preferred = [
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-pro-orchestrator-neon",
+  ];
+  const picked = preferred
+    .map((id) => models.find((m) => m.id === id))
+    .filter((m): m is ModelOption => Boolean(m));
+  return picked.length >= 4 ? picked : models.slice(0, 6);
+}
+
+function supportsEffort(provider: Provider): boolean {
+  return provider === "claude" || provider === "codex";
+}
+
+function formatElapsed(startedAt: number, now: number, finishedAt?: number): string {
+  const sec = Math.max(0, Math.floor(((finishedAt ?? now) - startedAt) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatIdleMinutes(mins: number): string {
+  if (mins < 60) return `${mins}분`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("파일을 읽지 못했습니다."));
+    reader.readAsDataURL(file);
+  });
+}
+
+const DRAFT_STORAGE_KEY = "bridge-drafts-v1";
+
+function loadDraft(threadId: string): string {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return "";
+    const map = JSON.parse(raw) as Record<string, string>;
+    return typeof map[threadId] === "string" ? map[threadId] : "";
+  } catch {
+    return "";
+  }
+}
+
+function saveDraft(threadId: string, val: string) {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+    const map: Record<string, string> = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    if (val) map[threadId] = val;
+    else delete map[threadId];
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function Composer({
+  thread,
+  projectId,
+  providers,
+  running,
+  runStage,
+  agentBandItems,
+  pendingPermissions,
+  concurrentRuns,
+  idleNudge,
+  onSend,
+  prefillRequest,
+  onAbort,
+  onResolvePermission,
+  onSlashAction,
+  onSelectThread,
+  onStartFreshSession,
+  onUpdateThread,
+}: ComposerProps) {
+  const [text, setText] = useState(() => loadDraft(thread.id));
+  const [busySendMode, setBusySendMode] = useState<"steer" | "queue" | "interrupt">(() => {
+    const saved = localStorage.getItem("bridge-busy-send-mode");
+    if (saved === "steer" || saved === "queue" || saved === "interrupt") return saved;
+    return "steer";
+  });
+  const [queuedItems, setQueuedItems] = useState<Array<{ id: string; prompt: string; target: "primary" | "verifier"; attachments: string[] }>>([]);
+  const [target, setTarget] = useState<"primary" | "verifier">("primary");
+  const [openPop, setOpenPop] = useState<"model" | "verify" | null>(null);
+  const [browseProvider, setBrowseProvider] = useState<Provider>(thread.primary_provider);
+  const [showAllModels, setShowAllModels] = useState(false);
+
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadErr, setUploadErr] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionStart, setMentionStart] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionIdx, setMentionIdx] = useState(0);
+
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [installedSkills, setInstalledSkills] = useState<
+    Array<{ name: string; description: string; providers: Array<"claude" | "agy"> }>
+  >([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [dismissedNudgeId, setDismissedNudgeId] = useState<string | null>(null);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const prevRunningRef = useRef(running);
+  const suppressNextAutoDispatchRef = useRef(false);
+  const lastPrefillNonceRef = useRef<number | null>(null);
+
+  const selectBusySendMode = (next: "steer" | "queue" | "interrupt") => {
+    setBusySendMode(next);
+    try {
+      localStorage.setItem("bridge-busy-send-mode", next);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!prefillRequest || lastPrefillNonceRef.current === prefillRequest.nonce) return;
+    lastPrefillNonceRef.current = prefillRequest.nonce;
+    setText(prefillRequest.text);
+    saveDraft(thread.id, prefillRequest.text);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = "26px";
+      el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+      el.focus({ preventScroll: true });
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+  }, [prefillRequest, thread.id]);
+
+  // Load saved draft; auto-focus input on desktop, dismiss keyboard on mobile when switching threads
+  useEffect(() => {
+    suppressNextAutoDispatchRef.current = false;
+    const draft = loadDraft(thread.id);
+    setText(draft);
+    setQueuedItems([]);
+    setAttachments([]);
+    setMentionQuery(null);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "26px";
+      if (draft) {
+        textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 170)}px`;
+      }
+    }
+    const isMobile =
+      window.innerWidth <= 768 || window.matchMedia("(pointer: coarse)").matches;
+    if (isMobile) {
+      textareaRef.current?.blur();
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && activeEl !== document.body) {
+        activeEl.blur();
+      }
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.classList.contains("thread-rename-input") ||
+          activeEl.classList.contains("topbar-title-input"))
+      ) {
+        return;
+      }
+      el.focus({ preventScroll: true });
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [thread.id]);
+
+  // Auto-dispatch next queued follow-up prompt when turn completes normally (skip right after user abort)
+  useEffect(() => {
+    if (!prevRunningRef.current && running) {
+      suppressNextAutoDispatchRef.current = false;
+    } else if (prevRunningRef.current && !running) {
+      if (suppressNextAutoDispatchRef.current) {
+        suppressNextAutoDispatchRef.current = false;
+      } else if (queuedItems.length > 0) {
+        const [next, ...rest] = queuedItems;
+        setQueuedItems(rest);
+        onSend(next.prompt, next.target, next.attachments);
+      }
+    }
+    prevRunningRef.current = running;
+  }, [running, queuedItems, onSend]);
+
+  useEffect(() => {
+    setBrowseProvider(thread.primary_provider);
+  }, [thread.primary_provider]);
+
+  useEffect(() => {
+    if (agentBandItems.length === 0) return;
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [agentBandItems.length]);
+
+  useEffect(() => {
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpenPop(null);
+      }
+    };
+    document.addEventListener("pointerdown", onDocPointerDown);
+    return () => document.removeEventListener("pointerdown", onDocPointerDown);
+  }, []);
+
+  // @ file mention lookup
+  useEffect(() => {
+    if (mentionQuery === null) {
+      setMentionFiles([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .listProjectFiles(projectId, mentionQuery, thread.id)
+        .then((res) => {
+          if (!cancelled) {
+            setMentionFiles(res.files.slice(0, 12));
+            setMentionIdx(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setMentionFiles([]);
+        });
+    }, 90);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mentionQuery, projectId, thread.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listSkills()
+      .then((res) => {
+        if (!cancelled) setInstalledSkills(res.skills);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Slash command menu detection (only when starting with / and no space yet)
+  const slashMatches = (() => {
+    if (!text.startsWith("/") || text.includes(" ") || text.includes("\n")) return [];
+    const q = text.toLowerCase();
+    const qBody = q.slice(1);
+    const builtInCmds = new Set(SLASH_COMMANDS.map((s) => s.cmd.toLowerCase()));
+    const skillCmds = installedSkills
+      .filter((sk) => {
+        if (builtInCmds.has(`/${sk.name.toLowerCase()}`)) return false;
+        if (thread.primary_provider === "claude" || thread.primary_provider === "agy") {
+          return sk.providers.includes(thread.primary_provider);
+        }
+        return true;
+      })
+      .map((sk) => ({
+        cmd: `/${sk.name}`,
+        desc: `[스킬] ${sk.description}`,
+        insert: `/${sk.name}`,
+      }));
+    const all = [...SLASH_COMMANDS, ...skillCmds];
+    const starts = all.filter((s) => s.cmd.toLowerCase().startsWith(q));
+    if (!qBody) return starts;
+    const contains = all.filter(
+      (s) => !s.cmd.toLowerCase().startsWith(q) && s.cmd.toLowerCase().includes(qBody)
+    );
+    return [...starts, ...contains];
+  })();
+
+  useEffect(() => {
+    setSlashIdx((i) => (slashMatches.length === 0 ? 0 : Math.min(i, slashMatches.length - 1)));
+  }, [slashMatches.length]);
+
+  const primaryInfo = providers.find((p) => p.id === thread.primary_provider);
+  const browseInfo = providers.find((p) => p.id === browseProvider) ?? primaryInfo;
+  const verifierInfo = providers.find((p) => p.id === thread.verifier_provider);
+  const currentModelObj = primaryInfo?.models.find((m) => m.id === thread.primary_model);
+  const { main: curMain, tier: curTier } = splitModelLabel(
+    currentModelObj?.label || `${shortProvider(thread.primary_provider)} (${thread.primary_model})`
+  );
+  const displayTier =
+    curTier || (supportsEffort(thread.primary_provider) ? formatEffortShort(thread.primary_effort) : "");
+
+  const detectMention = (val: string, caret: number) => {
+    const before = val.slice(0, caret);
+    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (m) {
+      const tokenLen = m[1].length + 1;
+      setMentionQuery(m[1]);
+      setMentionStart(caret - tokenLen);
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const applyMention = (filePath: string) => {
+    const el = textareaRef.current;
+    const caret = el ? el.selectionStart : text.length;
+    const next = `${text.slice(0, mentionStart)}@${filePath} ${text.slice(caret)}`;
+    setText(next);
+    setMentionQuery(null);
+    setMentionFiles([]);
+    setTimeout(() => {
+      if (el) {
+        const pos = mentionStart + filePath.length + 2;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    }, 0);
+  };
+
+  const applySlashInsert = (insert: string) => {
+    if (!insert.endsWith(" ")) {
+      if (executeSlashCommand(insert)) {
+        setText("");
+        saveDraft(thread.id, "");
+        if (textareaRef.current) textareaRef.current.style.height = "26px";
+        return;
+      }
+      setText(`${insert} `);
+      setTimeout(() => textareaRef.current?.focus(), 0);
+      return;
+    }
+    setText(insert);
+    setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
+  const executeSlashCommand = (trimmed: string): boolean => {
+    if (!trimmed.startsWith("/")) return false;
+    const [rawCmd, ...rest] = trimmed.split(/\s+/);
+    const cmd = rawCmd.toLowerCase();
+    const arg = rest.join(" ").trim();
+
+    if (cmd === "/go") {
+      onSlashAction({ type: "go", query: arg });
+      return true;
+    }
+    if (cmd === "/compact") {
+      onSlashAction({ type: "compact", focus: arg });
+      return true;
+    }
+    if (cmd === "/clear" || cmd === "/reset") {
+      onSlashAction({ type: "clear" });
+      return true;
+    }
+    if (cmd === "/model") {
+      if (!arg) {
+        setBrowseProvider(thread.primary_provider);
+        setOpenPop("model");
+        return true;
+      }
+      onSlashAction({ type: "model", query: arg });
+      return true;
+    }
+    if (cmd === "/effort") {
+      onSlashAction({ type: "effort", level: arg });
+      return true;
+    }
+    if (cmd === "/group") {
+      onSlashAction({ type: "group", group: arg });
+      return true;
+    }
+    if (cmd === "/usage" || cmd === "/cost" || cmd === "/context") {
+      onSlashAction({ type: "usage" });
+      return true;
+    }
+    if (cmd === "/status") {
+      onSlashAction({ type: "status" });
+      return true;
+    }
+    if (cmd === "/verify") {
+      onSlashAction({ type: "verify" });
+      return true;
+    }
+    if (cmd === "/stop" || cmd === "/abort") {
+      onSlashAction({ type: "stop" });
+      return true;
+    }
+    if (cmd === "/files") {
+      onSlashAction({ type: "drawer", tab: "files" });
+      return true;
+    }
+    if (cmd === "/browser") {
+      onSlashAction({ type: "drawer", tab: "browser" });
+      return true;
+    }
+    if (cmd === "/terminal") {
+      onSlashAction({ type: "drawer", tab: "terminal" });
+      return true;
+    }
+    if (cmd === "/diff") {
+      onSlashAction({ type: "drawer", tab: "diff" });
+      return true;
+    }
+    if (cmd === "/env") {
+      onSlashAction({ type: "drawer", tab: "env" });
+      return true;
+    }
+    if (cmd === "/session" || cmd === "/fork") {
+      onSlashAction({ type: "drawer", tab: "session" });
+      return true;
+    }
+    if (cmd === "/split") {
+      onSlashAction({ type: "split" });
+      return true;
+    }
+    if (cmd === "/new") {
+      onSlashAction({ type: "new", title: arg });
+      return true;
+    }
+    if (cmd === "/spawn") {
+      const [projQ, ...restPrompt] = rest;
+      onSlashAction({ type: "spawn", projectQuery: projQ || "", prompt: restPrompt.join(" ").trim() });
+      return true;
+    }
+    if (cmd === "/archive") {
+      onSlashAction({ type: "archive" });
+      return true;
+    }
+    if (cmd === "/export") {
+      onSlashAction({ type: "export" });
+      return true;
+    }
+    if (cmd === "/find") {
+      onSlashAction({ type: "find" });
+      return true;
+    }
+    if (cmd === "/rename") {
+      onSlashAction({ type: "rename", title: arg });
+      return true;
+    }
+    if (cmd === "/pin") {
+      onSlashAction({ type: "pin" });
+      return true;
+    }
+    if (cmd === "/help") {
+      onSlashAction({ type: "help" });
+      return true;
+    }
+    return false;
+  };
+
+  const inferUploadFilename = (file: File): string => {
+    const rawName = (file.name || "").trim();
+    if (rawName && /\.[a-z0-9]{2,5}$/i.test(rawName)) return rawName;
+    const mime = (file.type || "").toLowerCase();
+    const ext =
+      mime === "image/heic" || mime === "image/heic-sequence"
+        ? ".heic"
+        : mime === "image/heif" || mime === "image/heif-sequence"
+          ? ".heif"
+          : mime === "image/jpeg" || mime === "image/jpg"
+            ? ".jpg"
+            : mime === "image/webp"
+              ? ".webp"
+              : mime === "image/gif"
+                ? ".gif"
+                : mime === "image/tiff"
+                  ? ".tiff"
+                  : mime === "image/bmp"
+                    ? ".bmp"
+                    : ".png";
+    return rawName ? `${rawName}${ext}` : `pasted${ext}`;
+  };
+
+  const uploadFiles = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setUploadErr("");
+    setUploading(true);
+    try {
+      const uploaded: UploadedAttachment[] = [];
+      for (const file of list.slice(0, 6)) {
+        const dataUrl = await readFileAsDataUrl(file);
+        const res = await api.uploadFile(inferUploadFilename(file), dataUrl);
+        uploaded.push(res);
+      }
+      setAttachments((prev) => [...prev, ...uploaded]);
+    } catch (ex) {
+      setUploadErr(ex instanceof Error ? ex.message : "첨부 업로드 실패");
+    } finally {
+      setUploading(false);
+    }
+  }, []);
+
+  const uploadBase64Image = useCallback(async (name: string, dataUrl: string) => {
+    setUploadErr("");
+    setUploading(true);
+    try {
+      const res = await api.uploadFile(name, dataUrl);
+      setAttachments((prev) => [...prev, res]);
+    } catch (ex) {
+      setUploadErr(ex instanceof Error ? ex.message : "클립보드 이미지 업로드 실패");
+    } finally {
+      setUploading(false);
+    }
+  }, []);
+
+  const extractClipboardFiles = (dt: DataTransfer | null): File[] => {
+    if (!dt) return [];
+    const collected: File[] = [];
+    const seen = new Set<string>();
+    const pushFile = (f: File | null) => {
+      if (!f || f.size === 0) return;
+      const key = `${f.name}:${f.size}:${f.type}:${f.lastModified}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      collected.push(f);
+    };
+    if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) pushFile(f);
+    }
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind !== "file") continue;
+        const t = (item.type || "").toLowerCase();
+        const f = item.getAsFile();
+        if (!f) continue;
+        if (
+          t.startsWith("image/") ||
+          t === "" ||
+          t === "application/octet-stream" ||
+          /\.(png|jpe?g|webp|gif|heic|heif|tiff?|bmp|pdf)$/i.test(f.name || "")
+        ) {
+          pushFile(f);
+        }
+      }
+    }
+    return collected;
+  };
+
+  const handleClipboardPasteEvent = useCallback(
+    (dt: DataTransfer | null, preventDefault: () => void) => {
+      const files = extractClipboardFiles(dt);
+      if (files.length > 0) {
+        preventDefault();
+        void uploadFiles(files);
+        return true;
+      }
+      const plainText = dt?.getData("text/plain") ?? "";
+      if (!plainText && window.bridgeDesktop?.readClipboardImage) {
+        void window.bridgeDesktop.readClipboardImage().then((clip) => {
+          if (clip?.dataUrl) {
+            void uploadBase64Image(clip.name || "clipboard.png", clip.dataUrl);
+          }
+        });
+        return true;
+      }
+      return false;
+    },
+    [uploadFiles, uploadBase64Image]
+  );
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    handleClipboardPasteEvent(e.clipboardData, () => e.preventDefault());
+  };
+
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (targetEl === textareaRef.current ||
+          targetEl.tagName === "INPUT" ||
+          targetEl.tagName === "TEXTAREA" ||
+          targetEl.isContentEditable)
+      ) {
+        return;
+      }
+      handleClipboardPasteEvent(e.clipboardData, () => e.preventDefault());
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [handleClipboardPasteEvent]);
+
+  const submit = () => {
+    const trimmed = text.trim();
+    const effectivePrompt = trimmed || (attachments.length > 0 ? "첨부한 이미지를 확인해 주세요." : "");
+    if (!effectivePrompt) return;
+
+    // Immediate slash commands work even during an active turn (/go, /diff, /env, /split, /stop, etc.)
+    if (trimmed && executeSlashCommand(trimmed)) {
+      setText("");
+      saveDraft(thread.id, "");
+      setMentionQuery(null);
+      setOpenPop(null);
+      if (textareaRef.current) textareaRef.current.style.height = "26px";
+      return;
+    }
+
+    const sendTarget = thread.mode === "pair" ? target : "primary";
+    const paths = attachments.map((a) => a.path);
+
+    // While a turn is running, dispatch according to user's chosen busySendMode (steer / queue / interrupt)
+    if (running) {
+      const canLiveSteer =
+        (thread.primary_provider === "agy" || thread.primary_provider === "claude") &&
+        sendTarget === "primary";
+      const effectiveMode = busySendMode === "steer" && !canLiveSteer ? "queue" : busySendMode;
+
+      setText("");
+      saveDraft(thread.id, "");
+      setAttachments([]);
+      setMentionQuery(null);
+      setOpenPop(null);
+      if (textareaRef.current) textareaRef.current.style.height = "26px";
+
+      if (effectiveMode === "interrupt") {
+        void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { interrupt: true })).then((ok) => {
+          if (ok === false) {
+            setQueuedItems((prev) => [
+              ...prev,
+              { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
+            ]);
+          }
+        });
+        return;
+      }
+
+      if (effectiveMode === "steer") {
+        void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { steer: true })).then((ok) => {
+          if (ok === false) {
+            setQueuedItems((prev) => [
+              ...prev,
+              { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
+            ]);
+          }
+        });
+        return;
+      }
+
+      setQueuedItems((prev) => [
+        ...prev,
+        { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
+      ]);
+      return;
+    }
+
+    setOpenPop(null);
+    setMentionQuery(null);
+    onSend(effectivePrompt, sendTarget, paths);
+    setText("");
+    saveDraft(thread.id, "");
+    setAttachments([]);
+    setUploadErr("");
+    if (textareaRef.current) textareaRef.current.style.height = "26px";
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    const isMobile =
+      window.innerWidth <= 768 || window.matchMedia("(pointer: coarse)").matches;
+
+    if (mentionQuery !== null && mentionFiles.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionFiles.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+        return;
+      }
+      if ((!isMobile && e.key === "Enter") || e.key === "Tab") {
+        e.preventDefault();
+        applyMention(mentionFiles[mentionIdx]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
+
+    if (slashMatches.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIdx((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        applySlashInsert(slashMatches[slashIdx].insert);
+        return;
+      }
+      if (!isMobile && e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const exact = slashMatches.find((s) => s.cmd === text.trim().toLowerCase());
+        if (exact) {
+          submit();
+        } else {
+          applySlashInsert(slashMatches[slashIdx].insert);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setText("");
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      if (isMobile) return;
+      e.preventDefault();
+      submit();
+    }
+  };
+
+  const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    setText(val);
+    saveDraft(thread.id, val);
+    if (openPop) setOpenPop(null);
+    detectMention(val, e.target.selectionStart ?? val.length);
+    const el = e.target;
+    el.style.height = "26px";
+    el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+  };
+
+  const pickPrimary = (provider: Provider, modelId: string) => {
+    const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
+      primary_provider: provider,
+      primary_model: modelId,
+    };
+    if (thread.mode === "pair" && thread.verifier_provider === provider) {
+      const nextV: Provider = provider === "claude" ? "agy" : "claude";
+      const nextVModel = providers.find((p) => p.id === nextV)?.models[0]?.id ?? "sonnet";
+      patch.verifier_provider = nextV;
+      patch.verifier_model = nextVModel;
+    }
+    onUpdateThread(patch);
+    if (!supportsEffort(provider)) setOpenPop(null);
+  };
+
+  const pickVerifierProvider = (provider: Provider) => {
+    const firstModel =
+      providers.find((p) => p.id === provider)?.models[0]?.id ??
+      (provider === "claude" ? "sonnet" : provider === "codex" ? "gpt-6.1-sol" : "gemini-4-neon-high");
+    onUpdateThread({ verifier_provider: provider, verifier_model: firstModel });
+  };
+
+  const pName = shortProvider(thread.primary_provider);
+  const vName = shortProvider(thread.verifier_provider);
+  const visibleModels = browseInfo
+    ? pickCompactModels(browseInfo.id, browseInfo.models, showAllModels)
+    : [];
+
+  const verifyTriggerLabel = (() => {
+    if (thread.mode === "single") return "단독";
+    if (!thread.auto_verify) return "수동 검증";
+    const eff = supportsEffort(thread.verifier_provider)
+      ? ` ${formatEffortShort(thread.verifier_effort).toLowerCase()}`
+      : "";
+    return `자동 검증 (${vName}${eff})`;
+  })();
+
+  return (
+    <div className="composer-wrap" ref={wrapRef}>
+      {/* Inline Interactive Permission Approval Cards (Notion/Figma ask rules, dangerous commands) */}
+      {pendingPermissions.map((req) => (
+        <div key={req.id} className="permission-card">
+          <div className="permission-head">
+            <span className={`dot ${req.provider}`} />
+            <strong>권한 승인 필요</strong>
+            <span className="permission-tool">{req.title}</span>
+          </div>
+          {req.detail && <pre className="permission-detail">{req.detail}</pre>}
+          <div className="permission-actions">
+            {req.options.map((opt) => {
+              const isDeny = opt.kind.includes("reject") || opt.kind.includes("deny");
+              const isAllow = opt.kind.includes("allow");
+              const isPrimaryAllow =
+                opt.kind === "allow_turn" || (isAllow && !opt.kind.includes("always") && !opt.kind.includes("secondary"));
+              return (
+                <button
+                  key={opt.optionId}
+                  type="button"
+                  className={isPrimaryAllow ? "primary-btn" : isDeny ? "perm-deny-btn" : "mini-btn"}
+                  onClick={() => onResolvePermission(req.id, opt.optionId)}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="perm-deny-btn"
+              onClick={() => onResolvePermission(req.id, null)}
+            >
+              취소
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {/* Follow-up Queue Strip (auto-dispatches when active turn finishes) */}
+      {queuedItems.length > 0 && (
+        <div className="queue-strip">
+          {queuedItems.map((qItem, idx) => (
+            <div key={qItem.id} className="queue-row">
+              <span className="queue-badge">대기 {idx + 1}</span>
+              <span className="queue-text">{qItem.prompt}</span>
+              {running && (
+                <button
+                  type="button"
+                  className="queue-send-now"
+                  title="지금 바로 보내기"
+                  onClick={() => {
+                    const canSteer =
+                      (thread.primary_provider === "claude" || thread.primary_provider === "agy") &&
+                      qItem.target === "primary";
+                    setQueuedItems((prev) => prev.filter((x) => x.id !== qItem.id));
+                    void Promise.resolve(
+                      onSend(
+                        qItem.prompt,
+                        qItem.target,
+                        qItem.attachments,
+                        canSteer && busySendMode !== "interrupt" ? { steer: true } : { interrupt: true }
+                      )
+                    ).then((ok) => {
+                      if (ok === false) {
+                        setQueuedItems((prev) => [qItem, ...prev]);
+                      }
+                    });
+                  }}
+                >
+                  바로 보내기
+                </button>
+              )}
+              <button
+                type="button"
+                className="attach-remove"
+                title="대기 취소"
+                onClick={() => setQueuedItems((prev) => prev.filter((x) => x.id !== qItem.id))}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Idle >60m & Context >300k nudge */}
+      {idleNudge.show && dismissedNudgeId !== thread.id && (
+        <div className="idle-nudge-bar">
+          <span className="idle-nudge-text">
+            {formatIdleMinutes(idleNudge.idleMinutes)} 유휴, 누적 {formatCompactTokens(idleNudge.contextTokens)} 토큰
+          </span>
+          <div className="idle-nudge-actions">
+            {onStartFreshSession && (
+              <button type="button" className="idle-nudge-btn" onClick={onStartFreshSession}>
+                새 세션
+              </button>
+            )}
+            <button
+              type="button"
+              className="attach-remove"
+              title="닫기"
+              onClick={() => setDismissedNudgeId(thread.id)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* agent-band: other running sessions or active long-running step */}
+      {(agentBandItems.length > 0 || concurrentRuns >= 2) && (
+        <div className="agent-band">
+          <div className="agent-band-items">
+            {agentBandItems.slice(0, 3).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`band-chip ${item.status}`}
+                onClick={() => item.threadId && onSelectThread?.(item.threadId)}
+                disabled={!item.threadId}
+              >
+                <span
+                  className={
+                    item.status === "waiting"
+                      ? "dot waiting"
+                      : item.status === "running"
+                        ? "dot running"
+                        : item.status === "error"
+                          ? "dot band-err"
+                          : "dot band-done"
+                  }
+                />
+                <span className="band-label">{item.label}</span>
+                <span className="band-time">{formatElapsed(item.startedAt, nowTick, item.finishedAt)}</span>
+              </button>
+            ))}
+          </div>
+          {concurrentRuns >= 2 && (
+            <span className={`band-cap ${concurrentRuns >= 5 ? "warn" : ""}`}>
+              동시 실행 {concurrentRuns}/5
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* @ File Mention Dropdown */}
+      {mentionQuery !== null && mentionFiles.length > 0 && (
+        <div className="autocomplete-pop">
+          <div className="pop-header-bar">
+            <span className="pop-label">파일 참조 (@)</span>
+            <span className="pop-label">{mentionFiles.length}개</span>
+          </div>
+          <div className="pop-menu-list">
+            {mentionFiles.map((f, i) => (
+              <button
+                key={f}
+                type="button"
+                className={`pop-menu-row ${i === mentionIdx ? "picked" : ""}`}
+                onMouseEnter={() => setMentionIdx(i)}
+                onClick={() => applyMention(f)}
+              >
+                <span className="pop-row-left">
+                  <FileText size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <span className="pop-row-name" style={{ fontWeight: 500 }}>
+                    {f}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* / Slash Command Dropdown */}
+      {slashMatches.length > 0 && mentionQuery === null && (
+        <div className="autocomplete-pop">
+          <div className="pop-header-bar">
+            <span className="pop-label">빠른 명령 (/)</span>
+          </div>
+          <div className="pop-menu-list">
+            {slashMatches.map((s, i) => (
+              <button
+                key={s.cmd}
+                type="button"
+                className={`pop-menu-row ${i === slashIdx ? "picked" : ""}`}
+                onMouseEnter={() => setSlashIdx(i)}
+                onClick={() => applySlashInsert(s.insert)}
+              >
+                <span className="pop-row-left">
+                  <span className="pop-row-name">{s.cmd}</span>
+                  <span className="pop-row-tier">{s.desc}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Compact 312px Model + Effort Popover */}
+      {openPop === "model" && (
+        <div className="composer-popover">
+          <div className="pop-header-bar">
+            <span className="pop-label">Model</span>
+            <div className="pop-mini-tabs">
+              {providers.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={browseProvider === p.id ? "active" : ""}
+                  disabled={!p.installed}
+                  onClick={() => {
+                    setBrowseProvider(p.id);
+                    setShowAllModels(false);
+                  }}
+                  title={p.installed ? p.version : "미설치"}
+                >
+                  {shortProvider(p.id)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pop-menu-list">
+            {visibleModels.map((m) => {
+              const { main, tier } = splitModelLabel(m.label);
+              const isPicked =
+                thread.primary_provider === browseInfo?.id && thread.primary_model === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`pop-menu-row ${isPicked ? "picked" : ""}`}
+                  onClick={() => browseInfo && pickPrimary(browseInfo.id, m.id)}
+                  title={m.desc}
+                >
+                  <span className="pop-row-left">
+                    <span className={`dot ${browseInfo?.id ?? "agy"}`} />
+                    <span className="pop-row-name">{main}</span>
+                    {tier && <span className="pop-row-tier">{tier}</span>}
+                  </span>
+                  {isPicked && <Check size={14} style={{ color: "var(--text-primary)", flexShrink: 0 }} />}
+                </button>
+              );
+            })}
+          </div>
+
+          {browseInfo && supportsEffort(browseInfo.id) && (
+            <>
+              <div className="pop-divider" />
+              <div className="pop-compact-row">
+                <span>추론 강도 (Effort)</span>
+                <div className="segmented">
+                  {EFFORT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={(thread.primary_effort || "high") === opt.id ? "active" : ""}
+                      onClick={() => {
+                        const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
+                          primary_effort: opt.id,
+                        };
+                        if (thread.primary_provider !== browseInfo.id) {
+                          patch.primary_provider = browseInfo.id;
+                          patch.primary_model = browseInfo.models[0]?.id;
+                        }
+                        onUpdateThread(patch);
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {browseInfo && browseInfo.models.length > 6 && (
+            <>
+              <div className="pop-divider" />
+              <button
+                type="button"
+                className="pop-menu-row"
+                onClick={() => setShowAllModels((v) => !v)}
+              >
+                <span className="pop-row-tier">
+                  {showAllModels ? "주요 모델만 보기" : `전체 모델 보기 (${browseInfo.models.length}개)`}
+                </span>
+                <ChevronRight size={13} style={{ color: "var(--text-muted)" }} />
+              </button>
+            </>
+          )}
+
+          {browseInfo && (
+            <>
+              <div className="pop-divider" />
+              <div className="pop-footnote">{browseInfo.desc}</div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Compact Auto-Verify + Verifier Effort Popover */}
+      {openPop === "verify" && (
+        <div className="composer-popover right-aligned">
+          <div className="pop-header-bar">
+            <span className="pop-label">자동 검증 설정</span>
+          </div>
+          <div className="pop-footnote" style={{ paddingTop: 0, paddingBottom: 6 }}>
+            워크스페이스에 코드 변경(<code>git diff</code>)이 생긴 턴에만 읽기 전용으로 점검하며,
+            실제 버그나 오류 지적 시 1회 자동 회송합니다. 단순 조회에는 자동 검증을 생략합니다.
+          </div>
+          <div className="pop-divider" />
+
+          <div className="pop-compact-row">
+            <span>모드</span>
+            <div className="segmented">
+              <button
+                type="button"
+                className={thread.mode === "pair" ? "active" : ""}
+                onClick={() => onUpdateThread({ mode: "pair" })}
+              >
+                페어
+              </button>
+              <button
+                type="button"
+                className={thread.mode === "single" ? "active" : ""}
+                onClick={() => {
+                  onUpdateThread({ mode: "single", auto_verify: false });
+                  setTarget("primary");
+                }}
+              >
+                단독
+              </button>
+            </div>
+          </div>
+
+          {thread.mode === "pair" && (
+            <>
+              <div className="pop-compact-row">
+                <span>자동 검증</span>
+                <button
+                  type="button"
+                  className={`ctrl-toggle ${thread.auto_verify ? "on" : ""}`}
+                  onClick={() => onUpdateThread({ auto_verify: !thread.auto_verify })}
+                >
+                  {thread.auto_verify ? "켜짐 (코드 변경 시)" : "꺼짐 (수동)"}
+                </button>
+              </div>
+
+              <div className="pop-compact-row">
+                <span>검증기</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <select
+                    className="ctrl-select"
+                    value={thread.verifier_provider}
+                    onChange={(e) => pickVerifierProvider(e.target.value as Provider)}
+                  >
+                    {providers
+                      .filter((p) => p.installed)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {shortProvider(p.id)}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="ctrl-select"
+                    value={thread.verifier_model}
+                    onChange={(e) => onUpdateThread({ verifier_model: e.target.value })}
+                    style={{ maxWidth: 130 }}
+                  >
+                    {(verifierInfo?.models ?? []).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {supportsEffort(thread.verifier_provider) && (
+                <div className="pop-compact-row">
+                  <span>검증 추론 강도</span>
+                  <div className="segmented">
+                    {EFFORT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={(thread.verifier_effort || "medium") === opt.id ? "active" : ""}
+                        onClick={() => onUpdateThread({ verifier_effort: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="pop-compact-row">
+                <span>테스트 실행</span>
+                <button
+                  type="button"
+                  className={`ctrl-toggle ${thread.allow_tests ? "on" : ""}`}
+                  onClick={() => onUpdateThread({ allow_tests: !thread.allow_tests })}
+                >
+                  {thread.allow_tests ? "허용" : "차단"}
+                </button>
+              </div>
+
+              <div className="pop-compact-row">
+                <span>수신 대상</span>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={target === "primary" ? "active" : ""}
+                    onClick={() => setTarget("primary")}
+                  >
+                    {pName}
+                  </button>
+                  <button
+                    type="button"
+                    className={target === "verifier" ? "active" : ""}
+                    onClick={() => setTarget("verifier")}
+                  >
+                    {vName} (검증)
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      <div
+        className={`composer-box ${dragOver ? "drag-over" : ""}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          if (e.dataTransfer.files?.length) {
+            void uploadFiles(e.dataTransfer.files);
+          }
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          accept="image/*,.heic,.heif,.tiff,.tif,.bmp,.png,.jpg,.jpeg,.webp,.gif,.pdf,.txt,.md,.json,.ts,.tsx,.js,.py,.swift"
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              void uploadFiles(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
+
+        {(attachments.length > 0 || uploadErr) && (
+          <div className="attach-strip">
+            {attachments.map((att) => (
+              <div key={att.filename} className="attach-item">
+                {att.isImage ? (
+                  <img src={att.url} alt={att.name} className="attach-thumb" />
+                ) : (
+                  <Paperclip size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                )}
+                <span className="attach-name">{att.name}</span>
+                <button
+                  type="button"
+                  className="attach-remove"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.filename !== att.filename))}
+                  title="첨부 제거"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+            {uploadErr && <span style={{ color: "var(--danger)", fontSize: 11.5 }}>{uploadErr}</span>}
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          className="composer-textarea"
+          enterKeyHint="enter"
+          placeholder={
+            thread.mode === "pair" && target === "verifier"
+              ? `${vName} 검증기에 질문 (@, /)`
+              : `${pName}에게 메시지 입력 (@, /)`
+          }
+          value={text}
+          onChange={handleInput}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          rows={1}
+        />
+
+        <div className="composer-bar">
+          <div className="composer-controls">
+            <button
+              type="button"
+              className="flat-icon-btn"
+              title="파일이나 이미지 첨부 (Cmd+V 붙여넣기 가능)"
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Plus size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={`flat-trigger ${openPop === "model" ? "open" : ""}`}
+              onClick={() => {
+                setBrowseProvider(thread.primary_provider);
+                setOpenPop((cur) => (cur === "model" ? null : "model"));
+              }}
+            >
+              <span className={`dot ${thread.primary_provider}`} />
+              <span>{curMain}</span>
+              {displayTier && <span className="model-tier">{displayTier}</span>}
+              <ChevronDown size={12} style={{ color: "var(--text-muted)" }} />
+            </button>
+
+            {thread.mode === "pair" && target === "verifier" && (
+              <span className="target-note">수신: {vName}</span>
+            )}
+            {running && runStage && <span className="stage-note">{runStage}</span>}
+          </div>
+
+          <div className="composer-right-controls">
+            <button
+              type="button"
+              className={`flat-trigger ${thread.mode === "pair" && thread.auto_verify ? "on" : ""} ${openPop === "verify" ? "open" : ""}`}
+              onClick={() => setOpenPop((cur) => (cur === "verify" ? null : "verify"))}
+              title="자동 검증 및 페어 설정"
+            >
+              <ShieldCheck size={13} />
+              <span>{verifyTriggerLabel}</span>
+              <ChevronDown size={11} style={{ opacity: 0.7 }} />
+            </button>
+
+            {running ? (
+              <>
+                <div className="busy-mode-toggle" role="group" aria-label="실행 중 메시지 전송 방식">
+                  {(thread.primary_provider === "claude" || thread.primary_provider === "agy") && (
+                    <button
+                      type="button"
+                      className={busySendMode === "steer" ? "active" : ""}
+                      onClick={() => selectBusySendMode("steer")}
+                      title="실행 중인 작업 흐름에 바로 끼워 넣기"
+                    >
+                      끼어들기
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={
+                      busySendMode === "queue" ||
+                      (busySendMode === "steer" &&
+                        thread.primary_provider !== "claude" &&
+                        thread.primary_provider !== "agy")
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() => selectBusySendMode("queue")}
+                    title="현재 턴 종료 후 자동 전송"
+                  >
+                    대기
+                  </button>
+                  <button
+                    type="button"
+                    className={busySendMode === "interrupt" ? "active" : ""}
+                    onClick={() => selectBusySendMode("interrupt")}
+                    title="현재 작업 중단 후 바로 보내기"
+                  >
+                    중단 후 전송
+                  </button>
+                </div>
+                {(text.trim() || attachments.length > 0) && (
+                  <button
+                    type="button"
+                    className="send-btn"
+                    onClick={submit}
+                    title={
+                      busySendMode === "interrupt"
+                        ? "중단 후 바로 보내기"
+                        : busySendMode === "steer" &&
+                            (thread.primary_provider === "agy" || thread.primary_provider === "claude")
+                          ? "실행 중 바로 끼워 넣기"
+                          : "대기열에 추가"
+                    }
+                  >
+                    <ArrowUp size={15} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="stop-btn"
+                  onClick={() => {
+                    suppressNextAutoDispatchRef.current = true;
+                    onAbort();
+                  }}
+                  title="실행 중단"
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="send-btn"
+                disabled={!text.trim() && attachments.length === 0}
+                onClick={submit}
+                title="전송 (Enter)"
+              >
+                <ArrowUp size={15} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

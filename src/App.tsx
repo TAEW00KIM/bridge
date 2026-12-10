@@ -1,0 +1,2124 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, LayoutGrid, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
+import { api } from "./api";
+import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
+import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
+import { Composer, type AgentBandItem, type SlashAction } from "./components/Composer";
+import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
+import type { InlineArtifactPayload } from "./components/DocumentPreview";
+import { MissionBoard } from "./components/MissionBoard";
+import { GoPalette } from "./components/GoPalette";
+import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
+import type {
+  GitSnapshot,
+  HandoffRecord,
+  HealthInfo,
+  PermissionRequestItem,
+  ProjectEnvReport,
+  ProjectGroup,
+  ProjectRecord,
+  ProviderInfo,
+  SubagentSummary,
+  ThreadRecord,
+  ToolEventItem,
+  TurnRecord,
+} from "./types";
+
+type ViewMode = "all" | "split" | "primary" | "verifier";
+type DrawerTab = RightDrawerTab;
+
+interface ThreadDrawerState {
+  open: boolean;
+  tab: DrawerTab;
+  previewFile: { path: string; lineHint?: string; nonce: number } | null;
+  inlineArtifact: InlineArtifactPayload | null;
+  browserUrl: { url: string; nonce: number } | null;
+  focusedSubagentId: string | null;
+}
+
+const DEFAULT_DRAWER_STATE: ThreadDrawerState = {
+  open: false,
+  tab: "env",
+  previewFile: null,
+  inlineArtifact: null,
+  browserUrl: null,
+  focusedSubagentId: null,
+};
+
+function sortProjects(list: ProjectRecord[]): ProjectRecord[] {
+  return [...list].sort((a, b) => {
+    const ao = a.sort_order ?? 999999;
+    const bo = b.sort_order ?? 999999;
+    if (ao !== bo) return ao - bo;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
+function sortThreads(list: ThreadRecord[]): ThreadRecord[] {
+  return [...list].sort((a, b) => {
+    if ((a.archived ? 1 : 0) !== (b.archived ? 1 : 0)) return (a.archived ? 1 : 0) - (b.archived ? 1 : 0);
+    const ao = a.sort_order ?? (a.pinned ? -100000 : 100000);
+    const bo = b.sort_order ?? (b.pinned ? -100000 : 100000);
+    if (ao !== bo) return ao - bo;
+    if ((b.pinned || 0) !== (a.pinned || 0)) return (b.pinned || 0) - (a.pinned || 0);
+    return b.updated_at.localeCompare(a.updated_at);
+  });
+}
+
+export default function App() {
+  const [themePref, setThemePref] = useState<"system" | "light" | "dark">(() => {
+    const saved = localStorage.getItem("bridge-theme");
+    if (saved === "dark" || saved === "light") return saved;
+    return "system";
+  });
+  const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
+    window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+  );
+  const theme: "light" | "dark" = themePref === "system" ? systemTheme : themePref;
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.innerWidth <= 768);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("bridge-sidebar-width"));
+    return Number.isFinite(saved) && saved >= 220 && saved <= 380 ? saved : 268;
+  });
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [threads, setThreads] = useState<ThreadRecord[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
+  const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
+  const [turns, setTurns] = useState<TurnRecord[]>([]);
+  const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
+  const [running, setRunning] = useState(false);
+  const [runStage, setRunStage] = useState("");
+  const [viewMode, setViewMode] = useState<ViewMode>("all");
+  const [boardOpen, setBoardOpen] = useState(false);
+  const [drawerByThread, setDrawerByThread] = useState<Record<string, ThreadDrawerState>>({});
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("bridge-drawer-width"));
+    return Number.isFinite(saved) && saved >= 320 && saved <= 1200 ? saved : 480;
+  });
+  const drawerThreadId = activeThread?.id ?? selectedThreadId;
+  const currentDrawer = (drawerThreadId ? drawerByThread[drawerThreadId] : undefined) ?? DEFAULT_DRAWER_STATE;
+  const drawerOpen = currentDrawer.open;
+  const drawerTab = currentDrawer.tab;
+  const previewRequest = currentDrawer.previewFile;
+  const artifactRequest = currentDrawer.inlineArtifact;
+  const browserRequest = currentDrawer.browserUrl;
+  const focusedSubagentId = currentDrawer.focusedSubagentId;
+
+  const updateThreadDrawer = useCallback(
+    (targetThreadId: string | null, updater: (prev: ThreadDrawerState) => ThreadDrawerState) => {
+      if (!targetThreadId) return;
+      setDrawerByThread((map) => {
+        const prev = map[targetThreadId] ?? DEFAULT_DRAWER_STATE;
+        const next = updater(prev);
+        if (next === prev) return map;
+        return { ...map, [targetThreadId]: next };
+      });
+    },
+    []
+  );
+
+  const setDrawerOpen = useCallback(
+    (nextOrFn: boolean | ((open: boolean) => boolean)) => {
+      updateThreadDrawer(drawerThreadId, (prev) => {
+        const nextOpen = typeof nextOrFn === "function" ? nextOrFn(prev.open) : nextOrFn;
+        return { ...prev, open: nextOpen };
+      });
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const setDrawerTab = useCallback(
+    (nextTab: DrawerTab) => {
+      updateThreadDrawer(drawerThreadId, (prev) => ({ ...prev, tab: nextTab }));
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const setFocusedSubagentId = useCallback(
+    (nextId: string | null) => {
+      updateThreadDrawer(drawerThreadId, (prev) => ({ ...prev, focusedSubagentId: nextId }));
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+  const [git, setGit] = useState<GitSnapshot | null>(null);
+  const [envReport, setEnvReport] = useState<ProjectEnvReport | null>(null);
+  const [errorBanner, setErrorBanner] = useState("");
+  const [infoBanner, setInfoBanner] = useState("");
+  const [rewindUndo, setRewindUndo] = useState<{
+    threadId: string;
+    undoToken: string;
+    removedCount: number;
+  } | null>(null);
+  const [composerPrefill, setComposerPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const [pendingPermissions, setPendingPermissions] = useState<PermissionRequestItem[]>([]);
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [topbarEditingTitle, setTopbarEditingTitle] = useState(false);
+  const [topbarTitleDraft, setTopbarTitleDraft] = useState("");
+  const [searchMatchCount, setSearchMatchCount] = useState(0);
+  const [searchMatchIdx, setSearchMatchIdx] = useState(0);
+  const [goPalette, setGoPalette] = useState<{ open: boolean; query: string }>({
+    open: false,
+    query: "",
+  });
+
+  // agent-band items (live tools + active runs, finished items linger 15s)
+  const [bandItems, setBandItems] = useState<AgentBandItem[]>([]);
+  const [streamReconnectKey, setStreamReconnectKey] = useState(0);
+  const wasRunningRef = useRef(false);
+  const activeThreadTitleRef = useRef("");
+  const drawerOpenRef = useRef(drawerOpen);
+
+  useEffect(() => {
+    drawerOpenRef.current = drawerOpen;
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    activeThreadTitleRef.current = activeThread?.title || "";
+  }, [activeThread?.title]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemTheme(e.matches ? "dark" : "light");
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    if (themePref === "system") localStorage.removeItem("bridge-theme");
+    else localStorage.setItem("bridge-theme", themePref);
+  }, [theme, themePref]);
+
+  // Prune finished agent-band items after 15 seconds
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setBandItems((prev) => {
+        const next = prev.filter((item) => !item.finishedAt || now - item.finishedAt < 15_000);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const toggleDrawer = useCallback(() => {
+    setDrawerOpen((open) => {
+      const next = !open;
+      if (next && window.innerWidth < 1320) {
+        setSidebarCollapsed(true);
+      }
+      return next;
+    });
+  }, [setDrawerOpen]);
+
+  const handleSidebarWidthChange = useCallback((next: number) => {
+    setSidebarWidth(next);
+    localStorage.setItem("bridge-sidebar-width", String(Math.round(next)));
+  }, []);
+
+  const sidebarAsideRef = useRef<HTMLElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const [drawerMounted, setDrawerMounted] = useState(drawerOpen);
+  const [drawerVisualOpen, setDrawerVisualOpen] = useState(drawerOpen);
+  const prevDrawerThreadRef = useRef<string | null>(drawerThreadId);
+
+  useEffect(() => {
+    const isMobile = window.innerWidth <= 768;
+    const threadChanged = prevDrawerThreadRef.current !== drawerThreadId;
+    prevDrawerThreadRef.current = drawerThreadId;
+    if (drawerOpen) {
+      setDrawerMounted(true);
+      if (!isMobile || threadChanged) {
+        setDrawerVisualOpen(true);
+        return;
+      }
+      setDrawerVisualOpen(false);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setDrawerVisualOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    if (!isMobile || threadChanged) {
+      setDrawerVisualOpen(false);
+      setDrawerMounted(false);
+      return;
+    }
+    setDrawerVisualOpen(false);
+    const timer = window.setTimeout(() => setDrawerMounted(false), 270);
+    return () => window.clearTimeout(timer);
+  }, [drawerOpen, drawerThreadId]);
+
+  const swipeStartRef = useRef<{
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastT: number;
+    vx: number;
+    edge: boolean;
+    open: boolean;
+    panelW: number;
+    locked: boolean;
+    aborted: boolean;
+  } | null>(null);
+
+  // Sync visualViewport height on mobile so input hugs the iOS keyboard with minimal gap
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    let rafId = 0;
+    let lastKb = "";
+    let lastVvh = "";
+    const applyViewport = () => {
+      rafId = 0;
+      if (window.innerWidth > 768) {
+        if (lastKb !== "") {
+          delete document.documentElement.dataset.kbOpen;
+          lastKb = "";
+        }
+        if (lastVvh !== "") {
+          document.documentElement.style.removeProperty("--app-vvh");
+          lastVvh = "";
+        }
+        return;
+      }
+      const kbOpen = window.innerHeight - vv.height > 100;
+      if (kbOpen) {
+        if (lastKb !== "1") {
+          document.documentElement.dataset.kbOpen = "1";
+          lastKb = "1";
+        }
+        const nextVvh = `${Math.round(vv.height)}px`;
+        if (lastVvh !== nextVvh) {
+          document.documentElement.style.setProperty("--app-vvh", nextVvh);
+          lastVvh = nextVvh;
+        }
+      } else {
+        if (lastKb !== "") {
+          delete document.documentElement.dataset.kbOpen;
+          lastKb = "";
+        }
+        if (lastVvh !== "") {
+          document.documentElement.style.removeProperty("--app-vvh");
+          lastVvh = "";
+        }
+      }
+    };
+    const syncViewport = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(applyViewport);
+    };
+    applyViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    window.addEventListener("resize", syncViewport);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedThreadId) {
+      localStorage.setItem("bridge-last-thread", selectedThreadId);
+    }
+  }, [selectedThreadId]);
+
+  const orderedVisibleThreads = useMemo(
+    () => getOrderedVisibleThreads(projects, threads),
+    [projects, threads]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key >= "1" && e.key <= "9") {
+        const target = orderedVisibleThreads[Number(e.key) - 1];
+        if (target) {
+          e.preventDefault();
+          setSelectedThreadId(target.id);
+          setViewMode("all");
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setBoardOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setGoPalette((cur) => ({ open: !cur.open, query: "" }));
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setThreadSearchOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        toggleDrawer();
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setDrawerOpen((open) => {
+          if (open && drawerTab === "terminal") return false;
+          setDrawerTab("terminal");
+          return true;
+        });
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === "[" || e.key === "]")) {
+        e.preventDefault();
+        if (orderedVisibleThreads.length < 2) return;
+        const idx = orderedVisibleThreads.findIndex((t) => t.id === selectedThreadId);
+        const dir = e.key === "]" ? 1 : -1;
+        const next =
+          orderedVisibleThreads[(idx + dir + orderedVisibleThreads.length) % orderedVisibleThreads.length];
+        if (next) {
+          setSelectedThreadId(next.id);
+          setViewMode("all");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleDrawer, drawerTab, orderedVisibleThreads, selectedThreadId]);
+
+  const loadBootstrap = useCallback(async () => {
+    const [h, provRes, pRes, tRes] = await Promise.all([
+      api.health(),
+      api.listProviders(),
+      api.listProjects(),
+      api.listThreads(),
+    ]);
+    setHealth(h);
+    setProviders(provRes.providers);
+    setProjects(sortProjects(pRes.projects));
+    const sorted = sortThreads(tRes.threads);
+    setThreads(sorted);
+    setSelectedThreadId((prev) => {
+      if (prev && sorted.some((t) => t.id === prev)) return prev;
+      const saved = localStorage.getItem("bridge-last-thread");
+      if (saved && sorted.some((t) => t.id === saved && !t.archived)) return saved;
+      return sorted.find((t) => !t.archived)?.id ?? sorted[0]?.id ?? null;
+    });
+  }, []);
+
+  // Global SSE for live sidebar sync when Main spawns sessions via MCP or background sessions request approval
+  useEffect(() => {
+    const es = new EventSource("/api/events");
+    let threadsTimer: ReturnType<typeof setTimeout> | null = null;
+    const refreshThreads = () => {
+      if (threadsTimer) return;
+      threadsTimer = setTimeout(() => {
+        threadsTimer = null;
+        void api
+          .listThreads()
+          .then((res) => setThreads(sortThreads(res.threads)))
+          .catch(() => {});
+      }, 180);
+    };
+    const refreshProjects = () => {
+      void api
+        .listProjects()
+        .then((res) => setProjects(res.projects))
+        .catch(() => {});
+    };
+    es.addEventListener("threads_changed", refreshThreads);
+    es.addEventListener("projects_changed", refreshProjects);
+    es.addEventListener("run_state", refreshThreads);
+    es.addEventListener("permission_request", refreshThreads);
+    es.addEventListener("permission_resolved", refreshThreads);
+    return () => {
+      if (threadsTimer) clearTimeout(threadsTimer);
+      es.close();
+    };
+  }, [streamReconnectKey]);
+
+  useEffect(() => {
+    void loadBootstrap();
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      void api
+        .health()
+        .then((h) => {
+          setHealth(h);
+          if (h.activeThreadIds) {
+            const activeSet = new Set(h.activeThreadIds);
+            setThreads((prev) =>
+              prev.map((t) =>
+                Boolean(t.running) === activeSet.has(t.id) ? t : { ...t, running: activeSet.has(t.id) }
+              )
+            );
+          }
+        })
+        .catch(() => {});
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [loadBootstrap]);
+
+  const loadThreadDetail = useCallback(async (id: string) => {
+    const detail = await api.getThreadDetail(id);
+    setActiveThread(detail.thread);
+    setActiveProject(detail.project);
+    setTurns(detail.turns);
+    setHandoffs(detail.handoffs);
+    const isRun = Boolean(detail.thread.running);
+    setRunning(isRun);
+    wasRunningRef.current = isRun;
+    setRunStage("");
+  }, []);
+
+  const refreshGit = useCallback(
+    async (projectId?: string, threadId?: string) => {
+      const pid = projectId ?? activeProject?.id;
+      const tid = threadId ?? activeThread?.id;
+      if (!pid) return;
+      const snap = await api.getGit(pid, tid).catch(() => null);
+      setGit(snap);
+    },
+    [activeProject?.id, activeThread?.id]
+  );
+
+  const refreshEnv = useCallback(
+    async (projectId?: string) => {
+      const pid = projectId ?? activeProject?.id;
+      if (!pid) return;
+      const rep = await api.getEnv(pid).catch(() => null);
+      setEnvReport(rep);
+    },
+    [activeProject?.id]
+  );
+
+  useEffect(() => {
+    if (!selectedThreadId) {
+      setActiveThread(null);
+      setActiveProject(null);
+      setTurns([]);
+      setHandoffs([]);
+      return;
+    }
+    void loadThreadDetail(selectedThreadId);
+  }, [selectedThreadId, loadThreadDetail]);
+
+  // iOS Safari / mobile wake-up: backfill missed SSE updates and recycle dropped sockets on foreground return
+  useEffect(() => {
+    let lastSync = 0;
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        return;
+      }
+      const sleptMs = hiddenAt ? Date.now() - hiddenAt : 0;
+      hiddenAt = 0;
+      syncOnResume(sleptMs >= 15_000);
+    };
+    const onOnline = () => syncOnResume(true);
+    const onPageshow = (e: PageTransitionEvent) => syncOnResume(Boolean(e.persisted));
+    const syncOnResume = (recycleStreams: boolean) => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastSync < 1500) return;
+      lastSync = now;
+      if (recycleStreams) {
+        setStreamReconnectKey((k) => k + 1);
+      }
+      void api
+        .listThreads()
+        .then((res) => setThreads(sortThreads(res.threads)))
+        .catch(() => {});
+      if (selectedThreadId) {
+        void loadThreadDetail(selectedThreadId).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("pageshow", onPageshow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("pageshow", onPageshow);
+    };
+  }, [selectedThreadId, loadThreadDetail]);
+
+  useEffect(() => {
+    if (drawerOpen && activeProject?.id) {
+      void refreshGit(activeProject.id, activeThread?.id);
+      void refreshEnv(activeProject.id);
+    }
+  }, [drawerOpen, activeProject?.id, activeThread?.id, refreshGit, refreshEnv]);
+
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    const es = new EventSource(`/api/threads/${selectedThreadId}/stream`);
+
+    // Batch streaming delta / thinking_delta chunks per animation frame to avoid per-token re-render storms
+    const pendingDeltas = new Map<string, string>();
+    const pendingThinking = new Map<string, string>();
+    let rafId: number | null = null;
+    const flushStreamBuffers = () => {
+      rafId = null;
+      if (pendingDeltas.size === 0 && pendingThinking.size === 0) return;
+      const dSnap = new Map(pendingDeltas);
+      const tSnap = new Map(pendingThinking);
+      pendingDeltas.clear();
+      pendingThinking.clear();
+      setTurns((prev) =>
+        prev.map((t) => {
+          const d = dSnap.get(t.id);
+          const th = tSnap.get(t.id);
+          if (!d && !th) return t;
+          return {
+            ...t,
+            response: d ? t.response + d : t.response,
+            thinking_text: th ? (t.thinking_text || "") + th : t.thinking_text,
+          };
+        })
+      );
+    };
+    const scheduleFlush = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(flushStreamBuffers);
+    };
+
+    es.addEventListener("turn_start", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { turn: TurnRecord };
+      setTurns((prev) => {
+        if (prev.some((t) => t.id === data.turn.id)) return prev;
+        return [...prev, data.turn];
+      });
+    });
+
+    es.addEventListener("delta", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { turnId: string; text: string };
+      pendingDeltas.set(data.turnId, (pendingDeltas.get(data.turnId) || "") + data.text);
+      scheduleFlush();
+    });
+
+    es.addEventListener("thinking_delta", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { turnId: string; text: string };
+      pendingThinking.set(data.turnId, (pendingThinking.get(data.turnId) || "") + data.text);
+      scheduleFlush();
+    });
+
+    es.addEventListener("permission_request", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { request: PermissionRequestItem };
+      setPendingPermissions((prev) =>
+        prev.some((p) => p.id === data.request.id) ? prev : [...prev, data.request]
+      );
+    });
+
+    es.addEventListener("permission_resolved", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { requestId: string };
+      setPendingPermissions((prev) => prev.filter((p) => p.id !== data.requestId));
+    });
+
+    es.addEventListener("tool", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { turnId: string; tool: ToolEventItem };
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.id !== data.turnId) return t;
+          let list: ToolEventItem[] = [];
+          try {
+            list = JSON.parse(t.tool_events_json);
+          } catch {
+            list = [];
+          }
+          const idx = list.findIndex((x) => x.id === data.tool.id);
+          const nextList = idx >= 0 ? list.map((x, i) => (i === idx ? data.tool : x)) : [...list, data.tool];
+          return { ...t, tool_events_json: JSON.stringify(nextList) };
+        })
+      );
+
+      // Update agent-band only for currently running tools (avoid spamming 0-second finished reads)
+      const bandId = `tool:${data.turnId}:${data.tool.id}`;
+      setBandItems((prev) => {
+        const now = Date.now();
+        const idx = prev.findIndex((x) => x.id === bandId);
+        if (data.tool.status !== "running") {
+          if (idx === -1) return prev;
+          const elapsed = now - prev[idx].startedAt;
+          // Only linger finished items that actually took >= 3s
+          if (elapsed < 3000) return prev.filter((_, i) => i !== idx);
+          return prev.map((x, i) =>
+            i === idx ? { ...x, label: data.tool.summary, status: data.tool.status, finishedAt: x.finishedAt ?? now } : x
+          );
+        }
+        if (idx >= 0) {
+          return prev.map((x, i) => (i === idx ? { ...x, label: data.tool.summary, status: "running" } : x));
+        }
+        return [
+          ...prev.filter((x) => x.status === "running" || (x.finishedAt && now - x.finishedAt < 10_000)),
+          {
+            id: bandId,
+            label: data.tool.summary,
+            startedAt: now,
+            status: "running",
+          },
+        ];
+      });
+    });
+
+    es.addEventListener("turn_done", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { turn: TurnRecord };
+      pendingDeltas.delete(data.turn.id);
+      pendingThinking.delete(data.turn.id);
+      setTurns((prev) => prev.map((t) => (t.id === data.turn.id ? data.turn : t)));
+      // Clear finished turn's short tools from agent-band
+      const now = Date.now();
+      setBandItems((prev) =>
+        prev
+          .filter((item) => !item.id.startsWith(`tool:${data.turn.id}:`) || now - item.startedAt >= 3000)
+          .map((item) =>
+            item.id.startsWith(`tool:${data.turn.id}:`) && item.status === "running"
+              ? { ...item, status: data.turn.status === "error" ? "error" : "done", finishedAt: now }
+              : item
+          )
+      );
+      if (drawerOpenRef.current) {
+        void refreshGit();
+        void refreshEnv();
+      }
+    });
+
+    es.addEventListener("handoff", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { handoff: HandoffRecord };
+      setHandoffs((prev) => [...prev, data.handoff]);
+    });
+
+    es.addEventListener("thread_updated", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { thread: ThreadRecord };
+      setActiveThread((prev) =>
+        prev?.id === data.thread.id ? { ...data.thread, running: prev.running } : prev
+      );
+      setThreads((prev) =>
+        sortThreads(
+          prev.map((t) => (t.id === data.thread.id ? { ...data.thread, running: t.running } : t))
+        )
+      );
+    });
+
+    es.addEventListener("run_state", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        running: boolean;
+        round?: number;
+        stage?: string;
+      };
+      if (data.threadId === selectedThreadId) {
+        if (wasRunningRef.current && !data.running && document.hidden) {
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+            try {
+              new Notification("Bridge 작업 완료", {
+                body: activeThreadTitleRef.current || "세션 실행이 완료되었습니다.",
+              });
+            } catch {
+              // ignore
+            }
+          }
+        }
+        wasRunningRef.current = data.running;
+        setRunning(data.running);
+        if (!data.running) setRunStage("");
+        else if (data.stage === "verifier") {
+          const r = data.round ? `라운드 ${data.round} ` : "";
+          setRunStage(`${r}교차 검증 중`);
+        } else {
+          setRunStage("");
+        }
+      }
+      setThreads((prev) => prev.map((t) => (t.id === data.threadId ? { ...t, running: data.running } : t)));
+    });
+
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      es.close();
+      setPendingPermissions([]);
+    };
+  }, [selectedThreadId, streamReconnectKey, refreshGit, refreshEnv]);
+
+  // Combine active background threads with live tool events in agent-band
+  const concurrentRuns = useMemo(() => {
+    const ids = new Set<string>();
+    for (const t of threads) if (t.running) ids.add(t.id);
+    for (const id of health?.activeThreadIds ?? []) ids.add(id);
+    return ids.size;
+  }, [threads, health?.activeThreadIds]);
+
+  const mergedBandItems = useMemo(() => {
+    const waitingOther: AgentBandItem[] = threads
+      .filter((t) => t.waitingApproval && t.id !== selectedThreadId)
+      .map((t) => ({
+        id: `wait:${t.id}`,
+        label: `승인 대기: ${t.title}`,
+        startedAt: Date.parse(t.updated_at) || Date.now(),
+        status: "waiting",
+        threadId: t.id,
+      }));
+    const otherRunning: AgentBandItem[] = threads
+      .filter((t) => t.running && !t.waitingApproval && t.id !== selectedThreadId)
+      .map((t) => ({
+        id: `thread:${t.id}`,
+        label: `세션 실행 중: ${t.title}`,
+        startedAt: Date.parse(t.updated_at) || Date.now(),
+        status: "running",
+        threadId: t.id,
+      }));
+    return [...waitingOther, ...bandItems, ...otherRunning];
+  }, [bandItems, threads, selectedThreadId]);
+
+  // Latest context size, cumulative output tokens & idle >60m + context >300k nudge
+  const { latestContextTokens, exactContextUsed, totalOutTokens, idleNudge } = useMemo(() => {
+    let outSum = 0;
+    let lastContext = 0;
+    let isExact = false;
+    for (const turn of turns) {
+      if (turn.role === "system" && turn.prompt === "/clear") {
+        outSum = 0;
+        lastContext = 0;
+        isExact = false;
+        continue;
+      }
+      const u = parseUsage(turn.usage_json);
+      if (u) {
+        outSum += u.output_tokens || 0;
+        if (u.context_used && u.context_used > 0) {
+          lastContext = u.context_used;
+          isExact = true;
+        } else {
+          const ctx = (u.input_tokens || 0) + (u.cache_read_tokens || 0);
+          if (ctx > 0) {
+            lastContext = ctx;
+            isExact = false;
+          }
+        }
+      }
+    }
+    const lastTurn = turns[turns.length - 1];
+    const lastTs = lastTurn ? Date.parse(lastTurn.created_at) : 0;
+    const idleMinutes = lastTs ? Math.floor((Date.now() - lastTs) / 60_000) : 0;
+    return {
+      latestContextTokens: lastContext,
+      exactContextUsed: isExact,
+      totalOutTokens: outSum,
+      idleNudge: {
+        show: !running && idleMinutes >= 60 && lastContext >= 300_000,
+        contextTokens: lastContext,
+        idleMinutes,
+      },
+    };
+  }, [turns, running]);
+
+  const handleSelectThread = (id: string, nextView?: ViewMode) => {
+    setSelectedThreadId(id);
+    setViewMode(nextView ?? "all");
+    setBoardOpen(false);
+    if (window.innerWidth <= 768 || window.matchMedia("(pointer: coarse)").matches) {
+      setSidebarCollapsed(true);
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && activeEl !== document.body) {
+        activeEl.blur();
+      }
+    }
+  };
+
+  const handleCreateProject = async (name: string, cwd: string) => {
+    const res = await api.createProject({ name, cwd });
+    const tRes = await api.createThread({
+      project_id: res.project.id,
+      mode: "pair",
+      primary_provider: "agy",
+      primary_model: "gemini-4-neon-high",
+      primary_effort: "high",
+      verifier_provider: "claude",
+      verifier_model: "sonnet",
+      verifier_effort: "medium",
+      auto_verify: true,
+    });
+    setProjects((prev) => [res.project, ...prev.filter((p) => p.id !== res.project.id)]);
+    setThreads((prev) => sortThreads([tRes.thread, ...prev]));
+    setSelectedThreadId(tRes.thread.id);
+    setViewMode("all");
+  };
+
+  const handleUpdateProject = async (id: string, patch: { name?: string; group_name?: ProjectGroup }) => {
+    const res = await api.updateProject(id, patch);
+    setProjects((prev) => prev.map((p) => (p.id === id ? res.project : p)));
+    if (activeProject?.id === id) setActiveProject(res.project);
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    await api.deleteProject(id);
+    setProjects((prev) => prev.filter((p) => p.id !== id));
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.project_id !== id);
+      if (activeProject?.id === id) {
+        setSelectedThreadId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleReorderProjects = async (orderedProjectIds: string[]) => {
+    const rank = new Map<string, number>();
+    orderedProjectIds.forEach((id, idx) => rank.set(id, idx));
+    setProjects((prev) =>
+      sortProjects(prev.map((p) => (rank.has(p.id) ? { ...p, sort_order: rank.get(p.id)! } : p)))
+    );
+    await api.reorder({ projects: orderedProjectIds }).catch(() => {});
+  };
+
+  const handleReorderThreads = async (orderedThreadIds: string[]) => {
+    const rank = new Map<string, number>();
+    orderedThreadIds.forEach((id, idx) => rank.set(id, idx));
+    setThreads((prev) =>
+      sortThreads(prev.map((t) => (rank.has(t.id) ? { ...t, sort_order: rank.get(t.id)! } : t)))
+    );
+    await api.reorder({ threads: orderedThreadIds }).catch(() => {});
+  };
+
+  const handleCreateThread = async (projectId: string, preset: ThreadPreset, useWorktree: boolean) => {
+    const res = await api.createThread({
+      project_id: projectId,
+      mode: preset.mode,
+      primary_provider: preset.primary_provider,
+      primary_model: preset.primary_model,
+      primary_effort: preset.primary_effort,
+      verifier_provider: preset.verifier_provider,
+      verifier_model: preset.verifier_model,
+      verifier_effort: preset.verifier_effort,
+      auto_verify: preset.auto_verify,
+      use_worktree: useWorktree,
+    });
+    setThreads((prev) => sortThreads([res.thread, ...prev]));
+    setSelectedThreadId(res.thread.id);
+    setViewMode("all");
+  };
+
+  const handleCreateFreshFromCurrent = async (customTitle?: string) => {
+    if (!activeProject || !activeThread) return;
+    const res = await api.createThread({
+      project_id: activeProject.id,
+      title: customTitle?.trim() || undefined,
+      mode: activeThread.mode,
+      primary_provider: activeThread.primary_provider,
+      primary_model: activeThread.primary_model,
+      primary_effort: activeThread.primary_effort,
+      verifier_provider: activeThread.verifier_provider,
+      verifier_model: activeThread.verifier_model,
+      verifier_effort: activeThread.verifier_effort,
+      auto_verify: Boolean(activeThread.auto_verify),
+      allow_tests: Boolean(activeThread.allow_tests),
+      claude_perm_mode: activeThread.claude_perm_mode,
+    });
+    setThreads((prev) => sortThreads([res.thread, ...prev]));
+    setSelectedThreadId(res.thread.id);
+    setViewMode("all");
+  };
+
+  const handleRenameThread = async (id: string, title: string) => {
+    const res = await api.updateThread(id, { title });
+    setThreads((prev) => sortThreads(prev.map((t) => (t.id === id ? res.thread : t))));
+    if (activeThread?.id === id) setActiveThread(res.thread);
+  };
+
+  const handleTogglePin = async (id: string, nextPinned: boolean) => {
+    const res = await api.updateThread(id, { pinned: nextPinned });
+    setThreads((prev) => sortThreads(prev.map((t) => (t.id === id ? res.thread : t))));
+    if (activeThread?.id === id) setActiveThread(res.thread);
+  };
+
+  const handleToggleArchive = async (id: string, nextArchived: boolean) => {
+    const res = await api.updateThread(id, { archived: nextArchived });
+    setThreads((prev) => sortThreads(prev.map((t) => (t.id === id ? res.thread : t))));
+    if (activeThread?.id === id) {
+      setActiveThread(res.thread);
+      if (nextArchived) {
+        const nextActive = threads.find((t) => t.id !== id && !t.archived);
+        if (nextActive) setSelectedThreadId(nextActive.id);
+      }
+    }
+  };
+
+  const handleResolvePermission = async (requestId: string, optionId: string | null) => {
+    if (!activeThread) return;
+    setPendingPermissions((prev) => prev.filter((p) => p.id !== requestId));
+    try {
+      await api.resolvePermission(activeThread.id, requestId, optionId);
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "승인 응답 전송 실패");
+    }
+  };
+
+  const handleDeleteThread = async (id: string) => {
+    await api.deleteThread(id);
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (selectedThreadId === id) setSelectedThreadId(next[0]?.id ?? null);
+      return next;
+    });
+  };
+
+  const handleUpdateThread = async (patch: Parameters<typeof api.updateThread>[1]) => {
+    if (!activeThread) return;
+    setErrorBanner("");
+    try {
+      const res = await api.updateThread(activeThread.id, patch);
+      setActiveThread(res.thread);
+      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "설정 변경 실패");
+    }
+  };
+
+  const handleSend = async (
+    prompt: string,
+    target: "primary" | "verifier",
+    attachments: string[],
+    opts?: { steer?: boolean; interrupt?: boolean }
+  ): Promise<boolean> => {
+    if (!activeThread) return false;
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      void Notification.requestPermission().catch(() => {});
+    }
+    if (concurrentRuns >= 5 && !opts?.steer && !opts?.interrupt) {
+      setErrorBanner("동시 실행 세션이 5개 상한에 도달했습니다. 16GB 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다.");
+    } else {
+      setErrorBanner("");
+    }
+    if (rewindUndo?.threadId === activeThread.id) {
+      setRewindUndo(null);
+      setInfoBanner("");
+    }
+    try {
+      await api.sendMessage(activeThread.id, {
+        prompt,
+        target,
+        autoVerify: activeThread.mode === "pair" && Boolean(activeThread.auto_verify),
+        attachments: attachments.length > 0 ? attachments : undefined,
+        steer: opts?.steer,
+        interrupt: opts?.interrupt,
+      });
+      return true;
+    } catch (ex) {
+      if (!opts?.steer && !opts?.interrupt) {
+        setErrorBanner(ex instanceof Error ? ex.message : "메시지 전송 실패");
+      }
+      return false;
+    }
+  };
+
+  const handleRewind = async (turnId: string) => {
+    if (!activeThread) return;
+    setErrorBanner("");
+    try {
+      const res = await api.rewindThread(activeThread.id, turnId);
+      setActiveThread(res.thread);
+      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+      setTurns(res.turns);
+      setHandoffs(res.handoffs);
+      setRunning(false);
+      setRunStage("");
+      setComposerPrefill({ text: res.restoredPrompt, nonce: Date.now() });
+      setRewindUndo({
+        threadId: activeThread.id,
+        undoToken: res.undoToken,
+        removedCount: res.removedCount,
+      });
+      setInfoBanner("이 시점으로 대화를 되돌렸습니다. 원문을 입력창에 복원했습니다.");
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "메시지 되돌리기 실패");
+    }
+  };
+
+  const handleUndoRewind = async () => {
+    if (!activeThread || !rewindUndo || rewindUndo.threadId !== activeThread.id) return;
+    setErrorBanner("");
+    try {
+      const res = await api.undoRewindThread(activeThread.id, rewindUndo.undoToken);
+      setActiveThread(res.thread);
+      setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+      setTurns(res.turns);
+      setHandoffs(res.handoffs);
+      setRewindUndo(null);
+      setInfoBanner("되돌리기를 취소해 원래 대화를 복원했습니다.");
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "되돌리기 취소 실패");
+    }
+  };
+
+  const handleSlashAction = (action: SlashAction) => {
+    setErrorBanner("");
+    if (action.type === "go") {
+      const q = action.query.trim();
+      if (!q) {
+        setGoPalette({ open: true, query: "" });
+        return;
+      }
+      const matches = rankGoThreads(q, threads, projects, 15);
+      if (
+        matches.length === 1 ||
+        (matches.length > 1 && matches[0].score < matches[1].score && matches[0].score <= 3)
+      ) {
+        handleSelectThread(matches[0].thread.id);
+      } else {
+        setGoPalette({ open: true, query: q });
+      }
+      return;
+    }
+
+    if (action.type === "compact") {
+      if (!activeThread) return;
+      setInfoBanner("세션 문맥을 압축하는 중입니다...");
+      void api
+        .compactSession(activeThread.id, { role: "primary", focus: action.focus })
+        .then((res) => {
+          setInfoBanner(res.message);
+        })
+        .catch((ex) => {
+          setInfoBanner("");
+          setErrorBanner(ex instanceof Error ? ex.message : "문맥 압축 실패");
+        });
+      return;
+    }
+
+    if (action.type === "clear") {
+      void handleResetSession("both")
+        .then(() => {
+          setInfoBanner("세션 문맥을 초기화했습니다. 다음 메시지부터 새 대화로 시작합니다.");
+        })
+        .catch((ex) => {
+          setErrorBanner(ex instanceof Error ? ex.message : "세션 초기화 실패");
+        });
+      return;
+    }
+
+    if (action.type === "model") {
+      const q = action.query.trim().toLowerCase();
+      for (const p of providers) {
+        if (!p.installed) continue;
+        const found = p.models.find(
+          (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
+        );
+        if (found) {
+          void handleUpdateThread({ primary_provider: p.id, primary_model: found.id }).then(() => {
+            setInfoBanner(`모델을 ${found.label}(으)로 변경했습니다.`);
+          });
+          return;
+        }
+        if (p.id === q || (q === "neon" && p.id === "agy")) {
+          const first = p.models[0];
+          if (first) {
+            void handleUpdateThread({ primary_provider: p.id, primary_model: first.id }).then(() => {
+              setInfoBanner(`모델을 ${first.label}(으)로 변경했습니다.`);
+            });
+            return;
+          }
+        }
+      }
+      setErrorBanner(`일치하는 모델을 찾지 못했습니다: ${action.query}`);
+      return;
+    }
+
+    if (action.type === "effort") {
+      const norm = action.level.trim().toLowerCase();
+      const mapped = norm === "med" ? "medium" : norm;
+      if (mapped !== "low" && mapped !== "medium" && mapped !== "high" && mapped !== "max") {
+        setErrorBanner("추론 강도는 low, medium, high, max 중 하나를 입력해 주세요 (예: /effort high).");
+        return;
+      }
+      void handleUpdateThread({ primary_effort: mapped }).then(() => {
+        setInfoBanner(`추론 강도를 ${mapped}(으)로 변경했습니다.`);
+      });
+      return;
+    }
+
+    if (action.type === "group") {
+      if (!activeProject) return;
+      const g = action.group.trim();
+      const valid: ProjectGroup[] = ["Main", "회사", "개발", "학교", "생활"];
+      const matched = valid.find((v) => v.toLowerCase() === g.toLowerCase());
+      if (!matched) {
+        setErrorBanner("그룹은 Main, 회사, 개발, 학교, 생활 중 하나를 입력해 주세요 (예: /group 회사).");
+        return;
+      }
+      void handleUpdateProject(activeProject.id, { group_name: matched }).then(() => {
+        setInfoBanner(`"${activeProject.name}" 프로젝트를 "${matched}" 그룹으로 이동했습니다.`);
+      });
+      return;
+    }
+
+    if (action.type === "usage") {
+      setInfoBanner("사용량 정보를 조회하는 중입니다...");
+      void api
+        .getUsage()
+        .then((u) => {
+          const geminiParts = u.agyQuota
+            .filter((q) => q.group.toLowerCase().includes("gemini"))
+            .map((q) => `${q.metric.includes("Weekly") ? "주간" : "5시간"} ${q.remaining}`);
+          const tokPart =
+            latestContextTokens > 0 || totalOutTokens > 0
+              ? `현재 세션 입력 ${formatTokenShort(latestContextTokens)}, 출력 ${formatTokenShort(totalOutTokens)} (${turns.length}턴)`
+              : "현재 세션 토큰 기록 없음";
+          const agyPart = geminiParts.length > 0 ? `Gemini 잔여(${geminiParts.join(", ")})` : "";
+          const srvPart = `서버 ${u.server.rssMB} MB`;
+          setInfoBanner([tokPart, agyPart, srvPart].filter(Boolean).join(" | "));
+        })
+        .catch((ex) => {
+          setInfoBanner("");
+          setErrorBanner(ex instanceof Error ? ex.message : "사용량 조회 실패");
+        });
+      return;
+    }
+
+    if (action.type === "status") {
+      if (!activeThread || !activeProject) return;
+      const parts = [
+        `프로젝트: ${activeProject.name}`,
+        `주 모델: ${activeThread.primary_provider}/${activeThread.primary_model} (${activeThread.primary_effort})`,
+        activeThread.mode === "pair"
+          ? `검증기: ${activeThread.verifier_provider}/${activeThread.verifier_model} (${activeThread.verifier_effort}, 자동검증 ${activeThread.auto_verify ? "켜짐" : "꺼짐"})`
+          : "모드: 단독",
+        `세션 ID: ${activeThread.primary_sid ? activeThread.primary_sid.slice(0, 8) : "미시작"}`,
+      ];
+      setInfoBanner(parts.join(" | "));
+      return;
+    }
+
+    if (action.type === "stop") {
+      if (!running) {
+        setInfoBanner("현재 실행 중인 작업이 없습니다.");
+        return;
+      }
+      void handleAbort().then(() => {
+        setInfoBanner("실행 중인 작업에 중단 신호를 보냈습니다.");
+      });
+      return;
+    }
+
+    if (action.type === "drawer") {
+      setDrawerTab(action.tab);
+      setDrawerOpen(true);
+      if (window.innerWidth < 1320) setSidebarCollapsed(true);
+      return;
+    }
+
+    if (action.type === "split") {
+      if (activeThread?.mode === "pair") {
+        setViewMode((v) => (v === "split" ? "all" : "split"));
+      } else {
+        setInfoBanner("단독 세션에서는 분할 보기를 쓸 수 없습니다. 하단 검증 설정에서 페어 모드로 전환해 주세요.");
+      }
+      return;
+    }
+
+    if (action.type === "verify") {
+      const lastPrimary = [...turns].reverse().find((t) => t.role === "primary" && t.status === "done");
+      if (!lastPrimary) {
+        setErrorBanner("검증할 주 에이전트 응답이 아직 없습니다.");
+        return;
+      }
+      void handleHandoff(lastPrimary.id, "verifier");
+      return;
+    }
+
+    if (action.type === "new") {
+      void handleCreateFreshFromCurrent(action.title);
+      return;
+    }
+
+    if (action.type === "spawn") {
+      const projQ = action.projectQuery.trim();
+      const promptText = action.prompt.trim();
+      if (!projQ || !promptText) {
+        setErrorBanner("형식: /spawn <프로젝트> <지시 내용> (예: /spawn frontend 테스트 돌려줘)");
+        return;
+      }
+      const targetProj = projects
+        .map((p) => ({ p, score: scoreGoMatch(projQ, p.name) }))
+        .filter((x): x is { p: ProjectRecord; score: number } => x.score !== null)
+        .sort((a, b) => a.score - b.score)[0]?.p;
+      if (!targetProj) {
+        setErrorBanner(`일치하는 프로젝트를 찾지 못했습니다: ${projQ}`);
+        return;
+      }
+      void (async () => {
+        try {
+          const created = await api.createThread({
+            project_id: targetProj.id,
+            title: promptText.slice(0, 36),
+            mode: targetProj.default_mode,
+            primary_provider: targetProj.default_provider,
+            primary_effort: "high",
+            auto_verify: targetProj.default_mode === "pair",
+          });
+          setThreads((prev) => sortThreads([created.thread, ...prev]));
+          await api.sendMessage(created.thread.id, {
+            prompt: promptText,
+            target: "primary",
+            autoVerify: created.thread.mode === "pair" && Boolean(created.thread.auto_verify),
+          });
+          setInfoBanner(`"${targetProj.name}"에 작업 세션을 띄웠습니다. 하단 실행 띠에서 클릭해 이동할 수 있습니다.`);
+        } catch (ex) {
+          setErrorBanner(ex instanceof Error ? ex.message : "작업 세션 생성 실패");
+        }
+      })();
+      return;
+    }
+
+    if (action.type === "archive") {
+      if (!activeThread) return;
+      void handleToggleArchive(activeThread.id, true).then(() => {
+        setInfoBanner(`"${activeThread.title}" 세션을 아카이브했습니다.`);
+      });
+      return;
+    }
+
+    if (action.type === "find") {
+      setThreadSearchOpen(true);
+      return;
+    }
+
+    if (action.type === "export") {
+      if (!activeThread) return;
+      const lines = [`# ${activeThread.title}`, ""];
+      for (const t of turns) {
+        if (t.role === "system") {
+          lines.push("---", "", `_${t.response}_`, "");
+        } else if (t.role === "user") {
+          lines.push("## User", "", t.prompt, "");
+        } else {
+          lines.push(`## ${t.provider || "agent"} (${t.model || ""})`, "", t.response, "");
+        }
+      }
+      const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${activeThread.title.replace(/[^\w가-힣-]+/g, "_")}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setInfoBanner("현재 대화를 Markdown 파일로 저장했습니다.");
+      return;
+    }
+
+    if (action.type === "rename") {
+      if (!activeThread) return;
+      if (!action.title.trim()) {
+        setErrorBanner("새 제목을 입력해 주세요 (예: /rename 배포 점검).");
+        return;
+      }
+      void handleRenameThread(activeThread.id, action.title.trim()).then(() => {
+        setInfoBanner(`세션 이름을 "${action.title.trim()}"(으)로 변경했습니다.`);
+      });
+      return;
+    }
+
+    if (action.type === "pin") {
+      if (!activeThread) return;
+      const next = !activeThread.pinned;
+      void handleTogglePin(activeThread.id, next).then(() => {
+        setInfoBanner(next ? "세션을 상단에 고정했습니다." : "세션 고정을 해제했습니다.");
+      });
+      return;
+    }
+
+    if (action.type === "help") {
+      setInfoBanner(
+        "명령어: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)"
+      );
+    }
+  };
+
+  const handleHandoff = async (fromTurnId: string, target: "primary" | "verifier") => {
+    if (!activeThread) return;
+    setErrorBanner("");
+    try {
+      await api.handoff(activeThread.id, { fromTurnId, target });
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "핸드오프 실패");
+    }
+  };
+
+  const handleRetry = async (turnId: string) => {
+    if (!activeThread) return;
+    setErrorBanner("");
+    try {
+      await api.retryTurn(activeThread.id, turnId);
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "재시도 실패");
+    }
+  };
+
+  const handleAbort = async () => {
+    if (!activeThread) return;
+    setRunStage("중단 요청 중...");
+    try {
+      const res = await api.abort(activeThread.id);
+      if (!res.stopped) {
+        setRunStage("");
+      }
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : "작업 중단 요청에 실패했습니다.");
+    }
+  };
+
+  const handleResetSession = async (role: "primary" | "verifier" | "both") => {
+    if (!activeThread) return;
+    const res = await api.resetSession(activeThread.id, role);
+    setActiveThread(res.thread);
+    setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+    if (res.clearTurn) {
+      const added = res.clearTurn;
+      setTurns((prev) => (prev.some((t) => t.id === added.id) ? prev : [...prev, added]));
+    }
+  };
+
+  const handleForkClaude = async (role: "primary" | "verifier", sourceSid: string) => {
+    if (!activeThread) return;
+    await api.forkClaude(activeThread.id, role, sourceSid);
+    await loadThreadDetail(activeThread.id);
+  };
+
+  const shortName = (p: "claude" | "agy" | "codex") =>
+    p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
+
+  const topbarTokenLabel =
+    latestContextTokens > 0 || totalOutTokens > 0
+      ? [
+          latestContextTokens > 0
+            ? `${exactContextUsed || activeThread?.primary_provider !== "agy" ? "문맥" : "입력 누적"} ${formatTokenShort(latestContextTokens)}`
+            : "",
+          totalOutTokens > 0 ? `출력 ${formatTokenShort(totalOutTokens)}` : "",
+        ]
+          .filter(Boolean)
+          .join(", ")
+      : "";
+
+  const showProjectMeta =
+    activeProject && activeThread && (activeProject.name !== activeThread.title || Boolean(activeThread.worktree_branch));
+
+  const handleDrawerWidthChange = useCallback((next: number) => {
+    setDrawerWidth(next);
+    localStorage.setItem("bridge-drawer-width", String(next));
+  }, []);
+
+  const handleSyncPreviewFile = useCallback(
+    (next: { path: string; lineHint?: string } | null) => {
+      updateThreadDrawer(drawerThreadId, (prev) => {
+        if (!next) {
+          return prev.previewFile === null ? prev : { ...prev, previewFile: null };
+        }
+        if (prev.previewFile?.path === next.path && prev.previewFile?.lineHint === next.lineHint) {
+          return prev;
+        }
+        return {
+          ...prev,
+          previewFile: { ...next, nonce: prev.previewFile?.nonce ?? 0 },
+        };
+      });
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const handleSyncBrowserUrl = useCallback(
+    (url: string | null) => {
+      updateThreadDrawer(drawerThreadId, (prev) => {
+        if (!url) {
+          return prev.browserUrl === null ? prev : { ...prev, browserUrl: null };
+        }
+        if (prev.browserUrl?.url === url) return prev;
+        return {
+          ...prev,
+          browserUrl: { url, nonce: prev.browserUrl?.nonce ?? 0 },
+        };
+      });
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const handlePreviewFile = useCallback(
+    (filePath: string, lineHint?: string) => {
+      updateThreadDrawer(drawerThreadId, (prev) => ({
+        ...prev,
+        open: true,
+        tab: "files",
+        inlineArtifact: null,
+        previewFile: { path: filePath, lineHint, nonce: Date.now() },
+      }));
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const handlePreviewArtifact = useCallback(
+    (artifact: Omit<InlineArtifactPayload, "nonce">) => {
+      updateThreadDrawer(drawerThreadId, (prev) => ({
+        ...prev,
+        open: true,
+        tab: "files",
+        previewFile: null,
+        inlineArtifact: { ...artifact, nonce: Date.now() },
+      }));
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const handleClearArtifact = useCallback(() => {
+    updateThreadDrawer(drawerThreadId, (prev) =>
+      prev.inlineArtifact === null ? prev : { ...prev, inlineArtifact: null }
+    );
+  }, [drawerThreadId, updateThreadDrawer]);
+
+  const handlePreviewUrl = useCallback(
+    (url: string) => {
+      updateThreadDrawer(drawerThreadId, (prev) => ({
+        ...prev,
+        open: true,
+        tab: "browser",
+        browserUrl: { url, nonce: Date.now() },
+      }));
+    },
+    [drawerThreadId, updateThreadDrawer]
+  );
+
+  const activeSubagents = useMemo<SubagentSummary[]>(() => {
+    const isSubagentTool = (name: string) => name === "invoke_subagent" || name === "Agent" || name === "Task";
+    // Find latest running turn or latest turn that spawned subagents
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      if (turn.role === "user" || !turn.tool_events_json || turn.tool_events_json === "[]") continue;
+      let tools: ToolEventItem[] = [];
+      try {
+        tools = JSON.parse(turn.tool_events_json) as ToolEventItem[];
+      } catch {
+        continue;
+      }
+      const subTools = tools.filter((t) => isSubagentTool(t.name));
+      if (subTools.length === 0) continue;
+      const turnRunning = turn.status === "running" || (running && i === turns.length - 1);
+      return subTools.map((t) => {
+        let role = "";
+        let prompt = "";
+        if (t.detail) {
+          try {
+            const p = JSON.parse(t.detail) as Record<string, unknown>;
+            if (typeof p.Role === "string" && p.Role.trim()) role = p.Role.trim();
+            else if (typeof p.subagent_type === "string" && p.subagent_type.trim()) role = p.subagent_type.trim();
+            else if (typeof p.TypeName === "string" && p.TypeName.trim()) role = p.TypeName.trim();
+            if (typeof p.Prompt === "string") prompt = p.Prompt.trim();
+            else if (typeof p.prompt === "string") prompt = p.prompt.trim();
+            else if (typeof p.description === "string") prompt = p.description.trim();
+          } catch {
+            // ignore
+          }
+        }
+        const m = t.summary.match(/^서브에이전트\(([^)]+)\):\s*(.*)$/);
+        if (!role && m) role = m[1].trim();
+        if (!role) {
+          const m2 = t.summary.match(/^서브에이전트\(([^)]+)\)/);
+          role = m2 ? m2[1].trim() : "하위 에이전트";
+        }
+        const task = (m?.[2] || prompt || t.summary).replace(/\s+/g, " ").trim().slice(0, 120);
+        const status: "running" | "done" | "error" =
+          t.status === "error"
+            ? "error"
+            : t.status === "running" || (t.name === "invoke_subagent" && turnRunning)
+              ? "running"
+              : "done";
+        return { id: t.id, role, task, prompt: prompt || undefined, status, toolName: t.name };
+      });
+    }
+    return activeThread?.subagents ?? [];
+  }, [turns, running, activeThread?.subagents]);
+
+  const runningSubagentCount = activeSubagents.filter((s) => s.status === "running").length;
+
+  const sidebarThreads = useMemo(
+    () =>
+      threads.map((t) =>
+        t.id === selectedThreadId && activeSubagents.length > 0 && (t.running || running)
+          ? { ...t, subagents: activeSubagents }
+          : t
+      ),
+    [threads, selectedThreadId, activeSubagents, running]
+  );
+
+  const detectedUrls = useMemo(() => {
+    const found: string[] = [];
+    const seen = new Set<string>();
+    const re = /https?:\/\/(?:localhost|127\.0\.0\.1|[\w.-]+\.ts\.net)(?::\d+)?(?:\/[^\s)"'`<>]*)?/gi;
+    for (let i = turns.length - 1; i >= Math.max(0, turns.length - 12); i--) {
+      const txt = `${turns[i].prompt || ""}\n${turns[i].response || ""}`;
+      const matches = txt.match(re);
+      if (!matches) continue;
+      for (const m of matches) {
+        const clean = m.replace(/[.,;:!?)]+$/, "");
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          found.push(clean);
+        }
+        if (found.length >= 4) return found;
+      }
+    }
+    return found;
+  }, [turns]);
+
+  const handleShellTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (window.innerWidth > 768 || e.touches.length !== 1 || drawerOpen || drawerMounted || goPalette.open) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    const targetEl = e.target as HTMLElement | null;
+    if (sidebarCollapsed && targetEl?.closest("pre, table, code, input, textarea")) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const edge = touch.clientX <= 36;
+    if (sidebarCollapsed && !edge) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const panelW = sidebarAsideRef.current?.offsetWidth || Math.min(window.innerWidth * 0.84, 316);
+    const now = performance.now();
+    swipeStartRef.current = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      lastT: now,
+      vx: 0,
+      edge,
+      open: !sidebarCollapsed,
+      panelW,
+      locked: false,
+      aborted: false,
+    };
+  };
+
+  const handleShellTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const drag = swipeStartRef.current;
+    if (!drag || drag.aborted || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - drag.startX;
+    const dy = touch.clientY - drag.startY;
+    if (!drag.locked) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dy) > Math.abs(dx) * 0.9) {
+        drag.aborted = true;
+        return;
+      }
+      if (!drag.open && dx <= 0) {
+        drag.aborted = true;
+        return;
+      }
+      if (drag.open && dx >= 0) {
+        drag.aborted = true;
+        return;
+      }
+      drag.locked = true;
+      if (!drag.open) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && activeEl !== document.body) activeEl.blur();
+      }
+      if (sidebarAsideRef.current) sidebarAsideRef.current.dataset.dragging = "1";
+      if (backdropRef.current) backdropRef.current.dataset.dragging = "1";
+    }
+    const now = performance.now();
+    const dt = now - drag.lastT;
+    if (dt > 0) {
+      drag.vx = 0.65 * ((touch.clientX - drag.lastX) / dt) + 0.35 * drag.vx;
+      drag.lastX = touch.clientX;
+      drag.lastT = now;
+    }
+    const progress = drag.open
+      ? Math.max(0, Math.min(1, 1 + dx / drag.panelW))
+      : Math.max(0, Math.min(1, dx / drag.panelW));
+    const tx = -drag.panelW * (1 - progress);
+    if (sidebarAsideRef.current) {
+      sidebarAsideRef.current.style.transform = `translate3d(${tx}px, 0, 0)`;
+    }
+    if (backdropRef.current) {
+      backdropRef.current.style.opacity = String(progress);
+      backdropRef.current.style.pointerEvents = progress > 0.02 ? "auto" : "none";
+    }
+  };
+
+  const handleShellTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const drag = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!drag || !drag.locked) return;
+    const touch = e.changedTouches[0];
+    const dx = touch ? touch.clientX - drag.startX : 0;
+    const progress = drag.open
+      ? Math.max(0, Math.min(1, 1 + dx / drag.panelW))
+      : Math.max(0, Math.min(1, dx / drag.panelW));
+    const shouldOpen = drag.open
+      ? !(progress < 0.68 || drag.vx < -0.35)
+      : progress > 0.32 || drag.vx > 0.35;
+
+    if (sidebarAsideRef.current) {
+      delete sidebarAsideRef.current.dataset.dragging;
+      sidebarAsideRef.current.style.transform = "";
+    }
+    if (backdropRef.current) {
+      delete backdropRef.current.dataset.dragging;
+      backdropRef.current.style.opacity = "";
+      backdropRef.current.style.pointerEvents = "";
+    }
+    setSidebarCollapsed(!shouldOpen);
+  };
+
+  return (
+    <div
+      className="app-shell"
+      onTouchStart={handleShellTouchStart}
+      onTouchMove={handleShellTouchMove}
+      onTouchEnd={handleShellTouchEnd}
+      onTouchCancel={handleShellTouchEnd}
+    >
+      <div
+        ref={backdropRef}
+        className={`mobile-backdrop ${!sidebarCollapsed ? "is-open" : ""}`}
+        onClick={() => setSidebarCollapsed(true)}
+        aria-hidden="true"
+      />
+      <Sidebar
+        asideRef={sidebarAsideRef}
+        collapsed={sidebarCollapsed}
+        width={sidebarWidth}
+        onWidthChange={handleSidebarWidthChange}
+        projects={projects}
+        threads={sidebarThreads}
+        selectedThreadId={selectedThreadId}
+        activeView={viewMode}
+        health={health}
+        concurrentRuns={concurrentRuns}
+        theme={theme}
+        onToggleTheme={() => setThemePref(theme === "dark" ? "light" : "dark")}
+        onOpenGoPalette={() => setGoPalette({ open: true, query: "" })}
+        onSelectThread={handleSelectThread}
+        onInspectSubagent={(targetThreadId, subagentId) => {
+          updateThreadDrawer(targetThreadId, (prev) => ({
+            ...prev,
+            open: true,
+            tab: "env",
+            focusedSubagentId: subagentId,
+          }));
+          void refreshEnv();
+        }}
+        onCreateThread={handleCreateThread}
+        onRenameThread={handleRenameThread}
+        onTogglePin={handleTogglePin}
+        onToggleArchive={handleToggleArchive}
+        onDeleteThread={handleDeleteThread}
+        onCreateProject={handleCreateProject}
+        onUpdateProject={handleUpdateProject}
+        onDeleteProject={handleDeleteProject}
+        onReorderProjects={handleReorderProjects}
+        onReorderThreads={handleReorderThreads}
+      />
+
+      <main className="main-area">
+        {activeThread && activeProject ? (
+          <>
+            <header className="topbar">
+              <div className="topbar-left">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="사이드바 토글 (Cmd+B)"
+                  onClick={() => setSidebarCollapsed((v) => !v)}
+                >
+                  <PanelLeft size={15} />
+                </button>
+                {(running || pendingPermissions.length > 0) && (
+                  <span
+                    className={`dot mobile-status-dot ${pendingPermissions.length > 0 ? "waiting" : "running"}`}
+                  />
+                )}
+                {topbarEditingTitle ? (
+                  <input
+                    className="topbar-title-input"
+                    value={topbarTitleDraft}
+                    onChange={(e) => setTopbarTitleDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = topbarTitleDraft.trim();
+                      setTopbarEditingTitle(false);
+                      if (next && next !== activeThread.title) {
+                        void handleRenameThread(activeThread.id, next);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        setTopbarEditingTitle(false);
+                      }
+                    }}
+                    autoFocus
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="topbar-title-btn"
+                    title="클릭해서 세션 이름 변경"
+                    onClick={() => {
+                      setTopbarTitleDraft(activeThread.title);
+                      setTopbarEditingTitle(true);
+                    }}
+                  >
+                    <span className="topbar-title">{activeThread.title}</span>
+                    <Pencil size={11} className="topbar-title-edit-icon" />
+                  </button>
+                )}
+                {showProjectMeta && (
+                  <span className="topbar-meta">
+                    {activeProject.name !== activeThread.title ? activeProject.name : ""}
+                    {activeThread.worktree_branch ? ` (${activeThread.worktree_branch})` : ""}
+                  </span>
+                )}
+                {topbarTokenLabel && (
+                  <button
+                    type="button"
+                    className="topbar-ctx-btn"
+                    title="오른쪽 사이드바에서 컨텍스트 상세 보기"
+                    onClick={() => {
+                      setDrawerOpen(true);
+                      setDrawerTab("env");
+                      void refreshEnv();
+                    }}
+                  >
+                    {latestContextTokens > 0 && (
+                      <span className="topbar-ctx-bar" aria-hidden="true">
+                        <span
+                          className="topbar-ctx-fill"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (latestContextTokens /
+                                  (activeThread.primary_provider === "agy" ? 1_048_576 : 1_000_000)) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </span>
+                    )}
+                    <span className="topbar-ctx-desktop">{topbarTokenLabel}</span>
+                    {latestContextTokens > 0 && (
+                      <span className="topbar-ctx-mobile">
+                        {Math.min(
+                          100,
+                          Math.round(
+                            (latestContextTokens /
+                              (activeThread.primary_provider === "agy" ? 1_048_576 : 1_000_000)) *
+                              100
+                          )
+                        )}
+                        %
+                      </span>
+                    )}
+                  </button>
+                )}
+                {runningSubagentCount > 0 && (
+                  <button
+                    type="button"
+                    className="topbar-subagent-btn"
+                    title="실행 중인 하위 에이전트 보기"
+                    onClick={() => {
+                      setDrawerOpen(true);
+                      setDrawerTab("env");
+                      void refreshEnv();
+                    }}
+                  >
+                    <span className="dot running" />
+                    <span>하위 에이전트 {runningSubagentCount}</span>
+                  </button>
+                )}
+              </div>
+              <div className="topbar-right">
+                {activeThread.mode === "pair" && (
+                  <div className="quiet-tabs">
+                    <button
+                      type="button"
+                      className={viewMode === "all" ? "active" : ""}
+                      onClick={() => setViewMode("all")}
+                    >
+                      통합
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === "split" ? "active" : ""}
+                      onClick={() => setViewMode("split")}
+                    >
+                      분할
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === "primary" ? "active" : ""}
+                      onClick={() => setViewMode("primary")}
+                    >
+                      {shortName(activeThread.primary_provider)}
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === "verifier" ? "active" : ""}
+                      onClick={() => setViewMode("verifier")}
+                    >
+                      {shortName(activeThread.verifier_provider)}
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className={`icon-btn ${boardOpen ? "active" : ""}`}
+                  onClick={() => setBoardOpen((v) => !v)}
+                  title="통합 세션 보드 및 예약 작업 (Cmd+Shift+M)"
+                >
+                  <LayoutGrid size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${threadSearchOpen ? "active" : ""}`}
+                  onClick={() => setThreadSearchOpen((v) => !v)}
+                  title="대화 내 검색 (Cmd+F)"
+                >
+                  <Search size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${drawerOpen ? "active" : ""}`}
+                  onClick={toggleDrawer}
+                  title="Diff, 환경, 세션 관리 (Cmd+D)"
+                >
+                  <PanelRight size={15} />
+                  <span className="topbar-panel-label">패널</span>
+                </button>
+              </div>
+            </header>
+
+            {threadSearchOpen && (
+              <div className="thread-search-bar">
+                <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <input
+                  type="text"
+                  autoFocus
+                  value={threadSearchQuery}
+                  onChange={(e) => {
+                    setThreadSearchQuery(e.target.value);
+                    setSearchMatchIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setThreadSearchOpen(false);
+                      setThreadSearchQuery("");
+                    } else if (e.key === "Enter" && searchMatchCount > 0) {
+                      e.preventDefault();
+                      setSearchMatchIdx((i) =>
+                        e.shiftKey
+                          ? (i - 1 + searchMatchCount) % searchMatchCount
+                          : (i + 1) % searchMatchCount
+                      );
+                    }
+                  }}
+                  placeholder="현재 대화에서 텍스트 검색 (Enter 다음, Shift+Enter 이전, Esc 닫기)"
+                />
+                {threadSearchQuery && (
+                  <span className="topbar-meta">
+                    {searchMatchCount > 0
+                      ? `${(searchMatchIdx % searchMatchCount) + 1} / ${searchMatchCount}`
+                      : "0건"}
+                  </span>
+                )}
+                {searchMatchCount > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="이전 일치 (Shift+Enter)"
+                      onClick={() =>
+                        setSearchMatchIdx((i) => (i - 1 + searchMatchCount) % searchMatchCount)
+                      }
+                    >
+                      <ChevronUp size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="다음 일치 (Enter)"
+                      onClick={() => setSearchMatchIdx((i) => (i + 1) % searchMatchCount)}
+                    >
+                      <ChevronDown size={13} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => {
+                    setThreadSearchOpen(false);
+                    setThreadSearchQuery("");
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
+
+            {errorBanner && (
+              <div className="error-banner">
+                <span>{errorBanner}</span>
+                <button type="button" className="icon-btn" onClick={() => setErrorBanner("")}>
+                  닫기
+                </button>
+              </div>
+            )}
+
+            {infoBanner && (
+              <div className="info-banner">
+                <span>{infoBanner}</span>
+                <div className="info-banner-actions">
+                  {rewindUndo && rewindUndo.threadId === activeThread.id && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => void handleUndoRewind()}
+                    >
+                      되돌리기 취소
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      setInfoBanner("");
+                      setRewindUndo(null);
+                    }}
+                  >
+                    닫기
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="workspace-body">
+              {boardOpen ? (
+                <MissionBoard
+                  projects={projects}
+                  onSelectThread={(id) => handleSelectThread(id)}
+                  onClose={() => setBoardOpen(false)}
+                />
+              ) : (
+                <section className="chat-column">
+                  <ThreadView
+                    thread={activeThread}
+                    turns={turns}
+                    handoffs={handoffs}
+                    viewMode={viewMode}
+                    running={running}
+                    searchQuery={threadSearchOpen ? threadSearchQuery : ""}
+                    activeSearchIndex={searchMatchIdx}
+                    onSearchCountChange={setSearchMatchCount}
+                    onHandoff={handleHandoff}
+                    onRetry={handleRetry}
+                    onRewind={(turnId) => void handleRewind(turnId)}
+                    projectCwd={activeThread.worktree_path || activeProject.cwd}
+                    onPreviewFile={handlePreviewFile}
+                    onPreviewUrl={handlePreviewUrl}
+                    onPreviewArtifact={handlePreviewArtifact}
+                  />
+                  <Composer
+                    thread={activeThread}
+                    projectId={activeProject.id}
+                    providers={providers}
+                    running={running}
+                    runStage={runStage}
+                    agentBandItems={mergedBandItems}
+                    pendingPermissions={pendingPermissions}
+                    concurrentRuns={concurrentRuns}
+                    idleNudge={idleNudge}
+                    onSend={handleSend}
+                    prefillRequest={composerPrefill}
+                    onAbort={handleAbort}
+                    onResolvePermission={(reqId, optId) => void handleResolvePermission(reqId, optId)}
+                    onSlashAction={handleSlashAction}
+                    onSelectThread={(id) => handleSelectThread(id)}
+                    onStartFreshSession={() => void handleCreateFreshFromCurrent()}
+                    onUpdateThread={handleUpdateThread}
+                  />
+                </section>
+              )}
+
+              {(drawerOpen || drawerMounted) && (
+                <RightDrawer
+                  key={activeThread.id}
+                  mobileVisible={drawerVisualOpen}
+                  project={activeProject}
+                  thread={activeThread}
+                  theme={theme}
+                  health={health}
+                  git={git}
+                  env={envReport}
+                  activeTab={drawerTab}
+                  onTabChange={setDrawerTab}
+                  drawerWidth={drawerWidth}
+                  onDrawerWidthChange={handleDrawerWidthChange}
+                  previewRequest={previewRequest}
+                  artifactRequest={artifactRequest}
+                  browserRequest={browserRequest}
+                  onPreviewFileChange={handleSyncPreviewFile}
+                  onClearArtifact={handleClearArtifact}
+                  onBrowserUrlChange={handleSyncBrowserUrl}
+                  subagents={activeSubagents}
+                  focusedSubagentId={focusedSubagentId}
+                  detectedUrls={detectedUrls}
+                  onRefreshGit={() => void refreshGit()}
+                  onRefreshEnv={() => void refreshEnv()}
+                  onUpdateThread={handleUpdateThread}
+                  onRenameThread={async (nextTitle) => {
+                    if (!activeThread) return;
+                    await handleRenameThread(activeThread.id, nextTitle);
+                  }}
+                  onAutoTitleThread={async () => {
+                    if (!activeThread) return;
+                    const res = await api.autoTitleThread(activeThread.id);
+                    setThreads((prev) => sortThreads(prev.map((t) => (t.id === res.thread.id ? res.thread : t))));
+                    setActiveThread(res.thread);
+                  }}
+                  onResetSession={handleResetSession}
+                  onCompactSession={async () => {
+                    if (!activeThread) return;
+                    const res = await api.compactSession(activeThread.id, { role: "primary" });
+                    setInfoBanner(res.message || "컨텍스트 압축을 요청했습니다.");
+                  }}
+                  onForkClaude={handleForkClaude}
+                  onClose={() => setDrawerOpen(false)}
+                />
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="empty-state">
+            <h2>세션을 선택하거나 새로 만들어 주세요</h2>
+            <div>좌측 프로젝트 옆의 + 버튼으로 단독 또는 페어 세션을 시작할 수 있습니다.</div>
+          </div>
+        )}
+      </main>
+
+      <GoPalette
+        open={goPalette.open}
+        initialQuery={goPalette.query}
+        threads={threads}
+        projects={projects}
+        selectedThreadId={selectedThreadId}
+        onSelect={(id) => handleSelectThread(id)}
+        onClose={() => setGoPalette({ open: false, query: "" })}
+      />
+    </div>
+  );
+}
