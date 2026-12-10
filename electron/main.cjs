@@ -312,7 +312,7 @@ function createWindow() {
   // Allow right-sidebar Browser tab iframes to preview external sites/docs inside Bridge desktop
   // Filter to subFrame only so local static assets, API calls, and SSE never incur main-process IPC
   mainWindow.webContents.session.webRequest.onHeadersReceived(
-    { types: ["subFrame"] },
+    { urls: ["http://*/*", "https://*/*"], types: ["subFrame"] },
     (details, callback) => {
       if (details.responseHeaders) {
         const headers = { ...details.responseHeaders };
