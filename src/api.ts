@@ -7,6 +7,7 @@ import type {
   GitSnapshot,
   HandoffRecord,
   HealthInfo,
+  IdleCompactSettings,
   LocalClaudeSessionSummary,
   ProjectEnvReport,
   ProjectGroup,
@@ -292,6 +293,14 @@ export const api = {
     req<{ ok: boolean; provider: Provider; message: string }>(`/api/threads/${threadId}/compact`, {
       method: "POST",
       body: JSON.stringify(body ?? {}),
+    }),
+
+  getIdleCompactSettings: () => req<{ settings: IdleCompactSettings }>("/api/settings/idle-compact"),
+
+  updateIdleCompactSettings: (patch: Partial<IdleCompactSettings>) =>
+    req<{ settings: IdleCompactSettings }>("/api/settings/idle-compact", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     }),
 
   getBoard: () => req<{ items: BoardItem[]; schedules: ScheduleRecord[] }>("/api/board"),

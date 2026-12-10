@@ -35,13 +35,107 @@ import {
 } from "./tailscale.js";
 import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
-import type { ClaudePermMode, EffortLevel, ProjectGroup, Provider, ThreadMode } from "./types.js";
+import type {
+  ClaudePermMode,
+  EffortLevel,
+  IdleCompactSettings,
+  ProjectGroup,
+  Provider,
+  ThreadMode,
+  ThreadRecord,
+} from "./types.js";
 
 function isProjectGroup(v: unknown): v is ProjectGroup {
   return v === "Main" || v === "회사" || v === "개발" || v === "학교" || v === "생활";
 }
 
 const execFileAsync = promisify(execFile);
+
+export interface IdleCompactCandidate {
+  thread: ThreadRecord;
+  latestTurnId: string;
+  idleMinutes: number;
+  contextTokens: number;
+}
+
+export function findIdleCompactCandidate(opts: {
+  db: BridgeDB;
+  settings: IdleCompactSettings;
+  isThreadBusy: (threadId: string) => boolean;
+  attemptedTurnByThread: Map<string, string>;
+  nowMs?: number;
+  inspectClaudeContext?: (
+    cwd: string,
+    model: string,
+    sessionId: string,
+    latestUsage: { context_used?: number; input_tokens?: number; cache_read_tokens?: number } | null
+  ) => { contextUsed: number; lastCompactedAt?: string | null } | null;
+}): IdleCompactCandidate | null {
+  if (!opts.settings.enabled) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  const minIdleMs = opts.settings.idleMinutes * 60_000;
+  // Upper safety window (4h default or 4x idleMinutes) prevents mass-compacting old dormant sessions on boot
+  const maxIdleMs = Math.max(opts.settings.idleMinutes * 4, 240) * 60_000;
+
+  const threads = opts.db.listThreads();
+  for (const thread of threads) {
+    if (thread.archived || !thread.primary_sid) continue;
+    if (thread.primary_provider !== "claude" && thread.primary_provider !== "agy") continue;
+    if (opts.isThreadBusy(thread.id)) continue;
+
+    const latest = opts.db.getLatestTurnPreview(thread.id);
+    if (!latest || latest.role !== "primary" || latest.status !== "done") continue;
+    if (opts.attemptedTurnByThread.get(thread.id) === latest.id) continue;
+
+    const lastTs = Date.parse(latest.created_at);
+    if (!Number.isFinite(lastTs)) continue;
+    const idleMs = nowMs - lastTs;
+    if (idleMs < minIdleMs || idleMs > maxIdleMs) continue;
+
+    let latestUsage: { context_used?: number; input_tokens?: number; cache_read_tokens?: number } | null = null;
+    for (const raw of opts.db.listRecentPrimaryUsageJson(thread.id, 5)) {
+      try {
+        const parsed = JSON.parse(raw) as {
+          context_used?: number;
+          input_tokens?: number;
+          cache_read_tokens?: number;
+        } | null;
+        if (parsed && (parsed.context_used || parsed.input_tokens || parsed.cache_read_tokens)) {
+          latestUsage = parsed;
+          break;
+        }
+      } catch {
+        // ignore malformed usage json
+      }
+    }
+
+    let effectiveTokens =
+      latestUsage?.context_used ||
+      (latestUsage?.input_tokens || 0) + (latestUsage?.cache_read_tokens || 0);
+
+    if (thread.primary_provider === "claude" && opts.inspectClaudeContext) {
+      const project = opts.db.getProject(thread.project_id);
+      const cwd = thread.worktree_path || project?.cwd || process.cwd();
+      const ctx = opts.inspectClaudeContext(cwd, thread.primary_model, thread.primary_sid, latestUsage);
+      if (ctx?.lastCompactedAt) {
+        const compactedTs = Date.parse(ctx.lastCompactedAt);
+        if (Number.isFinite(compactedTs) && compactedTs >= lastTs) continue;
+      }
+      if (ctx && ctx.contextUsed > 0) {
+        effectiveTokens = ctx.contextUsed;
+      }
+    }
+
+    if (effectiveTokens < opts.settings.minTokens) continue;
+    return {
+      thread,
+      latestTurnId: latest.id,
+      idleMinutes: Math.floor(idleMs / 60_000),
+      contextTokens: effectiveTokens,
+    };
+  }
+  return null;
+}
 
 function isProvider(v: unknown): v is Provider {
   return v === "claude" || v === "agy" || v === "codex";
@@ -1252,110 +1346,163 @@ export function createApp(
     return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) }, clearTurn });
   });
 
-  app.post("/api/threads/:id/compact", async (c) => {
-    const id = c.req.param("id");
-    const thread = db.getThread(id);
-    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
-    if (orchestrator.isRunning(id)) {
-      return c.json({ error: "실행 중인 작업이 끝난 뒤 압축할 수 있습니다." }, 409);
-    }
-    const project = db.getProject(thread.project_id);
-    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+  const compactingThreads = new Set<string>();
+  const idleCompactAttempted = new Map<string, string>();
 
-    const body = (await c.req.json().catch(() => ({}))) as {
+  async function performThreadCompact(
+    id: string,
+    opts?: {
       role?: "primary" | "verifier";
       focus?: string;
-    };
-    const role = body.role === "verifier" ? "verifier" : "primary";
+      autoIdle?: { idleMinutes: number; contextTokens: number };
+    }
+  ): Promise<{ ok: true; provider: Provider; message: string } | { ok: false; status: number; error: string }> {
+    const thread = db.getThread(id);
+    if (!thread) return { ok: false, status: 404, error: "스레드를 찾을 수 없습니다." };
+    if (orchestrator.isRunning(id) || compactingThreads.has(id)) {
+      return { ok: false, status: 409, error: "실행 중인 작업이 끝난 뒤 압축할 수 있습니다." };
+    }
+    const project = db.getProject(thread.project_id);
+    if (!project) return { ok: false, status: 404, error: "프로젝트를 찾을 수 없습니다." };
+
+    const role = opts?.role === "verifier" ? "verifier" : "primary";
     const provider = role === "verifier" ? thread.verifier_provider : thread.primary_provider;
     const model = role === "verifier" ? thread.verifier_model : thread.primary_model;
     const sid = role === "verifier" ? thread.verifier_sid : thread.primary_sid;
-    const focus = typeof body.focus === "string" ? body.focus.trim() : "";
+    const focus = typeof opts?.focus === "string" ? opts.focus.trim() : "";
 
     if (!sid) {
-      return c.json({ error: "압축할 활성 세션이 아직 없습니다. 대화를 시작한 뒤 실행해 주세요." }, 400);
+      return {
+        ok: false,
+        status: 400,
+        error: "압축할 활성 세션이 아직 없습니다. 대화를 시작한 뒤 실행해 주세요.",
+      };
     }
 
-    if (provider === "agy") {
-      try {
-        const agyBin = path.join(os.homedir(), ".local/bin/agy");
-        const bin = fs.existsSync(agyBin) ? agyBin : "agy";
-        const { stdout, stderr } = await execFileAsync(bin, ["conversations", "compact", "-y", sid], {
+    compactingThreads.add(id);
+    try {
+      const formatTokLabel = (n: number) =>
+        n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+
+      if (provider === "agy") {
+        try {
+          const agyBin = path.join(os.homedir(), ".local/bin/agy");
+          const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+          const { stdout, stderr } = await execFileAsync(bin, ["conversations", "compact", "-y", sid], {
+            cwd: thread.worktree_path || project.cwd,
+            timeout: 30_000,
+          });
+          const rawMsg = (stdout || stderr || "").trim() || `AGY 대화를 압축했습니다 (${sid.slice(0, 8)}).`;
+          const msg = opts?.autoIdle
+            ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰)`
+            : rawMsg;
+          const compactTurn = db.createTurn({
+            thread_id: id,
+            role: "system",
+            provider: null,
+            model: null,
+            prompt: "/compact",
+            response: msg,
+            status: "done",
+            round: 0,
+          });
+          orchestrator.emitTurnCreated(id, compactTurn);
+          orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+          return { ok: true, provider, message: msg };
+        } catch (err) {
+          return {
+            ok: false,
+            status: 500,
+            error: `AGY 압축 실패: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      if (provider === "claude") {
+        const prompt = focus ? `/compact ${focus}` : "/compact";
+        let extraDirs: string[] = [];
+        try {
+          const parsedDirs = JSON.parse(project.extra_dirs_json || "[]");
+          if (Array.isArray(parsedDirs)) {
+            extraDirs = parsedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
+          }
+        } catch {
+          extraDirs = [];
+        }
+        const effort = role === "verifier" ? thread.verifier_effort : thread.primary_effort;
+        const res = await runClaudeAdapter({
           cwd: thread.worktree_path || project.cwd,
-          timeout: 30_000,
+          prompt,
+          model,
+          effort,
+          role,
+          sessionId: sid,
+          allowTests: Boolean(thread.allow_tests),
+          readOnly: role === "verifier",
+          claudePermMode: thread.claude_perm_mode,
+          extraDirs,
+          projectInstructions: (project.instructions || "").trim() || undefined,
         });
-        const msg = (stdout || stderr || "").trim() || `AGY 대화를 압축했습니다 (${sid.slice(0, 8)}).`;
+        if (res.isError) {
+          return { ok: false, status: 500, error: res.errorMessage || "Claude 압축 실패" };
+        }
+        const rawMsg = res.response?.trim() || `Claude 세션 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
+        const msg = opts?.autoIdle
+          ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰, 프롬프트 캐시 만료 전 정리)`
+          : rawMsg;
         const compactTurn = db.createTurn({
           thread_id: id,
           role: "system",
           provider: null,
           model: null,
           prompt: "/compact",
-          response: msg,
+          response: msg.slice(0, 240),
           status: "done",
           round: 0,
         });
         orchestrator.emitTurnCreated(id, compactTurn);
-        return c.json({ ok: true, provider, message: msg });
-      } catch (err) {
-        return c.json(
-          { error: `AGY 압축 실패: ${err instanceof Error ? err.message : String(err)}` },
-          500
-        );
+        orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+        return { ok: true, provider, message: msg };
       }
-    }
 
-    if (provider === "claude") {
-      const prompt = focus ? `/compact ${focus}` : "/compact";
-      let extraDirs: string[] = [];
-      try {
-        const parsedDirs = JSON.parse(project.extra_dirs_json || "[]");
-        if (Array.isArray(parsedDirs)) {
-          extraDirs = parsedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
-        }
-      } catch {
-        extraDirs = [];
-      }
-      const effort = role === "verifier" ? thread.verifier_effort : thread.primary_effort;
-      const res = await runClaudeAdapter({
-        cwd: thread.worktree_path || project.cwd,
-        prompt,
-        model,
-        effort,
-        role,
-        sessionId: sid,
-        allowTests: Boolean(thread.allow_tests),
-        readOnly: role === "verifier",
-        claudePermMode: thread.claude_perm_mode,
-        extraDirs,
-        projectInstructions: (project.instructions || "").trim() || undefined,
-      });
-      if (res.isError) {
-        return c.json({ error: res.errorMessage || "Claude 압축 실패" }, 500);
-      }
-      const msg = res.response?.trim() || `Claude 세션 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
-      const compactTurn = db.createTurn({
-        thread_id: id,
-        role: "system",
-        provider: null,
-        model: null,
-        prompt: "/compact",
-        response: msg.slice(0, 200),
-        status: "done",
-        round: 0,
-      });
-      orchestrator.emitTurnCreated(id, compactTurn);
-      return c.json({
-        ok: true,
-        provider,
-        message: msg,
-      });
+      return {
+        ok: false,
+        status: 400,
+        error: "Codex CLI는 수동 compact를 지원하지 않습니다. /clear 또는 /new를 사용해 주세요.",
+      };
+    } finally {
+      compactingThreads.delete(id);
     }
+  }
 
-    return c.json(
-      { error: "Codex CLI는 수동 compact를 지원하지 않습니다. /clear 또는 /new를 사용해 주세요." },
-      400
-    );
+  app.get("/api/settings/idle-compact", (c) => {
+    return c.json({ settings: db.getIdleCompactSettings() });
+  });
+
+  app.patch("/api/settings/idle-compact", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Partial<IdleCompactSettings>;
+    const settings = db.updateIdleCompactSettings({
+      enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+      idleMinutes: typeof body.idleMinutes === "number" ? body.idleMinutes : undefined,
+      minTokens: typeof body.minTokens === "number" ? body.minTokens : undefined,
+    });
+    return c.json({ settings });
+  });
+
+  app.post("/api/threads/:id/compact", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as {
+      role?: "primary" | "verifier";
+      focus?: string;
+    };
+    const out = await performThreadCompact(id, {
+      role: body.role === "verifier" ? "verifier" : "primary",
+      focus: typeof body.focus === "string" ? body.focus : "",
+    });
+    if (!out.ok) {
+      return c.json({ error: out.error }, out.status as 400 | 404 | 409 | 500);
+    }
+    return c.json(out);
   });
 
   app.post("/api/threads/:id/fork-claude", async (c) => {
@@ -2028,6 +2175,51 @@ export function createApp(
       }
     }, 30_000);
     schedTimer.unref?.();
+
+    // Idle session auto-compaction ticker (Claude Code parity: compacts large idle sessions before 1h prompt-cache expiry)
+    let idleCompactRunning = false;
+    const idleCompactTimer = setInterval(() => {
+      if (idleCompactRunning) return;
+      const settings = db.getIdleCompactSettings();
+      if (!settings.enabled) return;
+      const candidate = findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: (tid) =>
+          orchestrator.isRunning(tid) || orchestrator.hasPendingPermission(tid) || compactingThreads.has(tid),
+        attemptedTurnByThread: idleCompactAttempted,
+        inspectClaudeContext: (cwd, model, sessionId, latestUsage) =>
+          inspectThreadContext({ cwd, provider: "claude", model, sessionId, latestUsage }),
+      });
+      if (!candidate) return;
+      idleCompactAttempted.set(candidate.thread.id, candidate.latestTurnId);
+      if (idleCompactAttempted.size > 200) {
+        const oldestKey = idleCompactAttempted.keys().next().value;
+        if (oldestKey !== undefined) idleCompactAttempted.delete(oldestKey);
+      }
+      idleCompactRunning = true;
+      console.log(
+        `[bridge-server] idle auto-compact: thread=${candidate.thread.id} (${candidate.thread.title}) idle=${candidate.idleMinutes}m tokens=${candidate.contextTokens}`
+      );
+      void performThreadCompact(candidate.thread.id, {
+        role: "primary",
+        autoIdle: { idleMinutes: candidate.idleMinutes, contextTokens: candidate.contextTokens },
+      })
+        .then((res) => {
+          if (!res.ok) {
+            console.warn(`[bridge-server] idle auto-compact failed (${candidate.thread.id}): ${res.error}`);
+          }
+        })
+        .catch((err) => {
+          console.warn(
+            `[bridge-server] idle auto-compact error (${candidate.thread.id}): ${err instanceof Error ? err.message : String(err)}`
+          );
+        })
+        .finally(() => {
+          idleCompactRunning = false;
+        });
+    }, 60_000);
+    idleCompactTimer.unref?.();
   }
 
   const distDir = path.resolve(process.cwd(), "dist");

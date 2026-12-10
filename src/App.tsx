@@ -887,8 +887,8 @@ export default function App() {
     let lastContext = 0;
     let isExact = false;
     for (const turn of turns) {
-      if (turn.role === "system" && turn.prompt === "/clear") {
-        outSum = 0;
+      if (turn.role === "system" && (turn.prompt === "/clear" || turn.prompt === "/compact")) {
+        if (turn.prompt === "/clear") outSum = 0;
         lastContext = 0;
         isExact = false;
         continue;

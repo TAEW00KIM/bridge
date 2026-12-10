@@ -29,6 +29,7 @@ import type {
   ClaudePermMode,
   GitSnapshot,
   HealthInfo,
+  IdleCompactSettings,
   LocalClaudeSessionSummary,
   ProjectEnvReport,
   ProjectRecord,
@@ -214,6 +215,8 @@ export function RightDrawer({
   const [ctxReport, setCtxReport] = useState<ThreadContextReport | null>(null);
   const [ctxLoading, setCtxLoading] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [idleCompact, setIdleCompact] = useState<IdleCompactSettings | null>(null);
+  const [idleCompactSaving, setIdleCompactSaving] = useState(false);
   const [workspace, setWorkspace] = useState<ProjectWorkspaceDetails | null>(null);
   const [artifacts, setArtifacts] = useState<ThreadArtifactItem[]>([]);
   const [addingDir, setAddingDir] = useState(false);
@@ -260,7 +263,31 @@ export function RightDrawer({
       .then((r) => setCtxReport(r.context))
       .catch(() => setCtxReport(null))
       .finally(() => setCtxLoading(false));
+    void api
+      .getIdleCompactSettings()
+      .then((r) => setIdleCompact(r.settings))
+      .catch(() => {});
   }, [thread.id]);
+
+  const handleIdleCompactPreset = async (value: string) => {
+    setIdleCompactSaving(true);
+    try {
+      if (value === "off") {
+        const res = await api.updateIdleCompactSettings({ enabled: false });
+        setIdleCompact(res.settings);
+      } else {
+        const [minStr, tokStr] = value.split(":");
+        const idleMinutes = Number(minStr);
+        const minTokens = Number(tokStr);
+        if (Number.isFinite(idleMinutes) && Number.isFinite(minTokens)) {
+          const res = await api.updateIdleCompactSettings({ enabled: true, idleMinutes, minTokens });
+          setIdleCompact(res.settings);
+        }
+      }
+    } finally {
+      setIdleCompactSaving(false);
+    }
+  };
 
   const loadWorkspaceAndArtifacts = useCallback(() => {
     void api
@@ -1217,6 +1244,47 @@ export function RightDrawer({
                         : t("기본 (자동)", "Default (auto)")}
                     </span>
                   </div>
+
+                  {idleCompact && (
+                    <div className="ctx-threshold-row">
+                      <span
+                        title={t(
+                          "프롬프트 캐시(1시간) 만료 전에 유휴 세션을 자동으로 압축합니다",
+                          "Auto-compacts large idle sessions before the 1h prompt cache expires"
+                        )}
+                      >
+                        {t("유휴 자동 압축", "Idle auto-compact")}
+                      </span>
+                      {(() => {
+                        const presetKey = idleCompact.enabled
+                          ? `${idleCompact.idleMinutes}:${idleCompact.minTokens}`
+                          : "off";
+                        const builtinKeys = new Set(["off", "54:200000", "90:200000", "120:300000"]);
+                        return (
+                          <select
+                            className="ctx-idle-select"
+                            aria-label={t("유휴 자동 압축 설정", "Idle auto-compact setting")}
+                            disabled={idleCompactSaving}
+                            value={presetKey}
+                            onChange={(e) => void handleIdleCompactPreset(e.target.value)}
+                          >
+                            <option value="off">{t("꺼짐", "Off")}</option>
+                            <option value="54:200000">{t("54분 (20만+)", "54m (200k+)")}</option>
+                            <option value="90:200000">{t("90분 (20만+)", "90m (200k+)")}</option>
+                            <option value="120:300000">{t("120분 (30만+)", "120m (300k+)")}</option>
+                            {!builtinKeys.has(presetKey) && (
+                              <option value={presetKey}>
+                                {t(
+                                  `${idleCompact.idleMinutes}분 (${formatTokens(idleCompact.minTokens, lang)}+)`,
+                                  `${idleCompact.idleMinutes}m (${formatTokens(idleCompact.minTokens, lang)}+)`
+                                )}
+                              </option>
+                            )}
+                          </select>
+                        );
+                      })()}
+                    </div>
+                  )}
 
                   <div className="ctx-breakdown">
                     {ctxReport.segments.map((seg) => (

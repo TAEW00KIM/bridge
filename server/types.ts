@@ -112,6 +112,12 @@ export interface ScheduleRecord {
   created_at: string;
 }
 
+export interface IdleCompactSettings {
+  enabled: boolean;
+  idleMinutes: number;
+  minTokens: number;
+}
+
 export interface RuntimeInitMeta {
   provider: Provider;
   model: string;

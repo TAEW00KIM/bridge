@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createApp } from "./index.js";
+import { createApp, findIdleCompactCandidate } from "./index.js";
 import { detectVerdict } from "./orchestrator.js";
 import { AgyAcpDaemon, isAgyInvalidArgumentError, shouldAutoAllowAgyToolCall } from "./adapters/agy.js";
 import { appendSeparatedStreamChunk, isClaudeSubagentEvent } from "./adapters/claude.js";
@@ -953,5 +953,162 @@ describe("Bridge server security, API, and orchestration regressions", () => {
       }),
       false
     );
+  });
+
+  it("persists idle auto-compact settings and selects only eligible idle high-context threads", async () => {
+    const dbPath = path.join(os.tmpdir(), `bridge-idle-compact-${Date.now()}.sqlite`);
+    tmpFiles.push(dbPath);
+    const { app, db } = createApp(dbPath);
+
+    // 1. Default settings + PATCH persistence + clamping
+    const get1 = await app.request("/api/settings/idle-compact");
+    assert.equal(get1.status, 200);
+    const { settings: defSettings } = (await get1.json()) as {
+      settings: { enabled: boolean; idleMinutes: number; minTokens: number };
+    };
+    assert.equal(defSettings.enabled, true);
+    assert.equal(defSettings.idleMinutes, 54);
+    assert.equal(defSettings.minTokens, 200_000);
+
+    const patchRes = await app.request("/api/settings/idle-compact", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true, idleMinutes: 5, minTokens: 10_000 }),
+    });
+    assert.equal(patchRes.status, 200);
+    const { settings: clamped } = (await patchRes.json()) as {
+      settings: { enabled: boolean; idleMinutes: number; minTokens: number };
+    };
+    assert.equal(clamped.idleMinutes, 15);
+    assert.equal(clamped.minTokens, 50_000);
+
+    // Reset to 54m / 200k for candidate checks
+    const settings = db.updateIdleCompactSettings({ enabled: true, idleMinutes: 54, minTokens: 200_000 });
+    const proj = db.listProjects()[0];
+    assert.ok(proj);
+    const t = db.createThread({
+      project_id: proj.id,
+      title: "idle-test",
+      primary_provider: "claude",
+      primary_model: "opus",
+    });
+    db.updateThread(t.id, { primary_sid: "sid-idle-1" });
+    const turn = db.createTurn({
+      thread_id: t.id,
+      role: "primary",
+      provider: "claude",
+      model: "opus",
+      prompt: "hello",
+      response: "done",
+      status: "done",
+      round: 1,
+    });
+    db.updateTurn(turn.id, { usage_json: JSON.stringify({ context_used: 260_000 }) });
+
+    const createdMs = Date.parse(turn.created_at);
+    const attempted = new Map<string, string>();
+
+    // Too fresh (30m idle) -> skip
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 30 * 60_000,
+      }),
+      null
+    );
+
+    // Stale dormant session (10h idle, > 4h safety cap) -> skip
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 600 * 60_000,
+      }),
+      null
+    );
+
+    // Busy thread -> skip
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => true,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 56 * 60_000,
+      }),
+      null
+    );
+
+    // Eligible (56m idle, 260k tokens) -> selected
+    const picked = findIdleCompactCandidate({
+      db,
+      settings,
+      isThreadBusy: () => false,
+      attemptedTurnByThread: attempted,
+      nowMs: createdMs + 56 * 60_000,
+    });
+    assert.ok(picked);
+    assert.equal(picked.thread.id, t.id);
+    assert.equal(picked.latestTurnId, turn.id);
+    assert.equal(picked.idleMinutes, 56);
+    assert.equal(picked.contextTokens, 260_000);
+
+    // Already attempted on same turn -> skip
+    attempted.set(t.id, turn.id);
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 58 * 60_000,
+      }),
+      null
+    );
+    attempted.clear();
+
+    // Already compacted via CLI JSONL -> skip
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 56 * 60_000,
+        inspectClaudeContext: () => ({
+          contextUsed: 260_000,
+          lastCompactedAt: new Date(createdMs + 10_000).toISOString(),
+        }),
+      }),
+      null
+    );
+
+    // After system /compact turn is recorded -> latest turn is no longer primary, so skip
+    db.createTurn({
+      thread_id: t.id,
+      role: "system",
+      provider: null,
+      model: null,
+      prompt: "/compact",
+      response: "done",
+      status: "done",
+      round: 0,
+    });
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 60 * 60_000,
+      }),
+      null
+    );
+    db.close();
   });
 });

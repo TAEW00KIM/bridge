@@ -6,6 +6,7 @@ import type {
   ClaudePermMode,
   EffortLevel,
   HandoffRecord,
+  IdleCompactSettings,
   ProjectGroup,
   ProjectRecord,
   Provider,
@@ -139,6 +140,12 @@ export class BridgeDB {
         enabled INTEGER NOT NULL DEFAULT 1,
         last_run_at TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id, updated_at DESC);
@@ -824,5 +831,70 @@ export class BridgeDB {
 
   deleteSchedule(id: string) {
     this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
+  }
+
+  getSetting(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  getIdleCompactSettings(): IdleCompactSettings {
+    const envEnabled = process.env.BRIDGE_IDLE_COMPACT !== "0";
+    const envMinutes = Number(process.env.BRIDGE_IDLE_COMPACT_MINUTES);
+    const envMinTokens = Number(process.env.BRIDGE_IDLE_COMPACT_MIN_TOKENS);
+    const fallback: IdleCompactSettings = {
+      enabled: envEnabled,
+      idleMinutes: Number.isFinite(envMinutes) ? Math.max(15, Math.min(480, Math.round(envMinutes))) : 54,
+      minTokens: Number.isFinite(envMinTokens)
+        ? Math.max(50_000, Math.min(1_000_000, Math.round(envMinTokens)))
+        : 200_000,
+    };
+    const raw = this.getSetting("idle_compact");
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw) as Partial<IdleCompactSettings>;
+      return {
+        enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : fallback.enabled,
+        idleMinutes:
+          typeof parsed.idleMinutes === "number" && Number.isFinite(parsed.idleMinutes)
+            ? Math.max(15, Math.min(480, Math.round(parsed.idleMinutes)))
+            : fallback.idleMinutes,
+        minTokens:
+          typeof parsed.minTokens === "number" && Number.isFinite(parsed.minTokens)
+            ? Math.max(50_000, Math.min(1_000_000, Math.round(parsed.minTokens)))
+            : fallback.minTokens,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  updateIdleCompactSettings(patch: Partial<IdleCompactSettings>): IdleCompactSettings {
+    const cur = this.getIdleCompactSettings();
+    const next: IdleCompactSettings = {
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
+      idleMinutes:
+        typeof patch.idleMinutes === "number" && Number.isFinite(patch.idleMinutes)
+          ? Math.max(15, Math.min(480, Math.round(patch.idleMinutes)))
+          : cur.idleMinutes,
+      minTokens:
+        typeof patch.minTokens === "number" && Number.isFinite(patch.minTokens)
+          ? Math.max(50_000, Math.min(1_000_000, Math.round(patch.minTokens)))
+          : cur.minTokens,
+    };
+    this.setSetting("idle_compact", JSON.stringify(next));
+    return next;
   }
 }

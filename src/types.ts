@@ -213,6 +213,12 @@ export interface ThreadContextReport {
   source: "claude_jsonl" | "turn_usage" | "none";
 }
 
+export interface IdleCompactSettings {
+  enabled: boolean;
+  idleMinutes: number;
+  minTokens: number;
+}
+
 export interface ProjectWorkspaceDetails {
   memoryDir: string;
   memoryFiles: Array<{ name: string; path: string; size: number; updatedAt: string }>;
