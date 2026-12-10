@@ -628,14 +628,24 @@ function attachTurnHandler(
 function ensureBridgeMcpConfig(): string | null {
   const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
   if (!fs.existsSync(mcpEntry)) return null;
-  const cfgPath = path.resolve(process.cwd(), ".data/bridge-mcp.json");
+  const dataDir = process.env.BRIDGE_DATA_DIR
+    ? path.resolve(process.env.BRIDGE_DATA_DIR)
+    : path.resolve(process.cwd(), ".data");
+  const cfgPath = path.join(dataDir, "bridge-mcp.json");
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  const mcpEnv: Record<string, string> = { BRIDGE_PORT: String(process.env.PORT || 4173) };
+  if (process.env.ELECTRON_RUN_AS_NODE === "1") {
+    mcpEnv.ELECTRON_RUN_AS_NODE = "1";
+  }
+  if (process.env.BRIDGE_ENABLE_COMPUTER_USE === "1") {
+    mcpEnv.BRIDGE_ENABLE_COMPUTER_USE = "1";
+  }
   const cfg = {
     mcpServers: {
       bridge: {
         command: process.execPath,
         args: [mcpEntry],
-        env: { BRIDGE_PORT: String(process.env.PORT || 4173) },
+        env: mcpEnv,
       },
     },
   };

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { BridgeDB } from "./db.js";
 import { getGitSnapshot } from "./git.js";
 import { canSteerClaudeSession, runClaudeAdapter } from "./adapters/claude.js";
@@ -977,6 +978,18 @@ export class Orchestrator {
       }
     }
 
+    const attachments = opts?.attachments?.filter(Boolean) ?? [];
+    const attachmentEvents = attachments.map((p) => {
+      const base = path.basename(p);
+      const isUpload = p.includes(`${path.sep}uploads${path.sep}`);
+      return {
+        kind: "attachment",
+        path: p,
+        name: base,
+        url: isUpload ? `/api/uploads/${encodeURIComponent(base)}` : `/api/files/raw?path=${encodeURIComponent(p)}`,
+      };
+    });
+
     const userTurn = this.db.createTurn({
       thread_id: threadId,
       role: "user",
@@ -987,6 +1000,11 @@ export class Orchestrator {
       status: "done",
       round: 0,
     });
+    if (attachmentEvents.length > 0) {
+      const serialized = JSON.stringify(attachmentEvents);
+      this.db.updateTurn(userTurn.id, { tool_events_json: serialized });
+      userTurn.tool_events_json = serialized;
+    }
     this.emit(threadId, { type: "turn_start", threadId, turn: userTurn });
     this.emit(threadId, { type: "turn_done", threadId, turn: userTurn });
 
@@ -998,7 +1016,6 @@ export class Orchestrator {
 
     this.emit(threadId, { type: "run_state", threadId, running: true, round: 1, stage: targetRole });
 
-    const attachments = opts?.attachments?.filter(Boolean) ?? [];
     const promptWithAttachments =
       attachments.length > 0
         ? `${prompt}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${attachments.map((p) => `- ${p}`).join("\n")}`

@@ -4998,3 +4998,69 @@ body.is-electron .topbar {
   font-size: 12.5px;
   color: var(--text-muted);
 }
+
+.user-attachments-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.user-attachments-grid.single {
+  display: flex;
+}
+
+.user-attach-img-btn {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+  cursor: pointer;
+  display: block;
+  max-width: 280px;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.user-attach-img-btn:hover {
+  border-color: var(--accent, #d97757);
+  transform: translateY(-1px);
+}
+
+.user-attach-img {
+  display: block;
+  max-width: 280px;
+  max-height: 220px;
+  width: 100%;
+  height: auto;
+  object-fit: cover;
+}
+
+.user-attachments-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.user-attach-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.user-attach-file-chip:hover {
+  border-color: var(--text-muted);
+}
+
+.user-bubble-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}

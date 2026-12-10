@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-server/
 .build/
+release/
 .data/
 .bridge-worktrees/
 *.sqlite

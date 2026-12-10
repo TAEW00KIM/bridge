@@ -23,7 +23,10 @@ import {
   getDefaultVerifierSync,
 } from "./providers.js";
 
-const DEFAULT_DB_PATH = path.resolve(process.cwd(), ".data/bridge.sqlite");
+const DEFAULT_DATA_DIR = process.env.BRIDGE_DATA_DIR
+  ? path.resolve(process.env.BRIDGE_DATA_DIR)
+  : path.resolve(process.cwd(), ".data");
+const DEFAULT_DB_PATH = path.join(DEFAULT_DATA_DIR, "bridge.sqlite");
 
 export function inferProjectGroup(name: string, cwd: string): ProjectGroup {
   const n = name.toLowerCase();

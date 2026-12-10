@@ -29,6 +29,8 @@
     "app": "npm run build:web && electron .",
     "install:app": "node scripts/install-app.mjs",
     "update:app": "node scripts/install-app.mjs --relaunch",
+    "build:dmg": "node scripts/build-dmg.mjs",
+    "release:dmg": "node scripts/build-dmg.mjs --notarize",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test server/*.test.ts"
   },

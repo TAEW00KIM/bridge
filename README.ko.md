@@ -40,7 +40,7 @@
 - **자체 내장 Bridge MCP 서버 (`server/mcp-bridge.ts`)**: `bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session` 도구를 제공해 에이전트가 하위 세션을 생성, 조회, 지시하고 작업 완료 후 스스로 닫기(아카이브/삭제)까지 처리할 수 있습니다. (선택적 macOS Computer Use 도구 `computer_*` 포함)
 - **필요할 때 여는 우측 드로어**: 평소에는 대화에 집중하고, 필요할 때만 실시간 Git Diff, 문서 미리보기(확대/축소), 임베디드 브라우저, PTY 터미널(`xterm.js`), 환경/MCP/컨텍스트 분석 패널을 엽니다.
 - **Tailscale 소유자 검증 모바일 PWA**: 로컬 Tailscale을 감지해 본인 소유 기기만(`tailscale whois`) 접속을 허용하며, 모바일에서 스와이프 전환과 권한 승인이 가능합니다.
-- **한국어 / 영어 전환과 파워 단축키**: 상단 바 `KO / EN` 토글, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
+- **한국어 / 영어 전환과 파워 단축키**: 상단 바 `KO / EN` 토글, Finder 파일이나 macOS 스크린샷을 창 어디에 놓아도 바로 첨부되는 전역 드래그앤드롭, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
 
 ## 사전 요구사항
 
@@ -51,6 +51,12 @@
 - *(선택)* 원격 모바일 PWA 접속용 Tailscale CLI
 
 ## 빠른 시작
+
+### macOS 앱 다운로드 (권장)
+
+[GitHub Releases](https://github.com/TAEW00KIM/bridge/releases/latest)에서 Apple 공증(Developer ID 서명 및 스테이플링)이 완료된 Apple Silicon용 `.dmg`를 내려받아 **Bridge**를 응용 프로그램 폴더에 옮겨 바로 실행할 수 있습니다. 별도의 Node.js 설치가 필요 없으며 데이터는 `~/Library/Application Support/Bridge/data`에 저장됩니다.
+
+### 소스에서 직접 실행
 
 ```bash
 git clone https://github.com/TAEW00KIM/bridge.git
@@ -83,6 +89,18 @@ npm run install:app
 npm run update:app
 ```
 
+### 독립 실행형 macOS `.dmg` 빌드 및 Apple 공증
+
+독립 실행형 번들은 Electron 내장 Node.js 런타임(`ELECTRON_RUN_AS_NODE=1`)을 사용해 별도 Node 설치 없이 실행되며, 데이터는 `~/Library/Application Support/Bridge/data`에 저장됩니다.
+
+```bash
+# 로컬 테스트용 독립 DMG 생성 (ad-hoc 서명)
+node scripts/build-dmg.mjs --ad-hoc
+
+# Developer ID 서명 + Apple 공증(notarytool) + 스테이플링
+BRIDGE_NOTARY_KEY=/path/to/AuthKey.p8 BRIDGE_NOTARY_KEY_ID=<ID> BRIDGE_NOTARY_ISSUER=<UUID> npm run release:dmg
+```
+
 ## 환경변수 설정
 
 설정 없이 바로 실행되며, 선택 환경변수는 [`.env.example`](.env.example)에 정리되어 있습니다.
@@ -96,7 +114,8 @@ npm run update:app
 | `BRIDGE_GROUP_RULES` | 프로젝트 그룹 자동 분류 규칙 (`keyword:GroupName,...`) |
 | `BRIDGE_NOTIFY_WEBHOOK_URL` | 승인 및 장시간 작업 완료 알림용 선택 HTTPS 웹훅 |
 | `BRIDGE_NOTIFY_WEBHOOK_TOKEN` | 웹훅 Bearer 토큰 |
-| `BRIDGE_BUNDLE_ID` | `install:app`용 macOS 번들 ID 오버라이드 |
+| `BRIDGE_BUNDLE_ID` | `install:app`과 `build:dmg`용 macOS 번들 ID 오버라이드 |
+| `BRIDGE_ENABLE_COMPUTER_USE` | `1`로 설정 시 macOS Computer Use MCP 도구(`computer_*`) 활성화 (기본 비활성) |
 
 ## 보안 구조
 

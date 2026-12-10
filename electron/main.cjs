@@ -21,9 +21,11 @@ function loadAppConfig() {
   try {
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const standalone = Boolean(parsed.standalone);
       return {
-        appRoot: parsed.appRoot || fallbackRoot,
-        nodeBin: parsed.nodeBin || process.env.BRIDGE_NODE_BIN || "",
+        standalone,
+        appRoot: standalone ? __dirname : parsed.appRoot || fallbackRoot,
+        nodeBin: standalone ? "" : parsed.nodeBin || process.env.BRIDGE_NODE_BIN || "",
         version: parsed.version || app.getVersion(),
         gitHash: parsed.gitHash || "",
         builtAt: parsed.builtAt || "",
@@ -33,6 +35,7 @@ function loadAppConfig() {
     // ignore malformed config and fall back
   }
   return {
+    standalone: false,
     appRoot: fallbackRoot,
     nodeBin: process.env.BRIDGE_NODE_BIN || "",
     version: app.getVersion(),
@@ -134,21 +137,29 @@ async function ensureServer() {
   }
   const rootDir = APP_CONFIG.appRoot;
   const shellEnv = loadLoginShellEnv(APP_CONFIG.nodeBin);
-  const nodeBin = resolveNodeBin(shellEnv);
+  const useEmbeddedNode = APP_CONFIG.standalone;
+  const nodeBin = useEmbeddedNode ? process.execPath : resolveNodeBin(shellEnv);
   const bundledServer = path.join(rootDir, "dist-server/index.mjs");
   const tsxCli = path.join(rootDir, "node_modules/tsx/dist/cli.mjs");
   const serverEntry = path.join(rootDir, "server/index.ts");
   const spawnArgs = fs.existsSync(bundledServer) ? [bundledServer] : [tsxCli, serverEntry];
+  const childEnv = { ...shellEnv, PORT: String(PORT) };
+  if (useEmbeddedNode) {
+    childEnv.ELECTRON_RUN_AS_NODE = "1";
+    if (!childEnv.BRIDGE_DATA_DIR) {
+      childEnv.BRIDGE_DATA_DIR = path.join(app.getPath("userData"), "data");
+    }
+  }
 
   fs.appendFileSync(
     logPath,
-    `[bridge-desktop] ${new Date().toISOString()} spawning server (${nodeBin} ${spawnArgs[0]})\n`
+    `[bridge-desktop] ${new Date().toISOString()} spawning server (${nodeBin} ${spawnArgs[0]}${useEmbeddedNode ? " [embedded-node]" : ""})\n`
   );
   const logFd = fs.openSync(logPath, "a");
   let exitedEarly = false;
   serverChild = spawn(nodeBin, spawnArgs, {
     cwd: rootDir,
-    env: { ...shellEnv, PORT: String(PORT) },
+    env: childEnv,
     stdio: ["ignore", logFd, logFd],
   });
   fs.closeSync(logFd);
@@ -185,6 +196,10 @@ async function ensureServer() {
 }
 
 function runSelfUpdate() {
+  if (APP_CONFIG.standalone) {
+    void shell.openExternal("https://github.com/TAEW00KIM/bridge/releases");
+    return;
+  }
   const rootDir = APP_CONFIG.appRoot;
   const installer = path.join(rootDir, "scripts/install-app.mjs");
   if (!fs.existsSync(installer)) {

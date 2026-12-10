@@ -40,7 +40,7 @@ Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook wh
 - **Built-in Bridge MCP Server (`server/mcp-bridge.ts`)**: Exposes full session lifecycle tools (`bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session`) so agents can spawn, monitor, message, and cleanly close/archive child sessions on their own, plus optional macOS Computer Use tools (`computer_*`).
 - **On-Demand Right Drawer**: Keep the chat focused, and open Git Diff, file preview with zoom, embedded browser pane, integrated PTY terminal (`xterm.js`), and environment/MCP/context inspector only when needed.
 - **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor runs, approve prompts, and steer agents from your phone without installing a separate mobile app.
-- **KO / EN Bilingual UI & Power Shortcuts**: Switch languages anytime from the top bar (`KO / EN`), jump across sessions with `Cmd+K` (including Korean chosung search), rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
+- **KO / EN Bilingual UI & Power Shortcuts**: Switch languages anytime from the top bar (`KO / EN`), drop Finder files or macOS screenshots anywhere in the window to attach, jump across sessions with `Cmd+K` (including Korean chosung search), rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
 
 ## Architecture
 
@@ -68,6 +68,12 @@ Electron Desktop Shell (electron/main.cjs)  <--->  Mobile PWA (Tailscale whois g
 - *(Optional)* Tailscale CLI for remote mobile PWA access
 
 ## Quick Start
+
+### Download macOS App (Recommended)
+
+Download the signed and Apple-notarized `.dmg` for Apple Silicon from [GitHub Releases](https://github.com/TAEW00KIM/bridge/releases/latest), drag **Bridge** to Applications, and launch. No separate Node.js installation is required (runs on the embedded runtime, storing data in `~/Library/Application Support/Bridge/data`).
+
+### Run from Source
 
 ```bash
 git clone https://github.com/TAEW00KIM/bridge.git
@@ -104,6 +110,18 @@ To rebuild and safely swap the installed app only when no sessions are running:
 npm run update:app
 ```
 
+### Build a Standalone Signed & Notarized macOS `.dmg`
+
+Standalone builds bundle the web UI, server, and Electron's embedded Node.js runtime (`ELECTRON_RUN_AS_NODE=1`) with data stored under `~/Library/Application Support/Bridge/data`:
+
+```bash
+# Local un-notarized standalone DMG test
+node scripts/build-dmg.mjs --ad-hoc
+
+# Signed with Developer ID Application + Apple notarization + stapling
+BRIDGE_NOTARY_KEY=/path/to/AuthKey.p8 BRIDGE_NOTARY_KEY_ID=<ID> BRIDGE_NOTARY_ISSUER=<UUID> npm run release:dmg
+```
+
 ## Configuration
 
 Bridge works out of the box with zero configuration. Optional environment variables are documented in [`.env.example`](.env.example):
@@ -117,7 +135,8 @@ Bridge works out of the box with zero configuration. Optional environment variab
 | `BRIDGE_GROUP_RULES` | Custom project group auto-assignment (`keyword:GroupName,...`) |
 | `BRIDGE_NOTIFY_WEBHOOK_URL` | Optional HTTPS webhook for approval and long-task alerts |
 | `BRIDGE_NOTIFY_WEBHOOK_TOKEN` | Optional Bearer token for the webhook |
-| `BRIDGE_BUNDLE_ID` | Custom macOS bundle identifier for `install:app` |
+| `BRIDGE_BUNDLE_ID` | Custom macOS bundle identifier for `install:app` and `build:dmg` |
+| `BRIDGE_ENABLE_COMPUTER_USE` | Set to `1` to opt in to macOS Computer Use MCP tools (`computer_*`, disabled by default) |
 
 ## Security Model
 

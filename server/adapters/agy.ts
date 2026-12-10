@@ -199,12 +199,21 @@ function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): bool
 function getBridgeAcpMcpServers(): Array<Record<string, unknown>> {
   const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
   if (!fs.existsSync(mcpEntry)) return [];
+  const envList: Array<{ name: string; value: string }> = [
+    { name: "BRIDGE_PORT", value: String(process.env.PORT || 4173) },
+  ];
+  if (process.env.ELECTRON_RUN_AS_NODE === "1") {
+    envList.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
+  }
+  if (process.env.BRIDGE_ENABLE_COMPUTER_USE === "1") {
+    envList.push({ name: "BRIDGE_ENABLE_COMPUTER_USE", value: "1" });
+  }
   return [
     {
       name: "bridge",
       command: process.execPath,
       args: [mcpEntry],
-      env: [{ name: "BRIDGE_PORT", value: String(process.env.PORT || 4173) }],
+      env: envList,
     },
   ];
 }

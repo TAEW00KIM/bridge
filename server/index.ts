@@ -301,13 +301,25 @@ function resolveInsideHomeDir(rawInput: string): { ok: true; realPath: string } 
   return { ok: true, realPath };
 }
 
+function resolveDefaultWorkspaceCwd(): string {
+  if (!process.env.BRIDGE_DATA_DIR) return process.cwd();
+  const home = fs.realpathSync.native(os.homedir());
+  for (const rel of ["Desktop/Projects", "Projects", "Workspace", "Desktop"]) {
+    const candidate = path.join(home, rel);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+      return fs.realpathSync.native(candidate);
+    }
+  }
+  return home;
+}
+
 export function createApp(
   dbPath?: string,
   remoteInfo?: TailscaleHostInfo | null,
   listenPort = Number(process.env.PORT || 4173)
 ) {
   const db = new BridgeDB(dbPath);
-  db.ensureDefaultProject(process.cwd());
+  db.ensureDefaultProject(resolveDefaultWorkspaceCwd());
   const orchestrator = new Orchestrator(db);
   const terminals = new TerminalManager();
   const MAX_REWIND_SNAPSHOTS = 10;
@@ -472,7 +484,10 @@ export function createApp(
     return c.json(listDirectories(dir || undefined));
   });
 
-  const uploadsDir = path.resolve(process.cwd(), ".data/uploads");
+  const dataDir = process.env.BRIDGE_DATA_DIR
+    ? path.resolve(process.env.BRIDGE_DATA_DIR)
+    : path.resolve(process.cwd(), ".data");
+  const uploadsDir = path.join(dataDir, "uploads");
   fs.mkdirSync(uploadsDir, { recursive: true });
   // 7일 이상 지난 임시 업로드 파일 정리 (기동 시 + 24시간 주기)
   const cleanupOldUploads = () => {

@@ -13,7 +13,7 @@ import xml from "highlight.js/lib/languages/xml";
 import sql from "highlight.js/lib/languages/sql";
 import diff from "highlight.js/lib/languages/diff";
 import markdown from "highlight.js/lib/languages/markdown";
-import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, RotateCcw } from "lucide-react";
+import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw } from "lucide-react";
 import type { HandoffRecord, Provider, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
 import type { InlineArtifactPayload } from "./DocumentPreview";
 import { tr, useI18n, type Lang } from "../i18n";
@@ -782,6 +782,118 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   );
 });
 
+const USER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i;
+
+interface UserAttachmentItem {
+  path: string;
+  name: string;
+  url: string;
+  isImage: boolean;
+}
+
+function parseUserMessageContent(turn: TurnRecord): { text: string; attachments: UserAttachmentItem[] } {
+  const seen = new Set<string>();
+  const attachments: UserAttachmentItem[] = [];
+
+  const pushAttachment = (rawPath: string, name?: string, explicitUrl?: string) => {
+    const cleaned = rawPath.trim();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    const base = name?.trim() || cleaned.split("/").pop() || cleaned;
+    const isUpload = cleaned.includes("/uploads/");
+    const url =
+      explicitUrl ||
+      (isUpload
+        ? `/api/uploads/${encodeURIComponent(base)}`
+        : `/api/files/raw?path=${encodeURIComponent(cleaned)}`);
+    attachments.push({
+      path: cleaned,
+      name: base,
+      url,
+      isImage: USER_IMAGE_EXT_RE.test(base) || USER_IMAGE_EXT_RE.test(url),
+    });
+  };
+
+  try {
+    const parsed = JSON.parse(turn.tool_events_json || "[]") as Array<{
+      kind?: string;
+      path?: string;
+      name?: string;
+      url?: string;
+    }>;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (item?.kind === "attachment" && typeof item.path === "string") {
+          pushAttachment(item.path, item.name, item.url);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed tool_events_json
+  }
+
+  let text = turn.prompt || "";
+  const legacyBlockRe = /\n*\s*\[첨부 파일[^\]]*\]\n((?:- [^\n]+\n?)+)/g;
+  text = text.replace(legacyBlockRe, (_full, listBlock: string) => {
+    for (const line of listBlock.split("\n")) {
+      const m = line.match(/^-\s+(.+)$/);
+      if (m?.[1]) pushAttachment(m[1]);
+    }
+    return "";
+  });
+
+  return { text: text.trim(), attachments };
+}
+
+function UserMessageBubble({
+  turn,
+  onOpenFile,
+}: {
+  turn: TurnRecord;
+  onOpenFile?: (filePath: string) => void;
+}) {
+  const { text, attachments } = useMemo(() => parseUserMessageContent(turn), [turn.prompt, turn.tool_events_json]);
+  const images = attachments.filter((a) => a.isImage);
+  const files = attachments.filter((a) => !a.isImage);
+
+  return (
+    <div className="user-bubble">
+      {images.length > 0 && (
+        <div className={`user-attachments-grid ${images.length === 1 ? "single" : ""}`}>
+          {images.map((img) => (
+            <button
+              key={img.path}
+              type="button"
+              className="user-attach-img-btn"
+              title={img.name}
+              onClick={() => onOpenFile?.(img.path)}
+            >
+              <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" />
+            </button>
+          ))}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="user-attachments-files">
+          {files.map((f) => (
+            <button
+              key={f.path}
+              type="button"
+              className="user-attach-file-chip"
+              title={f.path}
+              onClick={() => onOpenFile?.(f.path)}
+            >
+              <Paperclip size={12} />
+              <span>{f.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {text && <div className="user-bubble-text">{text}</div>}
+    </div>
+  );
+}
+
 export function ThreadView({
   thread,
   turns,
@@ -988,7 +1100,7 @@ export function ThreadView({
                         <span>{t("되돌리기", "Rewind")}</span>
                       </button>
                     )}
-                    <div className="user-bubble">{turn.prompt}</div>
+                    <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
                   </div>
                 ) : (
                   <AssistantTurnBlock
@@ -1180,7 +1292,7 @@ export function ThreadView({
                     <span>{t("되돌리기", "Rewind")}</span>
                   </button>
                 )}
-                <div className="user-bubble">{turn.prompt}</div>
+                <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
               </div>
             );
           }
