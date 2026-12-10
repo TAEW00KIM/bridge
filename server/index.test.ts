@@ -1111,4 +1111,87 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     );
     db.close();
   });
+
+  it("persists verify_recipient, classifies installed skills, and guards file desktop action routes", async () => {
+    const dbPath = path.join(os.tmpdir(), `bridge-v020-${Date.now()}.sqlite`);
+    tmpFiles.push(dbPath);
+    const { app, db } = createApp(dbPath);
+
+    const { projects } = (await (await app.request("/api/projects")).json()) as {
+      projects: Array<{ id: string; cwd: string }>;
+    };
+    assert.ok(projects.length > 0);
+    const proj = projects[0];
+
+    // 1. verify_recipient create & patch
+    const createdRes = await app.request("/api/threads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        project_id: proj.id,
+        title: "Pair v2 test",
+        mode: "pair",
+        auto_verify: true,
+        allow_tests: false,
+        verify_recipient: "user",
+      }),
+    });
+    assert.equal(createdRes.status, 201);
+    const created = (await createdRes.json()) as {
+      thread: { id: string; verify_recipient: string; allow_tests: number };
+    };
+    assert.equal(created.thread.verify_recipient, "user");
+    assert.equal(created.thread.allow_tests, 0);
+
+    const patchedRes = await app.request(`/api/threads/${created.thread.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ verify_recipient: "agent", allow_tests: true }),
+    });
+    assert.equal(patchedRes.status, 200);
+    const patched = (await patchedRes.json()) as {
+      thread: { verify_recipient: string; allow_tests: number };
+    };
+    assert.equal(patched.thread.verify_recipient, "agent");
+    assert.equal(patched.thread.allow_tests, 1);
+
+    // 2. Skills endpoint returns source, invocation, and path fields
+    const skillsRes = await app.request(`/api/skills?projectId=${encodeURIComponent(proj.id)}`);
+    assert.equal(skillsRes.status, 200);
+    const skillsJson = (await skillsRes.json()) as {
+      skills: Array<{ name: string; source: string; invocation: string; path: string }>;
+    };
+    assert.ok(Array.isArray(skillsJson.skills));
+    for (const sk of skillsJson.skills.slice(0, 5)) {
+      assert.ok(["custom", "plugin", "project"].includes(sk.source));
+      assert.ok(["auto", "manual"].includes(sk.invocation));
+      assert.ok(typeof sk.path === "string" && sk.path.endsWith("SKILL.md"));
+    }
+
+    // 3. Desktop file action routes reject empty, out-of-home, and secret paths
+    for (const route of ["/api/files/reveal", "/api/files/open", "/api/files/open-editor", "/api/files/copy-file"]) {
+      const emptyRes = await app.request(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "" }),
+      });
+      assert.equal(emptyRes.status, 400, `expected 400 for empty path on ${route}`);
+
+      const etcRes = await app.request(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "/etc/hosts" }),
+      });
+      assert.equal(etcRes.status, 403, `expected 403 for /etc/hosts on ${route}`);
+
+      const secretRes = await app.request(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path.join(os.homedir(), ".zshrc") }),
+      });
+      assert.equal(secretRes.status, 403, `expected 403 for ~/.zshrc on ${route}`);
+    }
+
+    db.close();
+  });
 });

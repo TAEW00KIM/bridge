@@ -50,8 +50,17 @@ export const api = {
       refresh ? "/api/providers?refresh=1" : "/api/providers"
     ),
 
-  listSkills: () =>
-    req<{ skills: Array<{ name: string; description: string; providers: Array<"claude" | "agy"> }> }>("/api/skills"),
+  listSkills: (projectId?: string) =>
+    req<{
+      skills: Array<{
+        name: string;
+        description: string;
+        providers: Array<"claude" | "agy">;
+        source: "custom" | "plugin" | "project";
+        invocation: "auto" | "manual";
+        path: string;
+      }>;
+    }>(projectId ? `/api/skills?projectId=${encodeURIComponent(projectId)}` : "/api/skills"),
 
   listDirs: (dir?: string) =>
     req<DirectoryListing>(dir ? `/api/fs/list?dir=${encodeURIComponent(dir)}` : "/api/fs/list"),
@@ -175,6 +184,7 @@ export const api = {
     verifier_effort?: EffortLevel;
     auto_verify?: boolean;
     allow_tests?: boolean;
+    verify_recipient?: "agent" | "user";
     claude_perm_mode?: ClaudePermMode;
     pinned?: boolean;
     use_worktree?: boolean;
@@ -205,6 +215,7 @@ export const api = {
       verifier_effort: EffortLevel;
       auto_verify: boolean;
       allow_tests: boolean;
+      verify_recipient: "agent" | "user";
       claude_perm_mode: ClaudePermMode;
       pinned: boolean;
       archived: boolean;
@@ -328,6 +339,30 @@ export const api = {
       content: string;
       rawUrl?: string;
     }>(`/api/files/read?path=${encodeURIComponent(absPath)}`),
+
+  revealFile: (absPath: string) =>
+    req<{ ok: boolean }>("/api/files/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path: absPath }),
+    }),
+
+  openFileDefault: (absPath: string) =>
+    req<{ ok: boolean }>("/api/files/open", {
+      method: "POST",
+      body: JSON.stringify({ path: absPath }),
+    }),
+
+  openFileInEditor: (absPath: string) =>
+    req<{ ok: boolean; editor?: string }>("/api/files/open-editor", {
+      method: "POST",
+      body: JSON.stringify({ path: absPath }),
+    }),
+
+  copyFileToClipboard: (absPath: string) =>
+    req<{ ok: boolean }>("/api/files/copy-file", {
+      method: "POST",
+      body: JSON.stringify({ path: absPath }),
+    }),
 
   createTerminal: (body: {
     cwd?: string;

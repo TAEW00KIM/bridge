@@ -34,6 +34,7 @@ export interface ThreadRecord {
   verifier_sid: string | null;
   auto_verify: number;
   allow_tests: number;
+  verify_recipient: "agent" | "user";
   claude_perm_mode: ClaudePermMode;
   pinned: number;
   archived: number;

@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import { ArrowLeft, Check, Code2, Copy, Download, ExternalLink, Eye, FileCode2, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import { useI18n } from "../i18n";
+import { openFileContextMenu } from "./FileContextMenu";
 
 export interface PreviewFileData {
   path: string;
@@ -503,7 +504,18 @@ export function DocumentPreview({
         <button type="button" className="icon-btn" title={t("파일 목록", "File list")} onClick={onBack}>
           <ArrowLeft size={14} />
         </button>
-        <div className="doc-preview-title-wrap" title={file.absPath || file.path}>
+        <div
+          className="doc-preview-title-wrap"
+          title={file.absPath || file.path}
+          onContextMenu={(e) => {
+            if (file.virtual) return;
+            openFileContextMenu(e, {
+              absPath: file.absPath || file.path,
+              relPath: file.absPath && file.path !== file.absPath ? file.path : undefined,
+              name: fileName,
+            });
+          }}
+        >
           <span className="doc-preview-name">{fileName}</span>
           <span className="doc-preview-meta">
             {file.virtual ? t("아티팩트 ", "Artifact ") : ""}

@@ -94,6 +94,7 @@ interface ComposerProps {
     verifier_effort?: EffortLevel;
     auto_verify?: boolean;
     allow_tests?: boolean;
+    verify_recipient?: "agent" | "user";
   }) => void;
 }
 
@@ -1652,7 +1653,35 @@ export function Composer({
               </div>
 
               <div className="pop-compact-row">
-                <span>{t("수신 대상", "Recipient")}</span>
+                <span>{t("REVISE 처리", "On REVISE")}</span>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={(thread.verify_recipient ?? "agent") === "agent" ? "active" : ""}
+                    onClick={() => onUpdateThread({ verify_recipient: "agent" })}
+                    title={t(
+                      "REVISE 판정 시 주 에이전트에게 자동으로 1회 수정 회송",
+                      "Automatically send REVISE feedback back to primary agent once"
+                    )}
+                  >
+                    {t("자동 회송", "Auto-revise")}
+                  </button>
+                  <button
+                    type="button"
+                    className={thread.verify_recipient === "user" ? "active" : ""}
+                    onClick={() => onUpdateThread({ verify_recipient: "user" })}
+                    title={t(
+                      "자동 회송 없이 검증 결과만 표시",
+                      "Show verification result only without auto-handoff"
+                    )}
+                  >
+                    {t("나만 보기", "Show only")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pop-compact-row">
+                <span>{t("메시지 대상", "Send to")}</span>
                 <div className="segmented">
                   <button
                     type="button"

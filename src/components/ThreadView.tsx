@@ -16,6 +16,7 @@ import markdown from "highlight.js/lib/languages/markdown";
 import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw } from "lucide-react";
 import type { HandoffRecord, Provider, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
 import type { InlineArtifactPayload } from "./DocumentPreview";
+import { openFileContextMenu } from "./FileContextMenu";
 import { tr, useI18n, type Lang } from "../i18n";
 
 hljs.registerLanguage("ts", typescript);
@@ -253,7 +254,14 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: React.Re
     return (
       <a
         href={href}
-        title={`${resolved} (${t("클릭: 사이드바 미리보기, Cmd+클릭: 외부 앱", "Click: sidebar preview, Cmd+click: external app")})`}
+        title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
+        onContextMenu={(e) =>
+          openFileContextMenu(e, {
+            absPath: resolved,
+            relPath: local.path !== resolved ? local.path : undefined,
+            onPreview: onPreviewFile ? () => onPreviewFile(resolved, local.lineHint) : undefined,
+          })
+        }
         onClick={(e) => {
           e.preventDefault();
           if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
@@ -315,6 +323,13 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
       onClick={() => {
         if (resolved && onPreviewFile) onPreviewFile(resolved);
       }}
+      onContextMenu={(e) => {
+        if (!resolved) return;
+        openFileContextMenu(e, {
+          absPath: resolved,
+          onPreview: onPreviewFile ? () => onPreviewFile(resolved) : undefined,
+        });
+      }}
       title={resolved ? `${resolved} (${t("클릭해서 크게 보기", "Click to expand")})` : alt}
     />
   );
@@ -340,6 +355,13 @@ function InlineImageGallery({ response }: { response: string }) {
           key={img.absPath}
           className="chat-inline-card"
           onClick={() => onPreviewFile?.(img.absPath)}
+          onContextMenu={(e) =>
+            openFileContextMenu(e, {
+              absPath: img.absPath,
+              name: img.label,
+              onPreview: onPreviewFile ? () => onPreviewFile(img.absPath) : undefined,
+            })
+          }
           title={`${img.absPath} (${t("클릭해서 오른쪽 사이드바에서 크게 보기", "Click to view larger in right sidebar")})`}
         >
           <img
@@ -372,6 +394,13 @@ function InlineArtifactCards({ response }: { response: string }) {
           type="button"
           className="artifact-card"
           onClick={() => onPreviewFile?.(item.absPath)}
+          onContextMenu={(e) =>
+            openFileContextMenu(e, {
+              absPath: item.absPath,
+              name: item.label,
+              onPreview: onPreviewFile ? () => onPreviewFile(item.absPath) : undefined,
+            })
+          }
           title={`${item.absPath} (${t("클릭해서 아티팩트 미리보기", "Click to preview artifact")})`}
         >
           <span className="artifact-card-icon" aria-hidden="true">
@@ -867,6 +896,13 @@ function UserMessageBubble({
               className="user-attach-img-btn"
               title={img.name}
               onClick={() => onOpenFile?.(img.path)}
+              onContextMenu={(e) =>
+                openFileContextMenu(e, {
+                  absPath: img.path,
+                  name: img.name,
+                  onPreview: onOpenFile ? () => onOpenFile(img.path) : undefined,
+                })
+              }
             >
               <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" />
             </button>
@@ -882,6 +918,13 @@ function UserMessageBubble({
               className="user-attach-file-chip"
               title={f.path}
               onClick={() => onOpenFile?.(f.path)}
+              onContextMenu={(e) =>
+                openFileContextMenu(e, {
+                  absPath: f.path,
+                  name: f.name,
+                  onPreview: onOpenFile ? () => onOpenFile(f.path) : undefined,
+                })
+              }
             >
               <Paperclip size={12} />
               <span>{f.name}</span>

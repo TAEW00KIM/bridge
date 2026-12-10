@@ -6,6 +6,7 @@ import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./componen
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
 import { Composer, type AgentBandItem, type SlashAction } from "./components/Composer";
 import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
+import { FileContextMenuHost } from "./components/FileContextMenu";
 import type { InlineArtifactPayload } from "./components/DocumentPreview";
 import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
 
@@ -2340,6 +2341,9 @@ export default function App() {
                     setActiveThread(res.thread);
                   }}
                   onResetSession={handleResetSession}
+                  onRunSkill={(prompt) => {
+                    void handleSend(prompt, "primary", []);
+                  }}
                   onCompactSession={async () => {
                     if (!activeThread) return;
                     const res = await api.compactSession(activeThread.id, { role: "primary" });
@@ -2427,6 +2431,7 @@ export default function App() {
           />
         </Suspense>
       )}
+      <FileContextMenuHost />
     </div>
   );
 }

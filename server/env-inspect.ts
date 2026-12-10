@@ -1090,15 +1090,25 @@ export function collectThreadArtifacts(
   return out;
 }
 
+export type SkillSourceKind = "custom" | "plugin" | "project";
+export type SkillInvocationKind = "auto" | "manual";
+
 export interface InstalledSkillItem {
   name: string;
   description: string;
   providers: Array<"claude" | "agy">;
+  source: SkillSourceKind;
+  invocation: SkillInvocationKind;
+  path: string;
 }
 
-function parseSkillFrontmatter(filePath: string, fallbackName: string): { name: string; description: string } {
+function parseSkillFrontmatter(
+  filePath: string,
+  fallbackName: string
+): { name: string; description: string; invocation: SkillInvocationKind } {
   let name = fallbackName;
   let description = "";
+  let invocation: SkillInvocationKind = "auto";
   try {
     const fd = fs.openSync(filePath, "r");
     const buf = Buffer.alloc(3072);
@@ -1112,6 +1122,9 @@ function parseSkillFrontmatter(filePath: string, fallbackName: string): { name: 
       if (nameMatch) {
         const cleanName = nameMatch[1].trim().replace(/^["']|["']$/g, "");
         if (cleanName) name = cleanName;
+      }
+      if (/^disable-model-invocation\s*:\s*true\b/im.test(yaml)) {
+        invocation = "manual";
       }
       const descMatch = yaml.match(/^description\s*:\s*(.*)$/m);
       if (descMatch) {
@@ -1135,17 +1148,24 @@ function parseSkillFrontmatter(filePath: string, fallbackName: string): { name: 
   if (description.length > 90) {
     description = `${description.slice(0, 87)}...`;
   }
-  return { name, description };
+  return { name, description, invocation };
 }
 
-export function listInstalledSkills(): InstalledSkillItem[] {
+export function listInstalledSkills(projectCwd?: string): InstalledSkillItem[] {
   const home = os.homedir();
-  const roots: Array<{ dir: string; provider: "claude" | "agy" }> = [
-    { dir: path.join(home, ".claude/skills"), provider: "claude" },
-    { dir: path.join(home, ".gemini/config/plugins/migrated-claude/skills"), provider: "agy" },
-    { dir: path.join(home, ".gemini/config/skills"), provider: "agy" },
-    { dir: path.join(home, ".agents/skills"), provider: "agy" },
-  ];
+  const roots: Array<{ dir: string; provider: "claude" | "agy"; source: SkillSourceKind }> = [];
+  if (projectCwd) {
+    roots.push(
+      { dir: path.join(projectCwd, ".claude/skills"), provider: "claude", source: "project" },
+      { dir: path.join(projectCwd, ".agents/skills"), provider: "agy", source: "project" }
+    );
+  }
+  roots.push(
+    { dir: path.join(home, ".claude/skills"), provider: "claude", source: "custom" },
+    { dir: path.join(home, ".gemini/config/skills"), provider: "agy", source: "custom" },
+    { dir: path.join(home, ".gemini/config/plugins/migrated-claude/skills"), provider: "agy", source: "plugin" },
+    { dir: path.join(home, ".agents/skills"), provider: "agy", source: "plugin" }
+  );
 
   const byKey = new Map<string, InstalledSkillItem>();
 
@@ -1167,7 +1187,7 @@ export function listInstalledSkills(): InstalledSkillItem[] {
       }
       const skillMd = path.join(skillDir, "SKILL.md");
       if (!fs.existsSync(skillMd)) continue;
-      const { name, description } = parseSkillFrontmatter(skillMd, entry);
+      const { name, description, invocation } = parseSkillFrontmatter(skillMd, entry);
       const key = name.toLowerCase();
       const existing = byKey.get(key);
       if (existing) {
@@ -1177,11 +1197,17 @@ export function listInstalledSkills(): InstalledSkillItem[] {
         if (!existing.description && description) {
           existing.description = description;
         }
+        if (invocation === "manual") {
+          existing.invocation = "manual";
+        }
       } else {
         byKey.set(key, {
           name,
           description: description || `${name} 스킬 실행`,
           providers: [root.provider],
+          source: root.source,
+          invocation,
+          path: skillMd,
         });
       }
     }

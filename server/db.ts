@@ -168,6 +168,7 @@ export class BridgeDB {
     this.ensureColumn("threads", "archived", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("threads", "sort_order", "INTEGER");
     this.ensureColumn("threads", "parent_thread_id", "TEXT");
+    this.ensureColumn("threads", "verify_recipient", "TEXT NOT NULL DEFAULT 'agent'");
     this.ensureColumn("turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
 
     if (addedGroupCol) {
@@ -343,6 +344,7 @@ export class BridgeDB {
     verifier_effort?: EffortLevel;
     auto_verify?: boolean;
     allow_tests?: boolean;
+    verify_recipient?: "agent" | "user";
     claude_perm_mode?: ClaudePermMode;
     pinned?: boolean;
     archived?: boolean;
@@ -371,6 +373,7 @@ export class BridgeDB {
       verifier_sid: null,
       auto_verify: input.auto_verify ? 1 : 0,
       allow_tests: input.allow_tests === false ? 0 : 1,
+      verify_recipient: input.verify_recipient === "user" ? "user" : "agent",
       claude_perm_mode: input.claude_perm_mode ?? "auto",
       pinned: input.pinned ? 1 : 0,
       archived: input.archived ? 1 : 0,
@@ -385,8 +388,8 @@ export class BridgeDB {
         `INSERT INTO threads (
           id, project_id, title, mode, primary_provider, primary_model, primary_effort, primary_sid,
           verifier_provider, verifier_model, verifier_effort, verifier_sid, auto_verify, allow_tests,
-          claude_perm_mode, pinned, archived, parent_thread_id, worktree_path, worktree_branch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          verify_recipient, claude_perm_mode, pinned, archived, parent_thread_id, worktree_path, worktree_branch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -403,6 +406,7 @@ export class BridgeDB {
         rec.verifier_sid,
         rec.auto_verify,
         rec.allow_tests,
+        rec.verify_recipient,
         rec.claude_perm_mode,
         rec.pinned,
         rec.archived,
@@ -432,6 +436,7 @@ export class BridgeDB {
         | "verifier_sid"
         | "auto_verify"
         | "allow_tests"
+        | "verify_recipient"
         | "claude_perm_mode"
         | "pinned"
         | "archived"
@@ -454,7 +459,7 @@ export class BridgeDB {
         `UPDATE threads SET
           title = ?, mode = ?, primary_provider = ?, primary_model = ?, primary_effort = ?, primary_sid = ?,
           verifier_provider = ?, verifier_model = ?, verifier_effort = ?, verifier_sid = ?,
-          auto_verify = ?, allow_tests = ?, claude_perm_mode = ?, pinned = ?, archived = ?, parent_thread_id = ?, updated_at = ?
+          auto_verify = ?, allow_tests = ?, verify_recipient = ?, claude_perm_mode = ?, pinned = ?, archived = ?, parent_thread_id = ?, updated_at = ?
         WHERE id = ?`
       )
       .run(
@@ -470,6 +475,7 @@ export class BridgeDB {
         next.verifier_sid,
         next.auto_verify,
         next.allow_tests,
+        next.verify_recipient === "user" ? "user" : "agent",
         next.claude_perm_mode,
         next.pinned,
         next.archived,

@@ -24,6 +24,7 @@ import { api } from "../api";
 import { type Lang, tr, useI18n } from "../i18n";
 import { BrowserPane } from "./BrowserPane";
 import { DocumentPreview, type InlineArtifactPayload, type PreviewFileData } from "./DocumentPreview";
+import { openFileContextMenu, resolveAbsPath } from "./FileContextMenu";
 import type {
   ClaudeCodeImportPreview,
   ClaudePermMode,
@@ -146,6 +147,7 @@ interface RightDrawerProps {
   onRenameThread?: (title: string) => Promise<void>;
   onAutoTitleThread?: () => Promise<void>;
   onResetSession: (role: "primary" | "verifier" | "both") => Promise<void>;
+  onRunSkill?: (prompt: string) => void;
   onCompactSession?: () => Promise<void>;
   onForkClaude: (role: "primary" | "verifier", sourceSid: string) => Promise<void>;
   onClose: () => void;
@@ -178,6 +180,7 @@ export function RightDrawer({
   onRenameThread,
   onAutoTitleThread,
   onResetSession,
+  onRunSkill,
   onCompactSession,
   onForkClaude,
   onClose,
@@ -226,6 +229,21 @@ export function RightDrawer({
   const [instrSaving, setInstrSaving] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [connectorsExpanded, setConnectorsExpanded] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [skillsList, setSkillsList] = useState<
+    Array<{
+      name: string;
+      description: string;
+      providers: Array<"claude" | "agy">;
+      source: "custom" | "plugin" | "project";
+      invocation: "auto" | "manual";
+      path: string;
+    }>
+  >([]);
+  const [skillFilter, setSkillFilter] = useState<"all" | "custom" | "plugin" | "project">("all");
+  const [skillQuery, setSkillQuery] = useState("");
+  const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
+  const [skillArgs, setSkillArgs] = useState("");
   const [rulesOpen, setRulesOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [expandedSubagentId, setExpandedSubagentId] = useState<string | null>(focusedSubagentId);
@@ -298,6 +316,10 @@ export function RightDrawer({
       .getThreadArtifacts(thread.id)
       .then((r) => setArtifacts(r.artifacts))
       .catch(() => setArtifacts([]));
+    void api
+      .listSkills(project.id)
+      .then((r) => setSkillsList(r.skills))
+      .catch(() => setSkillsList([]));
   }, [project.id, thread.id]);
 
   useEffect(() => {
@@ -790,6 +812,13 @@ export function RightDrawer({
                     type="button"
                     className="fork-item"
                     onClick={() => void openFilePreview(f)}
+                    onContextMenu={(e) =>
+                      openFileContextMenu(e, {
+                        absPath: resolveAbsPath(activeCwd, f),
+                        relPath: f,
+                        onPreview: () => void openFilePreview(f),
+                      })
+                    }
                     title={f}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -864,6 +893,13 @@ export function RightDrawer({
                         type="button"
                         className="fork-item"
                         onClick={() => void openFilePreview(filePath)}
+                        onContextMenu={(e) =>
+                          openFileContextMenu(e, {
+                            absPath: resolveAbsPath(activeCwd, filePath),
+                            relPath: filePath,
+                            onPreview: () => void openFilePreview(filePath),
+                          })
+                        }
                         title={filePath}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -993,7 +1029,11 @@ export function RightDrawer({
                 </button>
               </div>
 
-              <div className="ws-item" title={activeCwd}>
+              <div
+                className="ws-item"
+                title={activeCwd}
+                onContextMenu={(e) => openFileContextMenu(e, { absPath: activeCwd, name: project.name })}
+              >
                 <Folder size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                 <span className="ws-item-name" style={{ fontWeight: 500 }}>{project.name}</span>
                 {git?.isGit && (
@@ -1007,7 +1047,12 @@ export function RightDrawer({
               {(workspace?.extraDirs ?? []).map((dir) => {
                 const base = dir.split("/").pop() || dir;
                 return (
-                  <div key={dir} className="ws-item" title={dir}>
+                  <div
+                    key={dir}
+                    className="ws-item"
+                    title={dir}
+                    onContextMenu={(e) => openFileContextMenu(e, { absPath: dir, name: base })}
+                  >
                     <Folder size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                     <span className="ws-item-name">{base}</span>
                     <button
@@ -1154,6 +1199,13 @@ export function RightDrawer({
                       type="button"
                       className="fork-item"
                       onClick={() => void openFilePreview(m.path)}
+                      onContextMenu={(e) =>
+                        openFileContextMenu(e, {
+                          absPath: m.path,
+                          name: m.name,
+                          onPreview: () => void openFilePreview(m.path),
+                        })
+                      }
                       title={m.path}
                     >
                       <span className="thread-item-title">{m.name}</span>
@@ -1423,6 +1475,13 @@ export function RightDrawer({
                             type="button"
                             className="env-clean-btn"
                             onClick={() => void openFilePreview(a.path)}
+                            onContextMenu={(e) =>
+                              openFileContextMenu(e, {
+                                absPath: a.path,
+                                name: a.name,
+                                onPreview: () => void openFilePreview(a.path),
+                              })
+                            }
                             title={a.path}
                           >
                             <span className="env-clean-left">
@@ -1433,6 +1492,131 @@ export function RightDrawer({
                           </button>
                         ))}
                       </div>
+                    </div>
+                  )}
+
+                  {skillsList.length > 0 && (
+                    <div className="drawer-section ws-panel">
+                      <button
+                        type="button"
+                        className="env-accordion-head"
+                        aria-expanded={skillsOpen}
+                        onClick={() => setSkillsOpen((v) => !v)}
+                      >
+                        <span>
+                          {t(`스킬 런처 (${skillsList.length}개)`, `Skill Launcher (${skillsList.length})`)}
+                        </span>
+                        {skillsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </button>
+                      {skillsOpen && (() => {
+                        const q = skillQuery.trim().toLowerCase();
+                        const filtered = skillsList.filter((s) => {
+                          if (skillFilter !== "all" && s.source !== skillFilter) return false;
+                          if (!q) return true;
+                          return s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q);
+                        });
+                        const activeSkillObj = skillsList.find((s) => s.name === selectedSkill) ?? null;
+                        const sourceLabel = (src: "custom" | "plugin" | "project") =>
+                          src === "project"
+                            ? t("프로젝트", "Project")
+                            : src === "custom"
+                              ? t("내 스킬", "Custom")
+                              : t("플러그인", "Plugin");
+                        return (
+                          <div className="env-accordion-body skill-launcher-body">
+                            <div className="skill-filter-bar">
+                              {(["all", "custom", "plugin", "project"] as const).map((key) => (
+                                <button
+                                  key={key}
+                                  type="button"
+                                  className={`mini-btn ${skillFilter === key ? "active" : ""}`}
+                                  onClick={() => setSkillFilter(key)}
+                                >
+                                  {key === "all"
+                                    ? t("전체", "All")
+                                    : key === "custom"
+                                      ? t("내 스킬", "Custom")
+                                      : key === "plugin"
+                                        ? t("플러그인", "Plugin")
+                                        : t("프로젝트", "Project")}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              className="inline-input"
+                              style={{ marginBottom: 6 }}
+                              placeholder={t("스킬 이름 또는 설명 검색...", "Search skills...")}
+                              value={skillQuery}
+                              onChange={(e) => setSkillQuery(e.target.value)}
+                            />
+                            <div className="skill-launcher-list">
+                              {filtered.map((sk) => {
+                                const isSel = selectedSkill === sk.name;
+                                return (
+                                  <button
+                                    key={`${sk.source}-${sk.name}`}
+                                    type="button"
+                                    className={`skill-row-btn ${isSel ? "selected" : ""}`}
+                                    onClick={() => setSelectedSkill(isSel ? null : sk.name)}
+                                    onContextMenu={(e) =>
+                                      openFileContextMenu(e, {
+                                        absPath: sk.path,
+                                        name: `${sk.name} (SKILL.md)`,
+                                        onPreview: () => void openFilePreview(sk.path),
+                                      })
+                                    }
+                                    title={sk.path}
+                                  >
+                                    <div className="skill-row-top">
+                                      <span className="skill-row-name">/{sk.name}</span>
+                                      <span className="skill-row-meta">
+                                        {sourceLabel(sk.source)},{" "}
+                                        {sk.invocation === "manual" ? t("수동", "Manual") : t("자동", "Auto")}
+                                      </span>
+                                    </div>
+                                    <div className="skill-row-desc">{sk.description}</div>
+                                  </button>
+                                );
+                              })}
+                              {filtered.length === 0 && (
+                                <div style={{ color: "var(--text-muted)", fontSize: 11.5, padding: "4px 2px" }}>
+                                  {t("일치하는 스킬이 없습니다.", "No matching skills.")}
+                                </div>
+                              )}
+                            </div>
+                            {activeSkillObj && onRunSkill && (
+                              <form
+                                className="skill-run-form"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const arg = skillArgs.trim();
+                                  const cmd = arg ? `/${activeSkillObj.name} ${arg}` : `/${activeSkillObj.name}`;
+                                  onRunSkill(cmd);
+                                  setSkillArgs("");
+                                  setSelectedSkill(null);
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  className="inline-input"
+                                  style={{ marginBottom: 0, flex: 1 }}
+                                  placeholder={t(
+                                    `/${activeSkillObj.name} 추가 지시 (선택)`,
+                                    `Extra instructions for /${activeSkillObj.name} (optional)`
+                                  )}
+                                  value={skillArgs}
+                                  onChange={(e) => setSkillArgs(e.target.value)}
+                                  autoFocus
+                                />
+                                <button type="submit" className="primary-btn" style={{ padding: "5px 11px", fontSize: 12 }}>
+                                  {t("실행", "Run")}
+                                </button>
+                              </form>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 

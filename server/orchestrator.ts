@@ -896,7 +896,13 @@ export class Orchestrator {
     return { turn: finalTurn, result, thread };
   }
 
-  private async buildVerifyPrompt(cwd: string, userRequest: string, primaryResponse: string, round: number) {
+  private async buildVerifyPrompt(
+    cwd: string,
+    userRequest: string,
+    primaryResponse: string,
+    round: number,
+    allowTests = true
+  ) {
     const git = await getGitSnapshot(cwd);
     const statusSection = git.isGit
       ? git.statusShort
@@ -923,6 +929,9 @@ export class Orchestrator {
       "1. 첫 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: REVISE` 중 하나를 적으세요.",
       "2. `VERDICT: REVISE`는 실제 버그, 동작 깨짐, 치명적 사실 오류, 보안/안전 규칙 위반이 있을 때만 내세요. 사소한 문체, 언어 선택, 포맷, 권장 개선은 `VERDICT: PASS`로 통과시키고 한 줄 참고로만 남기세요.",
       "3. 파일 수정은 하지 말고 핵심 근거만 짧게 보고하세요.",
+      allowTests
+        ? "4. 필요하면 관련 테스트와 타입체크를 읽기 전용으로 실행해 검증할 수 있습니다(파일 수정, 커밋, 배포 금지)."
+        : "4. 테스트나 빌드 명령은 실행하지 말고 코드와 diff만 읽고 검증하세요.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -1012,7 +1021,9 @@ export class Orchestrator {
     this.activeControllers.set(threadId, ctrl);
     const autoVerify =
       thread.mode === "pair" && targetRole === "primary" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
-    const maxRounds = Math.min(Math.max(opts?.maxRounds ?? 1, 1), 3);
+    const verifyRecipient: "agent" | "user" = thread.verify_recipient === "user" ? "user" : "agent";
+    const defaultMaxRounds = verifyRecipient === "agent" ? 2 : 1;
+    const maxRounds = Math.min(Math.max(opts?.maxRounds ?? defaultMaxRounds, 1), 3);
 
     this.emit(threadId, { type: "run_state", threadId, running: true, round: 1, stage: targetRole });
 
@@ -1066,7 +1077,8 @@ export class Orchestrator {
           effectiveCwd,
           prompt,
           lastPrimary.turn.response,
-          round
+          round,
+          Boolean(currentThread.allow_tests)
         );
         const verified = await this.executeAgentTurn({
           thread: currentThread,
@@ -1092,7 +1104,12 @@ export class Orchestrator {
         });
         this.emit(threadId, { type: "handoff", threadId, handoff });
 
-        if (verdict !== "revise" || round >= maxRounds || ctrl.signal.aborted) {
+        if (
+          verdict !== "revise" ||
+          currentThread.verify_recipient === "user" ||
+          round >= maxRounds ||
+          ctrl.signal.aborted
+        ) {
           break;
         }
 
@@ -1158,7 +1175,8 @@ export class Orchestrator {
           effectiveCwd,
           fromTurn.prompt || "(수동 핸드오프)",
           fromTurn.response,
-          (fromTurn.round || 0) + 1
+          (fromTurn.round || 0) + 1,
+          Boolean(thread.allow_tests)
         );
         prompt = note?.trim() ? `${base}\n\n추가 지시: ${note.trim()}` : base;
       } else {

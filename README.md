@@ -40,11 +40,11 @@ Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook wh
 ## Features
 
 - **Chat-first Multi-CLI Workspace**: Drive `claude`, `agy` (persistent ACP daemon), and `codex` from one React + Electron app, with automatic detection of installed CLIs, user-selectable default provider, subagent stream isolation, and automatic recovery for interrupted sessions.
-- **Pair Mode and Cross-Verification**: Pair a primary agent with an independent verifier agent (manual `/verify` or automatic handoff rounds) with explicit `VERDICT: PASS / REVISE` badges and one-click revision handoffs.
+- **Pair Mode and Cross-Verification**: Pair a primary agent with an independent verifier agent (manual `/verify` or automatic handoff on code changes) with explicit `VERDICT: PASS / REVISE` badges, `Auto-revise` vs `Show only` REVISE handling, and per-session test execution toggle.
 - **Built-in Bridge MCP Server (`server/mcp-bridge.ts`)**: Exposes full session lifecycle tools (`bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session`) so agents can spawn, monitor, message, and cleanly close/archive child sessions on their own, plus optional macOS Computer Use tools (`computer_*`).
-- **On-Demand Right Drawer**: Keep the chat focused, and open Git Diff, file preview with zoom, embedded browser pane, integrated PTY terminal (`xterm.js`), and environment/MCP/context inspector only when needed.
+- **On-Demand Right Drawer & Skill Launcher**: Keep the chat focused, and open Git Diff, file preview with zoom, embedded browser pane, integrated PTY terminal (`xterm.js`), categorized Skill Launcher (custom / plugin / project with one-click run), and right-click file actions (Reveal in Finder, Open in Editor, Copy File, Copy Path) only when needed.
 - **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor runs, approve prompts, and steer agents from your phone without installing a separate mobile app.
-- **KO / EN Bilingual UI & Power Shortcuts**: Switch languages anytime from the top bar (`KO / EN`), drop Finder files or macOS screenshots anywhere in the window to attach, jump across sessions with `Cmd+K` (including Korean chosung search), rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
+- **KO / EN Bilingual UI & Smart Composer**: Switch languages anytime from the top bar (`KO / EN`), enjoy smart chat auto-formatting (`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace revert), drop Finder files or screenshots anywhere in the window to attach with inline chat thumbnails, jump across sessions with `Cmd+K`, rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
 
 ## Architecture
 

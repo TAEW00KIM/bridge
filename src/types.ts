@@ -34,6 +34,7 @@ export interface ThreadRecord {
   verifier_sid: string | null;
   auto_verify: number;
   allow_tests: number;
+  verify_recipient?: "agent" | "user";
   claude_perm_mode: ClaudePermMode;
   pinned: number;
   archived: number;
@@ -340,7 +341,10 @@ declare global {
     bridgeDesktop?: {
       isElectron: boolean;
       pickDirectory: () => Promise<string | null>;
-      openPath?: (filePath: string) => Promise<void>;
+      openPath?: (filePath: string) => Promise<boolean | void>;
+      openDefault?: (filePath: string) => Promise<boolean>;
+      openInEditor?: (filePath: string) => Promise<boolean>;
+      copyFileToClipboard?: (filePath: string) => Promise<boolean>;
       readClipboardImage?: () => Promise<{ name: string; dataUrl: string } | null>;
     };
   }

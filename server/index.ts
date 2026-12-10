@@ -446,7 +446,9 @@ export function createApp(
   });
 
   app.get("/api/skills", (c) => {
-    return c.json({ skills: listInstalledSkills() });
+    const projectId = c.req.query("projectId")?.trim();
+    const project = projectId ? db.getProject(projectId) : undefined;
+    return c.json({ skills: listInstalledSkills(project?.cwd) });
   });
 
   app.get("/api/usage", async (c) => {
@@ -952,6 +954,7 @@ export function createApp(
       verifier_effort?: EffortLevel;
       auto_verify?: boolean;
       allow_tests?: boolean;
+      verify_recipient?: "agent" | "user";
       claude_perm_mode?: ClaudePermMode;
       pinned?: boolean;
       parent_thread_id?: string | null;
@@ -995,6 +998,7 @@ export function createApp(
       verifier_effort: isEffortLevel(body.verifier_effort) ? body.verifier_effort : undefined,
       auto_verify: body.auto_verify,
       allow_tests: body.allow_tests,
+      verify_recipient: body.verify_recipient === "user" ? "user" : body.verify_recipient === "agent" ? "agent" : undefined,
       claude_perm_mode: isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined,
       pinned: body.pinned,
       parent_thread_id: parentThreadId,
@@ -1129,6 +1133,10 @@ export function createApp(
         nextVerifierProvider && nextVerifierProvider !== existing.verifier_provider ? null : undefined,
       auto_verify: typeof body.auto_verify === "boolean" ? (body.auto_verify ? 1 : 0) : undefined,
       allow_tests: typeof body.allow_tests === "boolean" ? (body.allow_tests ? 1 : 0) : undefined,
+      verify_recipient:
+        body.verify_recipient === "agent" || body.verify_recipient === "user"
+          ? body.verify_recipient
+          : undefined,
       claude_perm_mode: isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined,
       pinned: typeof body.pinned === "boolean" ? (body.pinned ? 1 : 0) : undefined,
       archived: typeof body.archived === "boolean" ? (body.archived ? 1 : 0) : undefined,
@@ -1697,7 +1705,11 @@ export function createApp(
     };
     tryAdd(uploadsDir);
     tryAdd(path.join(homeReal, ".claude", "projects"));
+    tryAdd(path.join(homeReal, ".claude", "skills"));
     tryAdd(path.join(homeReal, ".gemini", "antigravity-cli", "brain"));
+    tryAdd(path.join(homeReal, ".gemini", "config", "skills"));
+    tryAdd(path.join(homeReal, ".gemini", "config", "plugins"));
+    tryAdd(path.join(homeReal, ".agents", "skills"));
     for (const p of db.listProjects()) {
       tryAdd(p.cwd);
       try {
@@ -1899,6 +1911,124 @@ export function createApp(
       });
     } catch {
       return c.text("파일을 읽을 수 없습니다.", 404);
+    }
+  });
+
+  function resolveHomeConfinedEntry(
+    rawPath: string
+  ): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string } {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return { ok: false, status: 400, error: "path가 필요합니다." };
+    const homeReal = fs.realpathSync.native(os.homedir());
+    const expanded = trimmed.startsWith("~/") ? path.join(homeReal, trimmed.slice(2)) : trimmed;
+    const resolved = path.resolve(expanded);
+    if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
+      return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다." };
+    }
+    if (isSecretOrSensitivePath(resolved)) {
+      return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다." };
+    }
+    try {
+      const realPath = fs.realpathSync.native(resolved);
+      if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
+        return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다." };
+      }
+      if (isSecretOrSensitivePath(realPath)) {
+        return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다." };
+      }
+      const allowedRoots = getAllowedPreviewRoots();
+      if (!isPathUnderAnyRoot(realPath, allowedRoots)) {
+        return { ok: false, status: 403, error: "허용된 프로젝트 또는 작업 폴더 내 경로만 사용할 수 있습니다." };
+      }
+      fs.statSync(realPath);
+      return { ok: true, realPath };
+    } catch {
+      return { ok: false, status: 404, error: "경로를 찾을 수 없습니다." };
+    }
+  }
+
+  function isLocalDesktopClient(c: { env?: unknown }): boolean {
+    const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
+    const remoteIp = incoming?.socket?.remoteAddress;
+    if (!remoteIp) return Boolean(process.env.NODE_TEST_CONTEXT);
+    return isLoopbackIp(remoteIp);
+  }
+
+  const execFileAsync = promisify(execFile);
+
+  app.post("/api/files/reveal", async (c) => {
+    if (!isLocalDesktopClient(c)) return c.json({ error: "로컬 데스크톱에서만 사용할 수 있습니다." }, 403);
+    if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
+    const body = (await c.req.json().catch(() => ({}))) as { path?: string };
+    const res = resolveHomeConfinedEntry(String(body.path || ""));
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    try {
+      await execFileAsync("open", ["-R", res.realPath], { timeout: 5000 });
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ error: "Finder에서 열지 못했습니다." }, 500);
+    }
+  });
+
+  app.post("/api/files/open", async (c) => {
+    if (!isLocalDesktopClient(c)) return c.json({ error: "로컬 데스크톱에서만 사용할 수 있습니다." }, 403);
+    if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
+    const body = (await c.req.json().catch(() => ({}))) as { path?: string };
+    const res = resolveHomeConfinedEntry(String(body.path || ""));
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    try {
+      await execFileAsync("open", [res.realPath], { timeout: 5000 });
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ error: "기본 앱으로 열지 못했습니다." }, 500);
+    }
+  });
+
+  app.post("/api/files/open-editor", async (c) => {
+    if (!isLocalDesktopClient(c)) return c.json({ error: "로컬 데스크톱에서만 사용할 수 있습니다." }, 403);
+    if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
+    const body = (await c.req.json().catch(() => ({}))) as { path?: string };
+    const res = resolveHomeConfinedEntry(String(body.path || ""));
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    const editors = [
+      "/Applications/Cursor.app",
+      "/Applications/Visual Studio Code.app",
+      "/Applications/Zed.app",
+      "/Applications/Antigravity.app",
+    ];
+    const editorApp = editors.find((p) => fs.existsSync(p));
+    try {
+      await execFileAsync("open", editorApp ? ["-a", editorApp, res.realPath] : [res.realPath], { timeout: 5000 });
+      return c.json({ ok: true, editor: editorApp ? path.basename(editorApp, ".app") : "default" });
+    } catch {
+      return c.json({ error: "에디터로 열지 못했습니다." }, 500);
+    }
+  });
+
+  app.post("/api/files/copy-file", async (c) => {
+    if (!isLocalDesktopClient(c)) return c.json({ error: "로컬 데스크톱에서만 사용할 수 있습니다." }, 403);
+    if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
+    const body = (await c.req.json().catch(() => ({}))) as { path?: string };
+    const res = resolveHomeConfinedEntry(String(body.path || ""));
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    try {
+      await execFileAsync(
+        "osascript",
+        [
+          "-e",
+          "on run argv",
+          "-e",
+          "set the clipboard to (POSIX file (item 1 of argv))",
+          "-e",
+          "end run",
+          "--",
+          res.realPath,
+        ],
+        { timeout: 5000 }
+      );
+      return c.json({ ok: true });
+    } catch {
+      return c.json({ error: "파일을 클립보드에 복사하지 못했습니다." }, 500);
     }
   });
 
