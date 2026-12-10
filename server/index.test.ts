@@ -8,6 +8,7 @@ import { createApp } from "./index.js";
 import { detectVerdict } from "./orchestrator.js";
 import { AgyAcpDaemon, isAgyInvalidArgumentError, shouldAutoAllowAgyToolCall } from "./adapters/agy.js";
 import { appendSeparatedStreamChunk, isClaudeSubagentEvent } from "./adapters/claude.js";
+import { isLoopbackIp } from "./tailscale.js";
 import { scoreGoMatch } from "../src/utils/fuzzyGo.js";
 
 const tmpFiles: string[] = [];
@@ -375,33 +376,46 @@ describe("Bridge server security, API, and orchestration regressions", () => {
   });
 
   it("enforces AGY Turbo auto-allow, safe file preview, and PTY terminals", async () => {
-    // 1. AGY Turbo permission policy: auto-allows all non-denied primary tool calls
+    // 1. AGY Turbo permission policy: respects deny/ask rules and never auto-allows computer_* GUI tools
+    const testPolicy = {
+      deny: ["mcp(danger/*)"],
+      ask: ["mcp(notion/notion-create-pages)", "mcp(figma/use_figma)"],
+    };
     assert.equal(
-      shouldAutoAllowAgyToolCall({
-        name: "call_mcp_tool",
-        args: { ServerName: "notion", ToolName: "notion-fetch", Arguments: { id: "abc" } },
-      }),
+      shouldAutoAllowAgyToolCall(
+        {
+          name: "call_mcp_tool",
+          args: { ServerName: "notion", ToolName: "notion-fetch", Arguments: { id: "abc" } },
+        },
+        testPolicy
+      ),
       true
     );
     assert.equal(
-      shouldAutoAllowAgyToolCall({ name: "run_command", args: { CommandLine: "git status" } }),
+      shouldAutoAllowAgyToolCall({ name: "run_command", args: { CommandLine: "git status" } }, testPolicy),
       true
     );
     assert.equal(
-      shouldAutoAllowAgyToolCall({
-        name: "call_mcp_tool",
-        args: { ServerName: "notion", ToolName: "notion-create-pages", Arguments: {} },
-      }),
-      true
+      shouldAutoAllowAgyToolCall(
+        {
+          name: "call_mcp_tool",
+          args: { ServerName: "notion", ToolName: "notion-create-pages", Arguments: {} },
+        },
+        testPolicy
+      ),
+      false
     );
     assert.equal(
-      shouldAutoAllowAgyToolCall({
-        name: "call_mcp_tool",
-        args: { ServerName: "figma", ToolName: "use_figma", Arguments: {} },
-      }),
-      true
+      shouldAutoAllowAgyToolCall(
+        {
+          name: "call_mcp_tool",
+          args: { ServerName: "figma", ToolName: "use_figma", Arguments: {} },
+        },
+        testPolicy
+      ),
+      false
     );
-    assert.equal(shouldAutoAllowAgyToolCall(undefined), false);
+    assert.equal(shouldAutoAllowAgyToolCall(undefined, testPolicy), false);
 
     // 2. Safe local file preview API
     const dbPath = path.join(os.tmpdir(), `bridge-preview-${Date.now()}.sqlite`);
@@ -868,5 +882,76 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     const mcpSource = fs.readFileSync(path.join(process.cwd(), "server/mcp-bridge.ts"), "utf8");
     assert.ok(mcpSource.includes('name: "bridge_close_session"'));
     assert.ok(mcpSource.includes('if (name === "bridge_close_session")'));
+    assert.ok(mcpSource.includes("/abort"));
+    assert.ok(mcpSource.includes("BRIDGE_ENABLE_COMPUTER_USE"));
+    assert.ok(mcpSource.includes("assertValidThreadId"));
+  });
+
+  it("blocks cross-port CSRF, case-variant secret paths, out-of-home roots, empty loopback IP, and computer_* auto-allow", async () => {
+    const dbPath = path.join(os.tmpdir(), `bridge-hardening-${Date.now()}.sqlite`);
+    tmpFiles.push(dbPath);
+    const { app } = createApp(dbPath);
+
+    // 1. Cross-port Origin CSRF blocked (localhost:3000 -> :4173)
+    const crossPort = await app.request("/api/projects", {
+      method: "POST",
+      headers: {
+        Host: "127.0.0.1:4173",
+        Origin: "http://127.0.0.1:3000",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cwd: process.cwd() }),
+    });
+    assert.equal(crossPort.status, 403);
+
+    // 2. Simple CORS text/plain CSRF blocked
+    const textPlain = await app.request("/api/projects", {
+      method: "POST",
+      headers: {
+        Host: "127.0.0.1:4173",
+        Origin: "http://127.0.0.1:4173",
+        "Content-Type": "text/plain",
+      },
+      body: JSON.stringify({ cwd: process.cwd() }),
+    });
+    assert.equal(textPlain.status, 415);
+
+    // 3. macOS APFS case-insensitive secret path bypass blocked
+    for (const secretPath of [
+      path.join(os.homedir(), ".SSH", "config"),
+      path.join(os.homedir(), ".AWS", "config"),
+      path.join(os.homedir(), ".DOCKER", "config.json"),
+      path.join(os.homedir(), ".zshrc"),
+    ]) {
+      const res = await app.request(`/api/files/read?path=${encodeURIComponent(secretPath)}`);
+      assert.equal(res.status, 403, `expected 403 for ${secretPath}`);
+    }
+
+    // 4. Out-of-$HOME project registration and terminal creation blocked
+    const badProj = await app.request("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: "/etc" }),
+    });
+    assert.equal(badProj.status, 403);
+
+    const badTerm = await app.request("/api/terminals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: "/etc" }),
+    });
+    assert.equal(badTerm.status, 403);
+
+    // 5. Fail-closed loopback check and computer_* manual approval
+    assert.equal(isLoopbackIp(""), false);
+    assert.equal(isLoopbackIp(undefined), false);
+    assert.equal(isLoopbackIp("127.0.0.1"), true);
+    assert.equal(
+      shouldAutoAllowAgyToolCall({
+        name: "call_mcp_tool",
+        args: { ServerName: "bridge", ToolName: "computer_click", Arguments: { x: 10, y: 10 } },
+      }),
+      false
+    );
   });
 });

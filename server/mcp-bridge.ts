@@ -51,7 +51,20 @@ async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: u
   return data as T;
 }
 
-const TOOLS = [
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertValidThreadId(raw: unknown): string {
+  const id = String(raw || "").trim();
+  if (!UUID_RE.test(id)) {
+    throw new Error("유효한 threadId(UUID)가 필요합니다.");
+  }
+  return encodeURIComponent(id);
+}
+
+const COMPUTER_USE_ENABLED =
+  process.env.BRIDGE_ENABLE_COMPUTER_USE === "1" && fs.existsSync(MAC_GUI_BIN);
+
+const BRIDGE_TOOLS = [
   {
     name: "bridge_list_projects",
     description: "Bridge에 등록된 프로젝트 목록(이름, 경로, 그룹)을 조회합니다.",
@@ -134,6 +147,9 @@ const TOOLS = [
       required: ["threadId"],
     },
   },
+];
+
+const COMPUTER_TOOLS = [
   {
     name: "computer_windows",
     description: "맥 화면 크기, 현재 활성 앱, 열려 있는 창 목록과 좌표, 손쉬운 사용/화면 기록 권한 상태를 조회합니다.",
@@ -209,6 +225,8 @@ const TOOLS = [
     },
   },
 ];
+
+const TOOLS = COMPUTER_USE_ENABLED ? [...BRIDGE_TOOLS, ...COMPUTER_TOOLS] : [...BRIDGE_TOOLS];
 
 async function callTool(name: string, args: Record<string, unknown>) {
   if (name === "bridge_list_projects") {
@@ -342,13 +360,13 @@ async function callTool(name: string, args: Record<string, unknown>) {
   }
 
   if (name === "bridge_get_session") {
-    const threadId = String(args.threadId || "").trim();
+    const safeId = assertValidThreadId(args.threadId);
     const lastTurns = Math.min(Math.max(Number(args.lastTurns || 4), 1), 20);
     const detail = await bridgeApi<{
       thread: { id: string; title: string; running?: boolean; primary_provider: string; primary_model: string };
       project: { name: string; cwd: string };
       turns: Array<{ id: string; role: string; provider: string | null; status: string; prompt: string; response: string; created_at: string }>;
-    }>(`/api/threads/${threadId}`);
+    }>(`/api/threads/${safeId}`);
     return {
       threadId: detail.thread.id,
       title: detail.thread.title,
@@ -367,42 +385,46 @@ async function callTool(name: string, args: Record<string, unknown>) {
   }
 
   if (name === "bridge_send_to_session") {
-    const threadId = String(args.threadId || "").trim();
+    const safeId = assertValidThreadId(args.threadId);
     const prompt = String(args.prompt || "").trim();
-    if (!threadId || !prompt) throw new Error("threadId와 prompt가 필요합니다.");
-    await bridgeApi(`/api/threads/${threadId}/messages`, "POST", {
+    if (!prompt) throw new Error("threadId와 prompt가 필요합니다.");
+    await bridgeApi(`/api/threads/${safeId}/messages`, "POST", {
       prompt,
       target: "primary",
     });
-    return { ok: true, threadId, status: "sent" };
+    return { ok: true, threadId: String(args.threadId).trim(), status: "sent" };
   }
 
   if (name === "bridge_close_session") {
-    const threadId = String(args.threadId || "").trim();
-    if (!threadId) throw new Error("threadId가 필요합니다.");
+    const safeId = assertValidThreadId(args.threadId);
+    const rawId = String(args.threadId).trim();
     const mode = args.mode === "delete" ? "delete" : "archive";
     const stopIfRunning = args.stopIfRunning !== false;
 
     const detail = await bridgeApi<{
       thread: { id: string; title: string; running?: boolean; archived?: number };
-    }>(`/api/threads/${threadId}`);
+    }>(`/api/threads/${safeId}`);
 
     let stoppedRunning = false;
     if (detail.thread.running) {
       if (!stopIfRunning) {
         throw new Error(`세션(${detail.thread.title})이 아직 실행 중입니다. stopIfRunning=true로 중단 후 닫아 주세요.`);
       }
-      await bridgeApi(`/api/threads/${threadId}/stop`, "POST", {});
+      await bridgeApi(`/api/threads/${safeId}/abort`, "POST", {});
       stoppedRunning = true;
     }
 
     if (mode === "delete") {
-      await bridgeApi(`/api/threads/${threadId}`, "DELETE");
-      return { ok: true, threadId, title: detail.thread.title, action: "deleted", stoppedRunning };
+      await bridgeApi(`/api/threads/${safeId}`, "DELETE");
+      return { ok: true, threadId: rawId, title: detail.thread.title, action: "deleted", stoppedRunning };
     }
 
-    await bridgeApi(`/api/threads/${threadId}`, "PATCH", { archived: true });
-    return { ok: true, threadId, title: detail.thread.title, action: "archived", stoppedRunning };
+    await bridgeApi(`/api/threads/${safeId}`, "PATCH", { archived: true });
+    return { ok: true, threadId: rawId, title: detail.thread.title, action: "archived", stoppedRunning };
+  }
+
+  if (name.startsWith("computer_") && !COMPUTER_USE_ENABLED) {
+    throw new Error("macOS Computer Use MCP is disabled. Set BRIDGE_ENABLE_COMPUTER_USE=1 to opt in.");
   }
 
   if (name === "computer_windows") {

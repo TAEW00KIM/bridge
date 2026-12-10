@@ -383,6 +383,8 @@ export function Composer({
   const [uploading, setUploading] = useState(false);
   const [uploadErr, setUploadErr] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [globalDragOver, setGlobalDragOver] = useState(false);
+  const globalDragDepthRef = useRef(0);
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionStart, setMentionStart] = useState(0);
@@ -880,6 +882,66 @@ export function Composer({
     return () => window.removeEventListener("paste", onWindowPaste);
   }, [handleClipboardPasteEvent]);
 
+  useEffect(() => {
+    const hasExternalFiles = (dt: DataTransfer | null): boolean => {
+      if (!dt) return false;
+      const types = Array.from(dt.types || []);
+      return types.includes("Files") || types.includes("application/x-moz-file");
+    };
+
+    const resetDrag = () => {
+      globalDragDepthRef.current = 0;
+      setGlobalDragOver(false);
+      setDragOver(false);
+    };
+
+    const onWindowDragEnter = (e: DragEvent) => {
+      if (!hasExternalFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      globalDragDepthRef.current += 1;
+      setGlobalDragOver(true);
+    };
+
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!hasExternalFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      setGlobalDragOver(true);
+    };
+
+    const onWindowDragLeave = (e: DragEvent) => {
+      if (!hasExternalFiles(e.dataTransfer)) return;
+      globalDragDepthRef.current = Math.max(0, globalDragDepthRef.current - 1);
+      if (globalDragDepthRef.current === 0 || (e.clientX <= 0 && e.clientY <= 0)) {
+        resetDrag();
+      }
+    };
+
+    const onWindowDrop = (e: DragEvent) => {
+      if (!hasExternalFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      resetDrag();
+      const files = extractClipboardFiles(e.dataTransfer);
+      if (files.length > 0) {
+        void uploadFiles(files);
+        textareaRef.current?.focus();
+      }
+    };
+
+    window.addEventListener("dragenter", onWindowDragEnter);
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("dragleave", onWindowDragLeave);
+    window.addEventListener("drop", onWindowDrop);
+    window.addEventListener("blur", resetDrag);
+    return () => {
+      window.removeEventListener("dragenter", onWindowDragEnter);
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("dragleave", onWindowDragLeave);
+      window.removeEventListener("drop", onWindowDrop);
+      window.removeEventListener("blur", resetDrag);
+    };
+  }, [uploadFiles]);
+
   const submit = () => {
     const trimmed = text.trim();
     const effectivePrompt =
@@ -1073,6 +1135,15 @@ export function Composer({
 
   return (
     <div className="composer-wrap" ref={wrapRef}>
+      {globalDragOver && (
+        <div className="global-drop-overlay" aria-live="polite">
+          <div className="global-drop-card">
+            <Paperclip size={26} />
+            <strong>{t("여기에 놓아 파일 또는 이미지 첨부", "Drop files or images anywhere to attach")}</strong>
+            <span>{t("Finder 파일이나 macOS 스크린샷을 창 어디에 놓아도 바로 첨부됩니다.", "Drop from Finder or macOS screenshots anywhere in the window.")}</span>
+          </div>
+        </div>
+      )}
       {/* Inline Interactive Permission Approval Cards (Notion/Figma ask rules, dangerous commands) */}
       {pendingPermissions.map((req) => (
         <div key={req.id} className="permission-card">
@@ -1522,15 +1593,22 @@ export function Composer({
       <div
         className={`composer-box ${dragOver ? "drag-over" : ""}`}
         onDragOver={(e) => {
+          if (!Array.from(e.dataTransfer.types || []).includes("Files")) return;
           e.preventDefault();
           setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => {
+          if (!Array.from(e.dataTransfer.types || []).includes("Files")) return;
           e.preventDefault();
+          e.stopPropagation();
+          globalDragDepthRef.current = 0;
+          setGlobalDragOver(false);
           setDragOver(false);
-          if (e.dataTransfer.files?.length) {
-            void uploadFiles(e.dataTransfer.files);
+          const files = extractClipboardFiles(e.dataTransfer);
+          if (files.length > 0) {
+            void uploadFiles(files);
+            textareaRef.current?.focus();
           }
         }}
       >

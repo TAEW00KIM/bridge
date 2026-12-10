@@ -23,7 +23,7 @@ import {
 } from "./env-inspect.js";
 import { createThreadWorktree, getGitSnapshot, listProjectFiles, removeThreadWorktree } from "./git.js";
 import { Orchestrator } from "./orchestrator.js";
-import { getProvidersCatalog } from "./providers.js";
+import { detectInstalledProvidersSync, getProvidersCatalog } from "./providers.js";
 import { getClaudeBackgroundTaskSummary, runClaudeAdapter } from "./adapters/claude.js";
 import { warmupAgyDaemon } from "./adapters/agy.js";
 import { killAllTrackedChildren } from "./adapters/proc.js";
@@ -149,20 +149,62 @@ function buildAllowedHosts(remoteInfo?: TailscaleHostInfo | null): Set<string> {
   return hosts;
 }
 
-function isAllowedHost(hostHeader: string | undefined, allowedHosts: Set<string>): boolean {
-  if (!hostHeader) return true;
-  const hostname = hostHeader.split(":")[0].toLowerCase();
-  return allowedHosts.has(hostname);
+function parseHostAndPort(hostHeader: string): { hostname: string; port: number | null } | null {
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(`http://${trimmed}`);
+    const port = u.port ? Number(u.port) : null;
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) return null;
+    return { hostname: u.hostname.toLowerCase(), port };
+  } catch {
+    return null;
+  }
 }
 
-function isAllowedOrigin(originHeader: string | undefined, allowedHosts: Set<string>): boolean {
+function isAllowedHost(
+  hostHeader: string | undefined,
+  allowedHosts: Set<string>,
+  allowedPorts: Set<number>
+): boolean {
+  if (!hostHeader) return Boolean(process.env.NODE_TEST_CONTEXT);
+  const parsed = parseHostAndPort(hostHeader);
+  if (!parsed) return false;
+  if (!allowedHosts.has(parsed.hostname)) return false;
+  if (parsed.port !== null && !allowedPorts.has(parsed.port)) return false;
+  return true;
+}
+
+function isAllowedOrigin(
+  originHeader: string | undefined,
+  allowedHosts: Set<string>,
+  allowedPorts: Set<number>
+): boolean {
   if (!originHeader) return true;
   try {
     const u = new URL(originHeader);
-    return (u.protocol === "http:" || u.protocol === "https:") && allowedHosts.has(u.hostname.toLowerCase());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (!allowedHosts.has(u.hostname.toLowerCase())) return false;
+    const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    return allowedPorts.has(port);
   } catch {
     return false;
   }
+}
+
+function resolveInsideHomeDir(rawInput: string): { ok: true; realPath: string } | { ok: false; status: 400 | 403; error: string } {
+  const homeReal = fs.realpathSync.native(os.homedir());
+  const expanded = rawInput.startsWith("~/")
+    ? path.join(homeReal, rawInput.slice(2))
+    : path.resolve(rawInput);
+  if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
+    return { ok: false, status: 400, error: `존재하지 않는 디렉터리입니다: ${expanded}` };
+  }
+  const realPath = fs.realpathSync.native(expanded);
+  if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
+    return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 허용되지 않습니다." };
+  }
+  return { ok: true, realPath };
 }
 
 export function createApp(
@@ -219,11 +261,17 @@ export function createApp(
     return compressMw(c, next);
   });
 
-  // Tailscale 원격 접속 시 본인 Tailnet 기기(whois)만 허용
+  const allowedPorts = new Set<number>([listenPort, 5173]);
+
+  // Tailscale 원격 접속 시 본인 Tailnet 기기(whois)만 허용 (fail-closed)
   app.use("*", async (c, next) => {
     const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
     const remoteIp = incoming?.socket?.remoteAddress;
-    if (remoteIp && !isLoopbackIp(remoteIp)) {
+    if (!remoteIp) {
+      if (!process.env.NODE_TEST_CONTEXT) {
+        return c.text("클라이언트 주소를 확인할 수 없습니다.", 403);
+      }
+    } else if (!isLoopbackIp(remoteIp)) {
       if (!remoteInfo?.ownerLogin) {
         return c.text("원격 접속이 비활성화되어 있습니다.", 403);
       }
@@ -235,9 +283,9 @@ export function createApp(
     await next();
   });
 
-  // DNS rebinding 및 외부 사이트 CSRF 차단
+  // DNS rebinding 및 교차 포트/교차 사이트 CSRF 차단
   app.use("/api/*", async (c, next) => {
-    if (!isAllowedHost(c.req.header("host"), allowedHosts)) {
+    if (!isAllowedHost(c.req.header("host"), allowedHosts, allowedPorts)) {
       return c.json({ error: "허용되지 않은 Host 헤더입니다." }, 403);
     }
     if (c.req.method !== "GET" && c.req.method !== "HEAD") {
@@ -245,8 +293,12 @@ export function createApp(
       if (secFetchSite === "cross-site") {
         return c.json({ error: "교차 사이트 요청이 차단되었습니다." }, 403);
       }
-      if (!isAllowedOrigin(c.req.header("origin"), allowedHosts)) {
+      if (!isAllowedOrigin(c.req.header("origin"), allowedHosts, allowedPorts)) {
         return c.json({ error: "허용되지 않은 Origin입니다." }, 403);
+      }
+      const ct = (c.req.header("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (ct && (ct === "text/plain" || ct === "application/x-www-form-urlencoded" || ct === "multipart/form-data")) {
+        return c.json({ error: "허용되지 않은 Content-Type입니다." }, 415);
       }
     }
     await next();
@@ -516,15 +568,13 @@ export function createApp(
     if (!body.cwd || typeof body.cwd !== "string") {
       return c.json({ error: "cwd 경로가 필요합니다." }, 400);
     }
-    const expanded = body.cwd.startsWith("~/")
-      ? path.join(process.env.HOME || "", body.cwd.slice(2))
-      : body.cwd;
-    if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
-      return c.json({ error: `존재하지 않는 디렉터리입니다: ${expanded}` }, 400);
+    const checkedDir = resolveInsideHomeDir(body.cwd);
+    if (!checkedDir.ok) {
+      return c.json({ error: checkedDir.error }, checkedDir.status);
     }
     const project = db.createProject({
-      name: body.name || path.basename(expanded),
-      cwd: expanded,
+      name: body.name || path.basename(checkedDir.realPath),
+      cwd: checkedDir.realPath,
       group_name: isProjectGroup(body.group_name) ? body.group_name : undefined,
       default_mode: body.default_mode,
       default_provider: body.default_provider,
@@ -614,9 +664,15 @@ export function createApp(
     }
     const safeName = rawName.endsWith(".md") ? rawName : `${rawName}.md`;
     if (typeof body.content !== "string") return c.json({ error: "content 문자열이 필요합니다." }, 400);
+    if (Buffer.byteLength(body.content, "utf8") > 200_000) {
+      return c.json({ error: "메모리 파일 크기는 200KB를 초과할 수 없습니다." }, 413);
+    }
     const details = listProjectWorkspaceDetails(project.cwd);
     fs.mkdirSync(details.memoryDir, { recursive: true });
     const target = path.join(details.memoryDir, safeName);
+    if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+      return c.json({ error: "심볼릭 링크 메모리 파일은 직접 덮어쓸 수 없습니다." }, 403);
+    }
     fs.writeFileSync(target, body.content, "utf8");
     return c.json({ ok: true, name: safeName, path: target });
   });
@@ -1404,16 +1460,18 @@ export function createApp(
     ".appstoreconnect",
     ".codex",
     ".docker",
-    "Keychains",
+    "keychains",
   ]);
 
   function isSecretOrSensitivePath(absPath: string): boolean {
     const baseName = path.basename(absPath);
     if (SECRET_FILE_RE.test(baseName)) return true;
-    const parts = absPath.split(path.sep);
+    const normalizedLower = absPath.toLowerCase();
+    const parts = normalizedLower.split(path.sep);
     if (parts.some((seg) => SENSITIVE_DIR_SEGMENTS.has(seg))) return true;
-    // Block ~/.config/gh and ~/.gemini credential files while still allowing ~/.claude/projects/*/memory/*.md preview
-    if (absPath.includes(`${path.sep}.config${path.sep}gh${path.sep}`)) return true;
+    // Block ~/.config/gh and credential folders case-insensitively on macOS APFS
+    if (normalizedLower.includes(`${path.sep}.config${path.sep}gh${path.sep}`)) return true;
+    if (normalizedLower.includes(`${path.sep}.gemini${path.sep}config${path.sep}`)) return true;
     return false;
   }
 
@@ -1463,13 +1521,54 @@ export function createApp(
     return "text";
   }
 
+  function getAllowedPreviewRoots(): string[] {
+    const homeReal = fs.realpathSync.native(os.homedir());
+    const roots = new Set<string>();
+    const tryAdd = (dir: string) => {
+      try {
+        if (dir && fs.existsSync(dir)) {
+          roots.add(fs.realpathSync.native(dir));
+        }
+      } catch {
+        // ignore missing roots
+      }
+    };
+    tryAdd(uploadsDir);
+    tryAdd(path.join(homeReal, ".claude", "projects"));
+    tryAdd(path.join(homeReal, ".gemini", "antigravity-cli", "brain"));
+    for (const p of db.listProjects()) {
+      tryAdd(p.cwd);
+      try {
+        const extras = JSON.parse(p.extra_dirs_json || "[]");
+        if (Array.isArray(extras)) {
+          for (const ex of extras) if (typeof ex === "string") tryAdd(ex);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const t of db.listThreads()) {
+      if (t.worktree_path) tryAdd(t.worktree_path);
+    }
+    return Array.from(roots);
+  }
+
+  function isPathUnderAnyRoot(realPath: string, roots: string[]): boolean {
+    const lowerTarget = realPath.toLowerCase();
+    for (const r of roots) {
+      const lowerRoot = r.toLowerCase();
+      if (lowerTarget === lowerRoot || lowerTarget.startsWith(lowerRoot + path.sep)) return true;
+    }
+    return false;
+  }
+
   function resolveHomeConfinedFile(rawPath: string): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string } {
     const trimmed = rawPath.trim();
     if (!trimmed) return { ok: false, status: 400, error: "path 쿼리가 필요합니다." };
+    const homeReal = fs.realpathSync.native(os.homedir());
     const expanded = trimmed.startsWith("~/")
-      ? path.join(os.homedir(), trimmed.slice(2))
+      ? path.join(homeReal, trimmed.slice(2))
       : trimmed;
-    const homeReal = fs.realpathSync(os.homedir());
     const resolved = path.resolve(expanded);
     if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
       return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
@@ -1478,12 +1577,16 @@ export function createApp(
       return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
     }
     try {
-      const realPath = fs.realpathSync(resolved);
+      const realPath = fs.realpathSync.native(resolved);
       if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
         return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
       }
       if (isSecretOrSensitivePath(realPath)) {
         return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
+      }
+      const allowedRoots = getAllowedPreviewRoots();
+      if (!isPathUnderAnyRoot(realPath, allowedRoots)) {
+        return { ok: false, status: 403, error: "등록된 프로젝트 또는 허용된 작업 폴더 내 파일만 미리볼 수 있습니다." };
       }
       const st = fs.statSync(realPath);
       if (!st.isFile()) return { ok: false, status: 400, error: "파일이 아닙니다." };
@@ -1661,8 +1764,12 @@ export function createApp(
       if (p) cwd = p.cwd;
     }
     if (!cwd) cwd = process.cwd();
+    const checkedTermDir = resolveInsideHomeDir(cwd);
+    if (!checkedTermDir.ok) {
+      return c.json({ error: checkedTermDir.error }, checkedTermDir.status);
+    }
     const session = terminals.createOrGet(
-      cwd,
+      checkedTermDir.realPath,
       Number(body.cols || 80),
       Number(body.rows || 24),
       Boolean(body.forceNew)
@@ -1967,8 +2074,10 @@ if (isMain) {
 
     const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
       console.log(`[bridge-server] listening on http://${host}:${info.port}`);
-      const warmTimer = setTimeout(() => warmupAgyDaemon(), 600);
-      warmTimer.unref?.();
+      if (detectInstalledProvidersSync().includes("agy")) {
+        const warmTimer = setTimeout(() => warmupAgyDaemon(), 600);
+        warmTimer.unref?.();
+      }
     });
     servers.push(localServer);
 

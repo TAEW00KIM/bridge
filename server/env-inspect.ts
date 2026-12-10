@@ -271,17 +271,25 @@ export function listDirectories(dirInput?: string): {
   shortcuts: Array<{ label: string; path: string }>;
   entries: Array<{ name: string; path: string; isGit: boolean }>;
 } {
-  const home = os.homedir();
+  const home = fs.realpathSync.native(os.homedir());
   const expanded = !dirInput
     ? path.join(home, "Desktop/Projects")
     : dirInput.startsWith("~/")
       ? path.join(home, dirInput.slice(2))
       : path.resolve(dirInput);
 
-  // 보안을 위해 사용자 홈 디렉터리 하위로만 탐색 제한
-  const isInsideHome = expanded === home || expanded.startsWith(home + path.sep);
-  const current =
-    isInsideHome && fs.existsSync(expanded) && fs.statSync(expanded).isDirectory() ? expanded : home;
+  // 보안을 위해 사용자 홈 디렉터리 하위로만 탐색 제한 (심볼릭 링크 탈출 차단)
+  let current = home;
+  try {
+    if (fs.existsSync(expanded) && fs.statSync(expanded).isDirectory()) {
+      const realTarget = fs.realpathSync.native(expanded);
+      if (realTarget === home || realTarget.startsWith(home + path.sep)) {
+        current = realTarget;
+      }
+    }
+  } catch {
+    current = home;
+  }
   const rawParent = path.dirname(current);
   const parent =
     rawParent !== current && (rawParent === home || rawParent.startsWith(home + path.sep))

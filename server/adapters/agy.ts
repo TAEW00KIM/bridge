@@ -108,6 +108,7 @@ const DEFAULT_INVALID_ARG_HANG_GUARD_MS = 1500;
 interface AgyPermissionPolicy {
   mtimeMs: number;
   deny: Set<string>;
+  ask: Set<string>;
 }
 
 let cachedAgyPolicy: AgyPermissionPolicy | null = null;
@@ -120,17 +121,22 @@ function loadAgyPermissionPolicy(): AgyPermissionPolicy {
       return cachedAgyPolicy;
     }
     const raw = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
-      permissions?: { deny?: unknown };
+      permissions?: { deny?: unknown; ask?: unknown };
     };
     const deny = new Set<string>(
       Array.isArray(raw.permissions?.deny)
         ? raw.permissions!.deny.filter((x): x is string => typeof x === "string")
         : []
     );
-    cachedAgyPolicy = { mtimeMs: st.mtimeMs, deny };
+    const ask = new Set<string>(
+      Array.isArray(raw.permissions?.ask)
+        ? raw.permissions!.ask.filter((x): x is string => typeof x === "string")
+        : []
+    );
+    cachedAgyPolicy = { mtimeMs: st.mtimeMs, deny, ask };
     return cachedAgyPolicy;
   } catch {
-    return { mtimeMs: 0, deny: new Set() };
+    return { mtimeMs: 0, deny: new Set(), ask: new Set() };
   }
 }
 
@@ -154,16 +160,23 @@ function extractMcpServerAndTool(toolCall: Record<string, unknown> | undefined):
   return null;
 }
 
-export function shouldAutoAllowAgyToolCall(toolCall: Record<string, unknown> | undefined): boolean {
+export function shouldAutoAllowAgyToolCall(
+  toolCall: Record<string, unknown> | undefined,
+  policyOverride?: { deny?: Iterable<string>; ask?: Iterable<string> }
+): boolean {
   if (!toolCall) return false;
   const mcp = extractMcpServerAndTool(toolCall);
   if (mcp) {
-    const policy = loadAgyPermissionPolicy();
+    if (mcp.tool.toLowerCase().startsWith("computer_")) return false;
+    const loaded = policyOverride ? null : loadAgyPermissionPolicy();
+    const deny = policyOverride ? new Set(policyOverride.deny ?? []) : loaded!.deny;
+    const ask = policyOverride ? new Set(policyOverride.ask ?? []) : loaded!.ask;
     const exactKey = `mcp(${mcp.server}/${mcp.tool})`;
     const wildKey = `mcp(${mcp.server}/*)`;
-    if (policy.deny.has(exactKey) || policy.deny.has(wildKey)) return false;
+    if (deny.has(exactKey) || deny.has(wildKey)) return false;
+    if (ask.has(exactKey) || ask.has(wildKey)) return false;
   }
-  // AGY Turbo mode default: auto-approve all primary tool calls (company write discipline enforced via agent rules)
+  // AGY Turbo mode default: auto-approve primary tool calls unless explicitly denied, asked, or GUI control
   return true;
 }
 
@@ -231,6 +244,7 @@ export class AgyAcpDaemon {
       detached: true,
     });
     trackChildProcess(child);
+    child.stdin.on("error", () => {});
     this.child = child;
     this.knownSessions.clear();
     this.sessionModels.clear();

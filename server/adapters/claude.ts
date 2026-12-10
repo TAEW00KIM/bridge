@@ -681,7 +681,8 @@ function buildClaudeUserContent(prompt: string, images?: string[]) {
 
 function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): WarmClaudeWorker {
   evictIdleWorkersIfNeeded();
-  const claudeBin = path.join(os.homedir(), ".local/bin/claude");
+  const localClaude = path.join(os.homedir(), ".local/bin/claude");
+  const claudeBin = process.env.CLAUDE_BIN || (fs.existsSync(localClaude) ? localClaude : "claude");
   const args: string[] = [
     "-p",
     "--model",

@@ -52,7 +52,7 @@ function loadLoginShellEnv(nodeBin) {
         ["-lc", 'printf "__BRIDGE_ENV_S__"; env -0; printf "__BRIDGE_ENV_E__"'],
         {
           encoding: "utf8",
-          timeout: 2000,
+          timeout: 5000,
           stdio: ["ignore", "pipe", "ignore"],
         }
       );
@@ -152,6 +152,12 @@ async function ensureServer() {
     stdio: ["ignore", logFd, logFd],
   });
   fs.closeSync(logFd);
+
+  serverChild.on("error", (err) => {
+    exitedEarly = true;
+    serverChild = null;
+    fs.appendFileSync(logPath, `[bridge-desktop] server spawn error: ${err?.message || err}\n`);
+  });
 
   serverChild.on("exit", (code) => {
     exitedEarly = true;
@@ -358,8 +364,15 @@ function createWindow() {
   });
 
   // Never allow the top-level Bridge window to navigate away to an external site
+  const expectedOrigin = new URL(SERVER_URL).origin;
   mainWindow.webContents.on("will-navigate", (event, url) => {
-    if (!url.startsWith(SERVER_URL)) {
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(url).origin;
+    } catch {
+      targetOrigin = "";
+    }
+    if (targetOrigin !== expectedOrigin) {
       event.preventDefault();
       if (url.startsWith("http://") || url.startsWith("https://")) {
         void shell.openExternal(url);
@@ -492,7 +505,13 @@ ipcMain.handle("dialog:pickDirectory", async () => {
 
 ipcMain.handle("shell:openPath", async (_ev, rawPath) => {
   if (typeof rawPath !== "string" || !rawPath.trim()) return;
-  const cleaned = decodeURIComponent(rawPath.replace(/^file:\/\//, "").split("#")[0]);
+  const stripped = rawPath.replace(/^file:\/\//, "").split("#")[0];
+  let cleaned = stripped;
+  try {
+    cleaned = decodeURIComponent(stripped);
+  } catch {
+    cleaned = stripped;
+  }
   if (fs.existsSync(cleaned)) {
     shell.showItemInFolder(cleaned);
   }

@@ -43,7 +43,7 @@ export function normalizeRemoteIp(raw: string | undefined | null): string {
 
 export function isLoopbackIp(raw: string | undefined | null): boolean {
   const ip = normalizeRemoteIp(raw);
-  return !ip || ip === "127.0.0.1" || ip === "::1" || ip === "localhost";
+  return Boolean(ip) && (ip === "127.0.0.1" || ip === "::1" || ip === "localhost");
 }
 
 export function isTailscaleIpv4(raw: string | undefined | null): boolean {
