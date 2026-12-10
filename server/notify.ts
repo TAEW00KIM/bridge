@@ -29,6 +29,11 @@ export function sendPushNotification(params: {
   const prev = lastSentByKey.get(params.dedupeKey) ?? 0;
   if (now - prev < DEDUPE_MS) return;
   lastSentByKey.set(params.dedupeKey, now);
+  if (lastSentByKey.size > 200) {
+    for (const [k, ts] of lastSentByKey.entries()) {
+      if (now - ts >= DEDUPE_MS) lastSentByKey.delete(k);
+    }
+  }
 
   const payload = JSON.stringify({
     title: params.title.slice(0, 60),

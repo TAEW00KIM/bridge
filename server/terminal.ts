@@ -149,6 +149,8 @@ interface TerminalSession {
 
 const MAX_BUFFER_CHARS = 65_536;
 const MAX_SESSIONS = 8;
+const IDLE_TTL_MS = 30 * 60_000;
+const DEAD_RETAIN_MS = 60_000;
 
 function resolvePythonBin(): string {
   for (const candidate of ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]) {
@@ -159,6 +161,29 @@ function resolvePythonBin(): string {
 
 export class TerminalManager {
   private sessions = new Map<string, TerminalSession>();
+  private sweepTimer: ReturnType<typeof setInterval>;
+
+  constructor() {
+    this.sweepTimer = setInterval(() => this.sweepIdle(), 5 * 60_000);
+    this.sweepTimer.unref?.();
+  }
+
+  private sweepIdle(): void {
+    const now = Date.now();
+    for (const [id, s] of this.sessions.entries()) {
+      if (!s.alive) {
+        if (now - s.lastActiveAt > DEAD_RETAIN_MS) {
+          s.buffer = "";
+          s.listeners.clear();
+          this.sessions.delete(id);
+        }
+        continue;
+      }
+      if (s.listeners.size === 0 && now - s.lastActiveAt > IDLE_TTL_MS) {
+        this.kill(id);
+      }
+    }
+  }
 
   createOrGet(cwd: string, cols = 80, rows = 24, forceNew = false): TerminalSessionInfo {
     const safeCwd = fs.existsSync(cwd) ? cwd : os.homedir();
@@ -238,6 +263,7 @@ export class TerminalManager {
       emitText(stdoutDecoder.end());
       emitText(stderrDecoder.end());
       session.alive = false;
+      session.lastActiveAt = Date.now();
       for (const fn of session.listeners) {
         try {
           fn({ type: "exit", code });
@@ -245,6 +271,14 @@ export class TerminalManager {
           // ignore
         }
       }
+      session.listeners.clear();
+      const cleanupTimer = setTimeout(() => {
+        if (!session.alive && this.sessions.get(id) === session) {
+          session.buffer = "";
+          this.sessions.delete(id);
+        }
+      }, DEAD_RETAIN_MS);
+      cleanupTimer.unref?.();
     });
     proc.on("error", (err) => {
       session.alive = false;
@@ -304,6 +338,8 @@ export class TerminalManager {
     const s = this.sessions.get(id);
     if (!s) return false;
     s.alive = false;
+    s.buffer = "";
+    s.listeners.clear();
     try {
       s.proc.kill("SIGTERM");
     } catch {
@@ -314,6 +350,7 @@ export class TerminalManager {
   }
 
   disposeAll(): void {
+    clearInterval(this.sweepTimer);
     for (const id of Array.from(this.sessions.keys())) {
       this.kill(id);
     }

@@ -118,6 +118,21 @@ export class Orchestrator {
 
   constructor(private db: BridgeDB) {}
 
+  cleanupThread(threadId: string): void {
+    this.pendingForks.delete(`${threadId}:primary`);
+    this.pendingForks.delete(`${threadId}:verifier`);
+    this.listeners.delete(threadId);
+    for (const [turnId, entry] of this.liveTurnStates.entries()) {
+      if (entry.threadId === threadId) {
+        this.liveTurnStates.delete(turnId);
+      }
+    }
+  }
+
+  cleanupProject(projectId: string): void {
+    this.runtimeMetas.delete(projectId);
+  }
+
   getRuntimeMetas(projectId: string): Partial<Record<Provider, RuntimeInitMeta>> | undefined {
     return this.runtimeMetas.get(projectId);
   }
@@ -436,16 +451,18 @@ export class Orchestrator {
       const liveTools: ToolEventItem[] = [];
       let liveText = "";
       let liveThinking = "";
-      const syncLive = () => {
-        this.liveTurnStates.set(turn.id, {
-          threadId: thread.id,
-          response: liveText,
-          thinking_text: liveThinking,
-          tool_events_json: JSON.stringify(liveTools),
-          subagents: extractSubagentsFromTools(liveTools, true),
-        });
+      const liveEntry = {
+        threadId: thread.id,
+        response: "",
+        thinking_text: "",
+        tool_events_json: "[]",
+        subagents: [] as SubagentSummary[],
       };
-      syncLive();
+      this.liveTurnStates.set(turn.id, liveEntry);
+      const syncLiveTools = () => {
+        liveEntry.tool_events_json = JSON.stringify(liveTools);
+        liveEntry.subagents = extractSubagentsFromTools(liveTools, true);
+      };
 
       const turnAllowedScopes = new Set<string>();
       const onPermissionRequest = this.createPermissionHandler(thread, turn.id, turnAllowedScopes);
@@ -468,21 +485,24 @@ export class Orchestrator {
         },
         onDelta: (delta) => {
           liveText += delta;
-          syncLive();
+          liveEntry.response = liveText;
           this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta });
         },
         onThinking: (delta) => {
           liveThinking += delta;
-          syncLive();
+          liveEntry.thinking_text = liveThinking;
           this.emit(thread.id, { type: "thinking_delta", threadId: thread.id, turnId: turn.id, text: delta });
         },
         onTool: (tool) => {
-          const idx = liveTools.findIndex((t) => t.id === tool.id);
-          if (idx >= 0) liveTools[idx] = tool;
-          else liveTools.push(tool);
-          syncLive();
-          this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool });
-          if (SUBAGENT_TOOL_NAMES.has(tool.name)) {
+          const compactTool: ToolEventItem = SUBAGENT_TOOL_NAMES.has(tool.name)
+            ? tool
+            : { id: tool.id, name: tool.name, summary: tool.summary, status: tool.status };
+          const idx = liveTools.findIndex((t) => t.id === compactTool.id);
+          if (idx >= 0) liveTools[idx] = compactTool;
+          else liveTools.push(compactTool);
+          syncLiveTools();
+          this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
+          if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
             this.emitGlobal({ type: "threads_changed", threadId: thread.id });
           }
         },
@@ -495,11 +515,17 @@ export class Orchestrator {
               this.activeControllers.delete(thread.id);
             }
             const finalStatus = result.aborted ? "aborted" : result.isError ? "error" : "done";
+            const rawTools = result.toolEvents.length ? result.toolEvents : liveTools;
+            const persistedTools = rawTools.map((t) =>
+              SUBAGENT_TOOL_NAMES.has(t.name)
+                ? t
+                : { id: t.id, name: t.name, summary: t.summary, status: t.status }
+            );
             const finalTurn =
               this.db.updateTurn(turn.id, {
                 response: result.response || liveText,
                 thinking_text: result.thinkingText || liveThinking,
-                tool_events_json: JSON.stringify(result.toolEvents.length ? result.toolEvents : liveTools),
+                tool_events_json: JSON.stringify(persistedTools),
                 usage_json: JSON.stringify(result.usage),
                 status: finalStatus,
               }) ?? turn;
@@ -679,16 +705,18 @@ export class Orchestrator {
     const liveTools: ToolEventItem[] = [];
     let liveText = "";
     let liveThinking = "";
-    const syncLive = () => {
-      this.liveTurnStates.set(turn.id, {
-        threadId: thread.id,
-        response: liveText,
-        thinking_text: liveThinking,
-        tool_events_json: JSON.stringify(liveTools),
-        subagents: extractSubagentsFromTools(liveTools, true),
-      });
+    const liveEntry = {
+      threadId: thread.id,
+      response: "",
+      thinking_text: "",
+      tool_events_json: "[]",
+      subagents: [] as SubagentSummary[],
     };
-    syncLive();
+    this.liveTurnStates.set(turn.id, liveEntry);
+    const syncLiveTools = () => {
+      liveEntry.tool_events_json = JSON.stringify(liveTools);
+      liveEntry.subagents = extractSubagentsFromTools(liveTools, true);
+    };
 
     const turnAllowedScopes = new Set<string>();
     const onPermissionRequest = this.createPermissionHandler(thread, turn.id, turnAllowedScopes);
@@ -716,21 +744,24 @@ export class Orchestrator {
       },
       onDelta: (delta: string) => {
         liveText += delta;
-        syncLive();
+        liveEntry.response = liveText;
         this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta });
       },
       onThinking: (delta: string) => {
         liveThinking += delta;
-        syncLive();
+        liveEntry.thinking_text = liveThinking;
         this.emit(thread.id, { type: "thinking_delta", threadId: thread.id, turnId: turn.id, text: delta });
       },
       onTool: (tool: ToolEventItem) => {
-        const idx = liveTools.findIndex((t) => t.id === tool.id);
-        if (idx >= 0) liveTools[idx] = tool;
-        else liveTools.push(tool);
-        syncLive();
-        this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool });
-        if (SUBAGENT_TOOL_NAMES.has(tool.name)) {
+        const compactTool: ToolEventItem = SUBAGENT_TOOL_NAMES.has(tool.name)
+          ? tool
+          : { id: tool.id, name: tool.name, summary: tool.summary, status: tool.status };
+        const idx = liveTools.findIndex((t) => t.id === compactTool.id);
+        if (idx >= 0) liveTools[idx] = compactTool;
+        else liveTools.push(compactTool);
+        syncLiveTools();
+        this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
+        if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
           this.emitGlobal({ type: "threads_changed", threadId: thread.id });
         }
       },
@@ -772,7 +803,7 @@ export class Orchestrator {
     ) {
       const notice = "\n\n[세션 문맥 오류(400)를 감지해 새 Neon 세션으로 대화 맥락을 이어받아 자동 재시도합니다.]\n\n";
       liveText += notice;
-      syncLive();
+      liveEntry.response = liveText;
       this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
 
       const recoveryPrompt = this.buildCarryoverPrompt(
@@ -827,11 +858,17 @@ export class Orchestrator {
     }
 
     const finalStatus = result.aborted ? "aborted" : result.isError ? "error" : "done";
+    const rawTools = result.toolEvents.length ? result.toolEvents : liveTools;
+    const persistedTools = rawTools.map((t) =>
+      SUBAGENT_TOOL_NAMES.has(t.name)
+        ? t
+        : { id: t.id, name: t.name, summary: t.summary, status: t.status }
+    );
     const finalTurn =
       this.db.updateTurn(turn.id, {
         response: result.response || liveText,
         thinking_text: result.thinkingText || liveThinking,
-        tool_events_json: JSON.stringify(result.toolEvents.length ? result.toolEvents : liveTools),
+        tool_events_json: JSON.stringify(persistedTools),
         usage_json: JSON.stringify(result.usage),
         status: finalStatus,
       }) ?? turn;

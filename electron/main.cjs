@@ -11,6 +11,9 @@ let serverChild = null;
 let mainWindow = null;
 
 app.setName("Bridge");
+// Cap Chromium disk cache (48MB) and renderer V8 heap (512MB) to keep memory footprint lean on 16GB Macs
+app.commandLine.appendSwitch("disk-cache-size", String(48 * 1024 * 1024));
+app.commandLine.appendSwitch("js-flags", "--max-old-space-size=512");
 
 function loadAppConfig() {
   const cfgPath = path.join(__dirname, "app-config.json");
@@ -289,6 +292,9 @@ function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      backgroundThrottling: true,
       zoomFactor: currentZoomFactor,
     },
   });
@@ -298,24 +304,28 @@ function createWindow() {
   });
 
   // Allow right-sidebar Browser tab iframes to preview external sites/docs inside Bridge desktop
-  mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-    if (details.resourceType === "subFrame" && details.responseHeaders) {
-      const headers = { ...details.responseHeaders };
-      for (const key of Object.keys(headers)) {
-        const lower = key.toLowerCase();
-        if (lower === "x-frame-options") {
-          delete headers[key];
-        } else if (lower === "content-security-policy") {
-          headers[key] = headers[key].map((v) =>
-            v.replace(/frame-ancestors[^;]*(;|$)/gi, "")
-          );
+  // Filter to subFrame only so local static assets, API calls, and SSE never incur main-process IPC
+  mainWindow.webContents.session.webRequest.onHeadersReceived(
+    { types: ["subFrame"] },
+    (details, callback) => {
+      if (details.responseHeaders) {
+        const headers = { ...details.responseHeaders };
+        for (const key of Object.keys(headers)) {
+          const lower = key.toLowerCase();
+          if (lower === "x-frame-options") {
+            delete headers[key];
+          } else if (lower === "content-security-policy") {
+            headers[key] = headers[key].map((v) =>
+              v.replace(/frame-ancestors[^;]*(;|$)/gi, "")
+            );
+          }
         }
+        callback({ responseHeaders: headers });
+        return;
       }
-      callback({ responseHeaders: headers });
-      return;
+      callback({ responseHeaders: details.responseHeaders });
     }
-    callback({ responseHeaders: details.responseHeaders });
-  });
+  );
 
   mainWindow.webContents.on("zoom-changed", (_event, zoomDirection) => {
     stepZoom(zoomDirection === "in" ? ZOOM_STEP : -ZOOM_STEP);
@@ -358,6 +368,10 @@ function createWindow() {
   });
 
   mainWindow.on("closed", () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     mainWindow = null;
   });
 

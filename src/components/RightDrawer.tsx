@@ -199,7 +199,19 @@ export function RightDrawer({
   const [importMsg, setImportMsg] = useState("");
   const [importing, setImporting] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [showFullDiff, setShowFullDiff] = useState(false);
   const prevWidthRef = useRef<number>(drawerWidth);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    setShowFullDiff(false);
+  }, [thread.id, git?.diff]);
 
   const claudeRole: "primary" | "verifier" =
     thread.verifier_provider === "claude" ? "verifier" : "primary";
@@ -232,16 +244,32 @@ export function RightDrawer({
         .listClaudeSessions(project.id)
         .then((r) => setLocalSessions(r.sessions))
         .catch(() => setLocalSessions([]));
-    } else if (tab === "files") {
-      void api
-        .listProjectFiles(project.id, fileQuery)
-        .then((r) => setProjectFiles(r.files))
-        .catch(() => setProjectFiles([]));
     } else if (tab === "env") {
       loadContext();
       loadWorkspaceAndArtifacts();
     }
-  }, [tab, project.id, fileQuery, thread.id, thread.primary_sid, thread.updated_at, loadContext, loadWorkspaceAndArtifacts]);
+  }, [tab, project.id, thread.id, thread.primary_sid, thread.updated_at, loadContext, loadWorkspaceAndArtifacts]);
+
+  // Debounce project file listing so typing in the search box does not spawn git ls-files per keystroke
+  useEffect(() => {
+    if (tab !== "files") return;
+    let cancelled = false;
+    const delay = fileQuery.trim() ? 150 : 0;
+    const timer = setTimeout(() => {
+      void api
+        .listProjectFiles(project.id, fileQuery)
+        .then((r) => {
+          if (!cancelled) setProjectFiles(r.files);
+        })
+        .catch(() => {
+          if (!cancelled) setProjectFiles([]);
+        });
+    }, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [tab, project.id, fileQuery]);
 
   const handleAddExtraDir = async () => {
     const dir = newDirInput.trim();
@@ -420,6 +448,7 @@ export function RightDrawer({
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = drawerWidth;
     const onMove = (ev: MouseEvent) => {
@@ -428,16 +457,18 @@ export function RightDrawer({
       const next = Math.max(320, Math.min(maxW, startW + delta));
       onDrawerWidthChange(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const toggleExpand = () => {
@@ -766,24 +797,44 @@ export function RightDrawer({
             <div className="drawer-section">
               <h3>Unified Diff</h3>
               {git?.diff ? (
-                <pre className="diff-pre">
-                  {git.diff.split("\n").map((line, i) => {
-                    const cls =
-                      line.startsWith("+") && !line.startsWith("+++")
-                        ? "diff-line-add"
-                        : line.startsWith("-") && !line.startsWith("---")
-                          ? "diff-line-del"
-                          : line.startsWith("@@")
-                            ? "diff-line-hunk"
-                            : "";
-                    return (
-                      <span key={i} className={cls}>
-                        {line}
-                        {"\n"}
-                      </span>
-                    );
-                  })}
-                </pre>
+                (() => {
+                  const allLines = git.diff.split("\n");
+                  const MAX_DIFF_LINES = 1200;
+                  const truncatedDiff = !showFullDiff && allLines.length > MAX_DIFF_LINES;
+                  const visibleLines = truncatedDiff ? allLines.slice(0, MAX_DIFF_LINES) : allLines;
+                  return (
+                    <>
+                      <pre className="diff-pre">
+                        {visibleLines.map((line, i) => {
+                          const cls =
+                            line.startsWith("+") && !line.startsWith("+++")
+                              ? "diff-line-add"
+                              : line.startsWith("-") && !line.startsWith("---")
+                                ? "diff-line-del"
+                                : line.startsWith("@@")
+                                  ? "diff-line-hunk"
+                                  : "";
+                          return (
+                            <span key={i} className={cls}>
+                              {line}
+                              {"\n"}
+                            </span>
+                          );
+                        })}
+                      </pre>
+                      {truncatedDiff && (
+                        <button
+                          type="button"
+                          className="env-more-btn"
+                          style={{ marginLeft: 0, marginTop: 6 }}
+                          onClick={() => setShowFullDiff(true)}
+                        >
+                          나머지 {allLines.length - MAX_DIFF_LINES}줄 더 보기
+                        </button>
+                      )}
+                    </>
+                  );
+                })()
               ) : (
                 <div style={{ color: "var(--text-muted)" }}>작업 트리에 변경 사항이 없습니다.</div>
               )}

@@ -120,6 +120,10 @@ export async function verifyTailscalePeer(
         }
         const entry: WhoisCacheEntry = { loginName, nodeName, verifiedAt: Date.now() };
         whoisCache.set(ip, entry);
+        if (whoisCache.size > 100) {
+          const oldestKey = whoisCache.keys().next().value;
+          if (oldestKey !== undefined) whoisCache.delete(oldestKey);
+        }
         return entry;
       })
       .catch((err: { code?: number | string; killed?: boolean }) => {

@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { BridgeDB } from "./db.js";
 import {
@@ -173,24 +174,46 @@ export function createApp(
   db.ensureDefaultProject(process.cwd());
   const orchestrator = new Orchestrator(db);
   const terminals = new TerminalManager();
+  const MAX_REWIND_SNAPSHOTS = 10;
+  const REWIND_TTL_MS = 15 * 60_000;
   const lastRewindByThread = new Map<
     string,
     {
       undoToken: string;
+      createdAt: number;
       removedTurns: ReturnType<BridgeDB["listTurns"]>;
       removedHandoffs: ReturnType<BridgeDB["listHandoffs"]>;
       prevPrimarySid: string | null;
       prevVerifierSid: string | null;
     }
   >();
+  const pruneRewindSnapshots = () => {
+    const now = Date.now();
+    for (const [tid, entry] of lastRewindByThread.entries()) {
+      if (now - entry.createdAt > REWIND_TTL_MS) {
+        lastRewindByThread.delete(tid);
+      }
+    }
+    while (lastRewindByThread.size > MAX_REWIND_SNAPSHOTS) {
+      const oldestKey = lastRewindByThread.keys().next().value;
+      if (oldestKey === undefined) break;
+      lastRewindByThread.delete(oldestKey);
+    }
+  };
   const allowedHosts = buildAllowedHosts(remoteInfo);
 
   const app = new Hono();
 
-  // Gzip/deflate compression for static assets & JSON APIs (skip SSE streams so tokens flush immediately)
+  // Gzip/deflate compression for static assets & JSON APIs (skip SSE streams & already-compressed binary routes)
   const compressMw = compress();
   app.use("*", async (c, next) => {
-    if (c.req.path === "/api/events" || c.req.path.endsWith("/stream")) {
+    const reqPath = c.req.path;
+    if (
+      reqPath === "/api/events" ||
+      reqPath.endsWith("/stream") ||
+      reqPath === "/api/files/raw" ||
+      reqPath.startsWith("/api/uploads/")
+    ) {
       return next();
     }
     return compressMw(c, next);
@@ -297,42 +320,64 @@ export function createApp(
 
   const uploadsDir = path.resolve(process.cwd(), ".data/uploads");
   fs.mkdirSync(uploadsDir, { recursive: true });
-  // 7일 이상 지난 임시 업로드 파일 정리
-  try {
-    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    for (const name of fs.readdirSync(uploadsDir)) {
-      const full = path.join(uploadsDir, name);
-      const st = fs.statSync(full);
-      if (st.isFile() && st.mtimeMs < cutoff) fs.rmSync(full, { force: true });
+  // 7일 이상 지난 임시 업로드 파일 정리 (기동 시 + 24시간 주기)
+  const cleanupOldUploads = () => {
+    try {
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const name of fs.readdirSync(uploadsDir)) {
+        const full = path.join(uploadsDir, name);
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs < cutoff) fs.rmSync(full, { force: true });
+      }
+    } catch {
+      // ignore cleanup error
     }
-  } catch {
-    // ignore cleanup error
-  }
+  };
+  cleanupOldUploads();
+  const uploadsCleanupTimer = setInterval(cleanupOldUploads, 24 * 60 * 60 * 1000);
+  uploadsCleanupTimer.unref?.();
 
   app.get("/api/events", (c) => {
     c.header("X-Accel-Buffering", "no");
     c.header("Cache-Control", "no-cache, no-transform");
     return streamSSE(c, async (stream) => {
       let closed = false;
-      const unsub = orchestrator.subscribeGlobal((ev) => {
+      let resolveDone: (() => void) | null = null;
+      let timer: ReturnType<typeof setInterval> | null = null;
+      let unsub: (() => void) | null = null;
+
+      const cleanup = () => {
         if (closed) return;
-        void stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }).catch(() => {
-          closed = true;
-        });
-      });
-      const timer = setInterval(() => {
-        if (closed) return;
-        void stream.writeSSE({ event: "ping", data: "{}" }).catch(() => {
-          closed = true;
-        });
-      }, 20_000);
-      stream.onAbort(() => {
         closed = true;
-        clearInterval(timer);
-        unsub();
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+        resolveDone?.();
+        resolveDone = null;
+      };
+
+      stream.onAbort(cleanup);
+      unsub = orchestrator.subscribeGlobal((ev) => {
+        if (closed) return;
+        void stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }).catch(cleanup);
       });
+      timer = setInterval(() => {
+        if (closed) return;
+        void stream.writeSSE({ event: "ping", data: "{}" }).catch(cleanup);
+      }, 20_000);
+      timer.unref?.();
+
       await new Promise<void>((resolve) => {
-        stream.onAbort(() => resolve());
+        if (closed) {
+          resolve();
+          return;
+        }
+        resolveDone = resolve;
       });
     });
   });
@@ -414,7 +459,15 @@ export function createApp(
             : ext === ".gif"
               ? "image/gif"
               : "application/octet-stream";
-    return new Response(fs.readFileSync(full), { headers: { "Content-Type": mime } });
+    const st = fs.statSync(full);
+    const body = Readable.toWeb(fs.createReadStream(full)) as unknown as BodyInit;
+    return new Response(body, {
+      headers: {
+        "Content-Type": mime,
+        "Content-Length": String(st.size),
+        "Cache-Control": "private, max-age=86400",
+      },
+    });
   });
 
   app.get("/api/projects", (c) => {
@@ -649,10 +702,13 @@ export function createApp(
       const threads = db.listThreads(id);
       for (const t of threads) {
         await orchestrator.abortAndWait(t.id);
+        orchestrator.cleanupThread(t.id);
+        lastRewindByThread.delete(t.id);
         if (t.worktree_path) {
           await removeThreadWorktree(project.cwd, t.worktree_path, t.worktree_branch);
         }
       }
+      orchestrator.cleanupProject(id);
     }
     db.deleteProject(id);
     return c.json({ ok: true });
@@ -822,7 +878,7 @@ export function createApp(
     if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     const project = db.getProject(thread.project_id);
     const cwd = thread.worktree_path || project?.cwd || process.cwd();
-    const turns = db.listTurns(id);
+    const recentUsageRows = db.listRecentPrimaryUsageJson(id, 8);
     type LatestUsageShape = {
       context_used?: number;
       context_size?: number;
@@ -832,17 +888,15 @@ export function createApp(
       thinking_tokens?: number;
     };
     let latestUsage: LatestUsageShape | null = null;
-    for (let i = turns.length - 1; i >= 0; i--) {
-      if (turns[i].role === "primary" && turns[i].usage_json) {
-        try {
-          const parsed = JSON.parse(turns[i].usage_json!) as LatestUsageShape | null;
-          if (parsed && (parsed.context_used || parsed.input_tokens || parsed.cache_read_tokens)) {
-            latestUsage = parsed;
-            break;
-          }
-        } catch {
-          // ignore
+    for (const raw of recentUsageRows) {
+      try {
+        const parsed = JSON.parse(raw) as LatestUsageShape | null;
+        if (parsed && (parsed.context_used || parsed.input_tokens || parsed.cache_read_tokens)) {
+          latestUsage = parsed;
+          break;
         }
+      } catch {
+        // ignore
       }
     }
     const report = inspectThreadContext({
@@ -926,6 +980,8 @@ export function createApp(
     const id = c.req.param("id");
     const thread = db.getThread(id);
     await orchestrator.abortAndWait(id);
+    orchestrator.cleanupThread(id);
+    lastRewindByThread.delete(id);
     if (thread?.worktree_path) {
       const project = db.getProject(thread.project_id);
       if (project) await removeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch);
@@ -990,13 +1046,16 @@ export function createApp(
       return c.json({ error: "되돌릴 수 있는 사용자 메시지를 찾지 못했습니다." }, 404);
     }
     const undoToken = crypto.randomUUID();
+    pruneRewindSnapshots();
     lastRewindByThread.set(id, {
       undoToken,
+      createdAt: Date.now(),
       removedTurns: rewound.removedTurns,
       removedHandoffs: rewound.removedHandoffs,
       prevPrimarySid: rewound.prevPrimarySid,
       prevVerifierSid: rewound.prevVerifierSid,
     });
+    pruneRewindSnapshots();
     orchestrator.emitThreadUpdated(rewound.thread);
     orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
     return c.json({
@@ -1013,6 +1072,7 @@ export function createApp(
   app.post("/api/threads/:id/rewind/undo", async (c) => {
     const id = c.req.param("id");
     const body = (await c.req.json().catch(() => ({}))) as { undoToken?: string };
+    pruneRewindSnapshots();
     const snap = lastRewindByThread.get(id);
     if (!snap || (body.undoToken && body.undoToken !== snap.undoToken)) {
       return c.json({ error: "복원할 되돌리기 기록이 없습니다." }, 404);
@@ -1248,16 +1308,35 @@ export function createApp(
     c.header("Cache-Control", "no-cache, no-transform");
     return streamSSE(c, async (stream) => {
       let closed = false;
-      const unsubscribe = orchestrator.subscribe(id, (ev) => {
+      let resolveDone: (() => void) | null = null;
+      let timer: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        resolveDone?.();
+        resolveDone = null;
+      };
+
+      stream.onAbort(cleanup);
+
+      unsubscribe = orchestrator.subscribe(id, (ev) => {
         if (closed) return;
         void stream
           .writeSSE({
             event: ev.type,
             data: JSON.stringify(ev),
           })
-          .catch(() => {
-            closed = true;
-          });
+          .catch(cleanup);
       });
 
       await stream
@@ -1269,36 +1348,34 @@ export function createApp(
             running: orchestrator.isRunning(id),
           }),
         })
-        .catch(() => {
-          closed = true;
-        });
+        .catch(cleanup);
+
+      if (closed) return;
 
       for (const perm of orchestrator.getPendingPermissions(id)) {
+        if (closed) return;
         await stream
           .writeSSE({
             event: "permission_request",
             data: JSON.stringify({ type: "permission_request", threadId: id, request: perm }),
           })
-          .catch(() => {
-            closed = true;
-          });
+          .catch(cleanup);
       }
 
-      const timer = setInterval(() => {
-        if (closed) return;
-        void stream.writeSSE({ event: "ping", data: "{}" }).catch(() => {
-          closed = true;
-        });
-      }, 15_000);
+      if (closed) return;
 
-      stream.onAbort(() => {
-        closed = true;
-        clearInterval(timer);
-        unsubscribe();
-      });
+      timer = setInterval(() => {
+        if (closed) return;
+        void stream.writeSSE({ event: "ping", data: "{}" }).catch(cleanup);
+      }, 15_000);
+      timer.unref?.();
 
       await new Promise<void>((resolve) => {
-        stream.onAbort(() => resolve());
+        if (closed) {
+          resolve();
+          return;
+        }
+        resolveDone = resolve;
       });
     });
   });
@@ -1509,21 +1586,9 @@ export function createApp(
       if (st.size > 30 * 1024 * 1024) {
         return c.text("30MB를 초과하는 파일은 미리볼 수 없습니다.", 413);
       }
-      const rawBytes = fs.readFileSync(res.realPath);
       const isHtml = ext === ".html" || ext === ".htm";
       const isSvg = ext === ".svg";
-      let body: BodyInit = rawBytes;
-      if (isHtml) {
-        const theme = c.req.query("theme") === "dark" ? "dark" : "light";
-        const themeStyle =
-          theme === "dark"
-            ? `<style data-bridge-theme>:root{color-scheme:dark;--background:#1f1e1c;--foreground:#eceae4;--card:#292724;--card-foreground:#eceae4;--popover:#292724;--popover-foreground:#eceae4;--muted:#302e2a;--muted-foreground:#a4a096;--secondary:#302e2a;--secondary-foreground:#eceae4;--accent:#36332e;--accent-foreground:#eceae4;--primary:#d97757;--primary-foreground:#ffffff;--border:#3c3934;--input:#3c3934;--ring:#d97757;--code-foreground:#eceae4;--destructive:#e05a47;--error:#e05a47;--warning:#e5a93c;--success:#3fb950;--chart-1:#d97757;--chart-2:#3fb950;--chart-3:#5b8def;--chart-4:#e5a93c;--chart-5:#a78bfa;}</style>`
-            : `<style data-bridge-theme>:root{color-scheme:light;--background:#faf9f5;--foreground:#1f1e1c;--card:#ffffff;--card-foreground:#1f1e1c;--popover:#ffffff;--popover-foreground:#1f1e1c;--muted:#f2f0ea;--muted-foreground:#6b6860;--secondary:#f2f0ea;--secondary-foreground:#1f1e1c;--accent:#ece9e0;--accent-foreground:#1f1e1c;--primary:#c86443;--primary-foreground:#ffffff;--border:#e5e2d9;--input:#e5e2d9;--ring:#c86443;--code-foreground:#1f1e1c;--destructive:#c93b2b;--error:#c93b2b;--warning:#b87a14;--success:#1c7f56;--chart-1:#c86443;--chart-2:#1c7f56;--chart-3:#2f7cf6;--chart-4:#b87a14;--chart-5:#7c5ce7;}</style>`;
-        const htmlStr = rawBytes.toString("utf8");
-        body = /<head[^>]*>/i.test(htmlStr)
-          ? htmlStr.replace(/<head([^>]*)>/i, `<head$1>${themeStyle}`)
-          : `${themeStyle}${htmlStr}`;
-      }
+      let body: BodyInit;
       const headers: Record<string, string> = {
         "Content-Type": mime,
         "X-Content-Type-Options": "nosniff",
@@ -1535,6 +1600,21 @@ export function createApp(
             ? "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
             : "sandbox",
       };
+      if (isHtml) {
+        const rawBytes = fs.readFileSync(res.realPath);
+        const theme = c.req.query("theme") === "dark" ? "dark" : "light";
+        const themeStyle =
+          theme === "dark"
+            ? `<style data-bridge-theme>:root{color-scheme:dark;--background:#1f1e1c;--foreground:#eceae4;--card:#292724;--card-foreground:#eceae4;--popover:#292724;--popover-foreground:#eceae4;--muted:#302e2a;--muted-foreground:#a4a096;--secondary:#302e2a;--secondary-foreground:#eceae4;--accent:#36332e;--accent-foreground:#eceae4;--primary:#d97757;--primary-foreground:#ffffff;--border:#3c3934;--input:#3c3934;--ring:#d97757;--code-foreground:#eceae4;--destructive:#e05a47;--error:#e05a47;--warning:#e5a93c;--success:#3fb950;--chart-1:#d97757;--chart-2:#3fb950;--chart-3:#5b8def;--chart-4:#e5a93c;--chart-5:#a78bfa;}</style>`
+            : `<style data-bridge-theme>:root{color-scheme:light;--background:#faf9f5;--foreground:#1f1e1c;--card:#ffffff;--card-foreground:#1f1e1c;--popover:#ffffff;--popover-foreground:#1f1e1c;--muted:#f2f0ea;--muted-foreground:#6b6860;--secondary:#f2f0ea;--secondary-foreground:#1f1e1c;--accent:#ece9e0;--accent-foreground:#1f1e1c;--primary:#c86443;--primary-foreground:#ffffff;--border:#e5e2d9;--input:#e5e2d9;--ring:#c86443;--code-foreground:#1f1e1c;--destructive:#c93b2b;--error:#c93b2b;--warning:#b87a14;--success:#1c7f56;--chart-1:#c86443;--chart-2:#1c7f56;--chart-3:#2f7cf6;--chart-4:#b87a14;--chart-5:#7c5ce7;}</style>`;
+        const htmlStr = rawBytes.toString("utf8");
+        body = /<head[^>]*>/i.test(htmlStr)
+          ? htmlStr.replace(/<head([^>]*)>/i, `<head$1>${themeStyle}`)
+          : `${themeStyle}${htmlStr}`;
+      } else {
+        body = Readable.toWeb(fs.createReadStream(res.realPath)) as unknown as BodyInit;
+        headers["Content-Length"] = String(st.size);
+      }
       return new Response(body, {
         status: 200,
         headers,
@@ -1585,10 +1665,32 @@ export function createApp(
     c.header("Cache-Control", "no-cache, no-transform");
     return streamSSE(c, async (stream) => {
       let closed = false;
+      let resolveDone: (() => void) | null = null;
+      let hb: ReturnType<typeof setInterval> | null = null;
+      let unsub: (() => void) | null = null;
       const queued: Array<{ type: "output" | "exit"; data?: string; code?: number | null }> = [];
       let replaying = true;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        queued.length = 0;
+        if (hb) {
+          clearInterval(hb);
+          hb = null;
+        }
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+        resolveDone?.();
+        resolveDone = null;
+      };
+
+      stream.onAbort(cleanup);
+
       // Subscribe BEFORE snapshotting scrollback so zero bytes are lost in between
-      const unsub = terminals.subscribe(id, (ev) => {
+      unsub = terminals.subscribe(id, (ev) => {
         if (closed) return;
         if (replaying) {
           queued.push(ev);
@@ -1599,39 +1701,39 @@ export function createApp(
             event: ev.type,
             data: JSON.stringify(ev.type === "output" ? { data: ev.data ?? "" } : { code: ev.code ?? 0 }),
           })
-          .catch(() => {
-            closed = true;
-          });
+          .catch(cleanup);
       });
 
       const scrollback = terminals.getScrollback(id);
-      await stream.writeSSE({ event: "replay", data: JSON.stringify({ data: scrollback }) });
+      await stream.writeSSE({ event: "replay", data: JSON.stringify({ data: scrollback }) }).catch(cleanup);
       replaying = false;
       for (const ev of queued) {
         if (closed) break;
-        await stream.writeSSE({
-          event: ev.type,
-          data: JSON.stringify(ev.type === "output" ? { data: ev.data ?? "" } : { code: ev.code ?? 0 }),
-        });
+        await stream
+          .writeSSE({
+            event: ev.type,
+            data: JSON.stringify(ev.type === "output" ? { data: ev.data ?? "" } : { code: ev.code ?? 0 }),
+          })
+          .catch(cleanup);
       }
+      queued.length = 0;
+      if (closed) return;
       if (!session.alive) {
-        unsub();
-        await stream.writeSSE({ event: "exit", data: JSON.stringify({ code: 0 }) });
+        cleanup();
+        await stream.writeSSE({ event: "exit", data: JSON.stringify({ code: 0 }) }).catch(() => {});
         return;
       }
-      const hb = setInterval(() => {
+      hb = setInterval(() => {
         if (closed) return;
-        void stream.writeSSE({ event: "ping", data: "ok" }).catch(() => {
-          closed = true;
-        });
+        void stream.writeSSE({ event: "ping", data: "ok" }).catch(cleanup);
       }, 20_000);
+      hb.unref?.();
       await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          closed = true;
-          clearInterval(hb);
-          unsub();
+        if (closed) {
           resolve();
-        });
+          return;
+        }
+        resolveDone = resolve;
       });
     });
   });
@@ -1666,7 +1768,7 @@ export function createApp(
     const projMap = new Map(projects.map((p) => [p.id, p]));
     const threads = db.listThreads().filter((t) => !t.archived);
     const items = threads.map((t) => {
-      const latest = db.getLatestTurn(t.id);
+      const latest = db.getLatestTurnPreview(t.id);
       const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
       const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
       return {
@@ -1847,7 +1949,7 @@ if (isMain) {
     const host = "127.0.0.1";
     const remoteEnabled = process.env.BRIDGE_REMOTE !== "0";
     const remoteInfo = remoteEnabled ? await getTailscaleHostInfo() : null;
-    const { app, orchestrator, terminals } = createApp(undefined, remoteInfo, port);
+    const { app, db, orchestrator, terminals } = createApp(undefined, remoteInfo, port);
     const servers: Array<ReturnType<typeof serve>> = [];
 
     const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
@@ -1880,6 +1982,7 @@ if (isMain) {
       terminals.disposeAll();
       killAllTrackedChildren();
       for (const s of servers) s.close();
+      db.close();
       process.exit(0);
     };
     process.on("SIGINT", shutdown);

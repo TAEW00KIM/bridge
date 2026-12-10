@@ -194,28 +194,45 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 const DRAFT_STORAGE_KEY = "bridge-drafts-v1";
+let draftCache: Record<string, string> | null = null;
+let draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
-function loadDraft(threadId: string): string {
+function getDraftCache(): Record<string, string> {
+  if (draftCache) return draftCache;
   try {
     const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-    if (!raw) return "";
-    const map = JSON.parse(raw) as Record<string, string>;
-    return typeof map[threadId] === "string" ? map[threadId] : "";
+    draftCache = raw ? (JSON.parse(raw) as Record<string, string>) : {};
   } catch {
-    return "";
+    draftCache = {};
   }
+  return draftCache;
+}
+
+function loadDraft(threadId: string): string {
+  const map = getDraftCache();
+  return typeof map[threadId] === "string" ? map[threadId] : "";
 }
 
 function saveDraft(threadId: string, val: string) {
-  try {
-    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-    const map: Record<string, string> = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-    if (val) map[threadId] = val;
-    else delete map[threadId];
-    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // ignore storage quota errors
+  const map = getDraftCache();
+  if (val) map[threadId] = val;
+  else delete map[threadId];
+  // Cap retained draft keys so deleted threads never bloat localStorage
+  const keys = Object.keys(map);
+  if (keys.length > 40) {
+    for (const k of keys.slice(0, keys.length - 40)) {
+      if (k !== threadId) delete map[k];
+    }
   }
+  if (draftPersistTimer) clearTimeout(draftPersistTimer);
+  draftPersistTimer = setTimeout(() => {
+    draftPersistTimer = null;
+    try {
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, 300);
 }
 
 export function Composer({

@@ -729,14 +729,16 @@ export class AgyAcpDaemon {
                     ? "error"
                     : "running";
               const summary = summarizeAcpTool(u);
+              const toolName = typeof u.name === "string" ? u.name : "tool";
+              const keepDetail = toolName === "invoke_subagent" || toolName === "Agent" || toolName === "Task";
               const existing = toolMap.get(id);
               if (!existing) {
                 const item: ToolEventItem = {
                   id,
-                  name: typeof u.name === "string" ? u.name : "tool",
+                  name: toolName,
                   summary,
                   status,
-                  detail: JSON.stringify(u.args ?? u.rawInput ?? u, null, 2).slice(0, 1200),
+                  detail: keepDetail ? JSON.stringify(u.args ?? u.rawInput ?? u, null, 2).slice(0, 1200) : undefined,
                 };
                 toolMap.set(id, item);
                 toolEvents.push(item);
@@ -752,7 +754,7 @@ export class AgyAcpDaemon {
                 ) {
                   existing.summary = summary;
                 }
-                if (u.args || u.rawInput) {
+                if (keepDetail && (u.args || u.rawInput)) {
                   const richDetail = JSON.stringify(u.args ?? u.rawInput, null, 2).slice(0, 1200);
                   if (richDetail.length > (existing.detail?.length ?? 0)) {
                     existing.detail = richDetail;

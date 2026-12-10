@@ -549,12 +549,13 @@ function attachTurnHandler(
             const name = String(block.name || "tool");
             const input = block.input as Record<string, unknown> | undefined;
             if (!toolMap.has(id)) {
+              const keepDetail = name === "Agent" || name === "Task" || name === "invoke_subagent";
               const item: ToolEventItem = {
                 id,
                 name,
                 summary: summarizeToolInput(name, input),
                 status: "running",
-                detail: input ? JSON.stringify(input, null, 2).slice(0, 1200) : undefined,
+                detail: keepDetail && input ? JSON.stringify(input, null, 2).slice(0, 1200) : undefined,
               };
               toolMap.set(id, item);
               toolEvents.push(item);
@@ -638,7 +639,15 @@ function ensureBridgeMcpConfig(): string | null {
       },
     },
   };
-  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+  const nextContent = JSON.stringify(cfg, null, 2);
+  try {
+    if (fs.existsSync(cfgPath) && fs.readFileSync(cfgPath, "utf8") === nextContent) {
+      return cfgPath;
+    }
+  } catch {
+    // rewrite below
+  }
+  fs.writeFileSync(cfgPath, nextContent);
   return cfgPath;
 }
 
@@ -735,6 +744,9 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
     env: cleanEnv,
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
+  });
+  child.stdin?.on("error", () => {
+    // prevent unhandled EPIPE if worker exits while stdin write is in flight
   });
   trackChildProcess(child);
 

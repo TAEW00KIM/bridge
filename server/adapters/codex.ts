@@ -66,11 +66,16 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
     trackChildProcess(child);
 
     let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
     const decoder = new StringDecoder("utf8");
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
       const rest = decoder.end();
       if (rest) stdoutBuf += rest;
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
@@ -176,7 +181,6 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
               name: itemType,
               summary,
               status,
-              detail: JSON.stringify(item, null, 2).slice(0, 1000),
             };
             toolMap.set(itemId, t);
             toolEvents.push(t);
@@ -223,7 +227,8 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
 
     child.on("close", (code) => finish(code));
     child.on("exit", (code) => {
-      const drainTimer = setTimeout(() => finish(code), 300);
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => finish(code), 300);
       drainTimer.unref?.();
     });
 

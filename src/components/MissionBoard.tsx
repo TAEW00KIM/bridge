@@ -73,7 +73,7 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
     void loadBoard();
     const timer = setInterval(() => {
       if (!document.hidden) void loadBoard();
-    }, 4000);
+    }, 10_000);
     const onResume = () => {
       if (!document.hidden) void loadBoard();
     };

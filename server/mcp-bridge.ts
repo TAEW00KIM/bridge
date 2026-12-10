@@ -362,14 +362,18 @@ async function callTool(name: string, args: Record<string, unknown>) {
 
   if (name === "computer_screenshot") {
     const maxW = Math.min(Math.max(Number(args.maxWidth || 1280), 640), 1920);
-    const outPath = path.join(os.tmpdir(), `bridge-screen-${Date.now()}.jpg`);
-    const meta = await runMacGui(["screenshot", outPath, String(maxW)]);
-    const data = fs.readFileSync(outPath).toString("base64");
-    const blocks: McpContentBlock[] = [
-      { type: "image", data, mimeType: "image/jpeg" },
-      { type: "text", text: JSON.stringify(meta, null, 2) },
-    ];
-    return { __mcpBlocks: blocks };
+    const outPath = path.join(os.tmpdir(), `bridge-screen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+    try {
+      const meta = await runMacGui(["screenshot", outPath, String(maxW)]);
+      const data = fs.readFileSync(outPath).toString("base64");
+      const blocks: McpContentBlock[] = [
+        { type: "image", data, mimeType: "image/jpeg" },
+        { type: "text", text: JSON.stringify(meta, null, 2) },
+      ];
+      return { __mcpBlocks: blocks };
+    } finally {
+      fs.rmSync(outPath, { force: true });
+    }
   }
 
   if (name === "computer_click") {

@@ -45,8 +45,26 @@ export class BridgeDB {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA cache_size = -8000;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.db.exec("PRAGMA wal_autocheckpoint = 400;");
+    this.db.exec("PRAGMA journal_size_limit = 8388608;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+  }
+
+  close(): void {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore checkpoint error on shutdown
+    }
+    try {
+      this.db.close();
+    } catch {
+      // ignore
+    }
   }
 
   private migrate() {
@@ -561,6 +579,54 @@ export class BridgeDB {
     return this.db
       .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
       .get(threadId) as unknown as TurnRecord | undefined;
+  }
+
+  getLatestTurnPreview(threadId: string):
+    | {
+        id: string;
+        role: TurnRole;
+        provider: Provider | null;
+        status: TurnStatus;
+        prompt: string;
+        response: string;
+        created_at: string;
+      }
+    | undefined {
+    return this.db
+      .prepare(
+        `SELECT id, role, provider, status,
+                SUBSTR(prompt, 1, 240) AS prompt,
+                SUBSTR(response, 1, 240) AS response,
+                created_at
+         FROM turns
+         WHERE thread_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(threadId) as
+      | {
+          id: string;
+          role: TurnRole;
+          provider: Provider | null;
+          status: TurnStatus;
+          prompt: string;
+          response: string;
+          created_at: string;
+        }
+      | undefined;
+  }
+
+  listRecentPrimaryUsageJson(threadId: string, limit = 8): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT usage_json
+         FROM turns
+         WHERE thread_id = ? AND role = 'primary' AND usage_json IS NOT NULL
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(threadId, limit) as Array<{ usage_json: string }>;
+    return rows.map((r) => r.usage_json);
   }
 
   rewindThreadToTurn(

@@ -374,6 +374,7 @@ interface ParsedClaudeJsonlStats {
   lastCompactPostTokens: number | null;
 }
 
+const CLAUDE_JSONL_CACHE_MAX = 64;
 const claudeJsonlCache = new Map<string, ParsedClaudeJsonlStats>();
 
 function findClaudeSessionFile(cwd: string, sessionId: string | null): string | null {
@@ -395,118 +396,153 @@ function findClaudeSessionFile(cwd: string, sessionId: string | null): string | 
   return null;
 }
 
+function scanClaudeJsonlWindow(filePath: string, fileSize: number, maxBytes: number) {
+  const readWindow = Math.min(fileSize, maxBytes);
+  const fd = fs.openSync(filePath, "r");
+  let rawText = "";
+  try {
+    const buf = Buffer.allocUnsafe(readWindow);
+    const bytesRead = fs.readSync(fd, buf, 0, readWindow, fileSize - readWindow);
+    rawText = buf.toString("utf8", 0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const lines = rawText.split("\n");
+  let contextUsed = 0;
+  let systemPromptTokens = 0;
+  let mcpToolsTokens = 0;
+  let systemToolsTokens = 0;
+  let loadedMcpCount = 0;
+  let deferredMcpCount = 0;
+  let loadedSystemToolCount = 0;
+  let lastCompactedAt: string | null = null;
+  let lastCompactPreTokens: number | null = null;
+  let lastCompactPostTokens: number | null = null;
+  let foundShape = false;
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{")) continue;
+    if (contextUsed > 0 && foundShape && lastCompactedAt !== null) break;
+    // Fast substring pre-filter skips 98%+ of unrelated JSONL lines without JSON.parse overhead
+    const maybeUsage = contextUsed === 0 && line.includes('"usage"') && line.includes('"assistant"');
+    const maybeShape = !foundShape && line.includes('"api-request-shape"');
+    const maybeCompact = lastCompactedAt === null && line.includes('"compact_boundary"');
+    if (!maybeUsage && !maybeShape && !maybeCompact) continue;
+    try {
+      const o = JSON.parse(line) as {
+        type?: string;
+        subtype?: string;
+        timestamp?: string;
+        message?: {
+          usage?: {
+            input_tokens?: number;
+            cache_creation_input_tokens?: number;
+            cache_read_input_tokens?: number;
+          };
+        };
+        shape?: {
+          system?: Array<{ text?: string }>;
+          tools?: Array<{ name?: string; defer_loading?: boolean }>;
+        };
+        compactMetadata?: { preTokens?: number; postTokens?: number };
+      };
+      if (contextUsed === 0 && o.type === "assistant" && o.message?.usage) {
+        const u = o.message.usage;
+        const total =
+          (u.input_tokens || 0) +
+          (u.cache_creation_input_tokens || 0) +
+          (u.cache_read_input_tokens || 0);
+        if (total > 0) contextUsed = total;
+      }
+      if (!foundShape && o.type === "api-request-shape" && o.shape) {
+        foundShape = true;
+        const sysArr = Array.isArray(o.shape.system) ? o.shape.system : [];
+        const sysChars = sysArr.reduce((sum, b) => sum + (typeof b?.text === "string" ? b.text.length : 0), 0);
+        systemPromptTokens = Math.round(sysChars / 3.5);
+
+        const toolsArr = Array.isArray(o.shape.tools) ? o.shape.tools : [];
+        const loadedMcp: unknown[] = [];
+        const loadedSys: unknown[] = [];
+        for (const t of toolsArr) {
+          const isMcp = typeof t?.name === "string" && t.name.startsWith("mcp__");
+          if (t?.defer_loading) {
+            if (isMcp) deferredMcpCount++;
+          } else if (isMcp) {
+            loadedMcpCount++;
+            loadedMcp.push(t);
+          } else {
+            loadedSystemToolCount++;
+            loadedSys.push(t);
+          }
+        }
+        mcpToolsTokens = Math.round(JSON.stringify(loadedMcp).length / 3.5);
+        systemToolsTokens = Math.round(JSON.stringify(loadedSys).length / 3.5);
+      }
+      if (lastCompactedAt === null && o.type === "system" && o.subtype === "compact_boundary") {
+        lastCompactedAt = o.timestamp ?? null;
+        lastCompactPreTokens = o.compactMetadata?.preTokens ?? null;
+        lastCompactPostTokens = o.compactMetadata?.postTokens ?? null;
+      }
+    } catch {
+      // skip truncated first line
+    }
+  }
+
+  return {
+    contextUsed,
+    systemPromptTokens,
+    mcpToolsTokens,
+    systemToolsTokens,
+    loadedMcpCount,
+    deferredMcpCount,
+    loadedSystemToolCount,
+    lastCompactedAt,
+    lastCompactPreTokens,
+    lastCompactPostTokens,
+    foundShape,
+  };
+}
+
 function parseClaudeSessionJsonl(filePath: string): ParsedClaudeJsonlStats | null {
   try {
     const st = fs.statSync(filePath);
     const cached = claudeJsonlCache.get(filePath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      // Touch for LRU ordering
+      claudeJsonlCache.delete(filePath);
+      claudeJsonlCache.set(filePath, cached);
       return cached;
     }
 
-    // Read tail 8MB first (fast even on 40MB+ sessions); fall back to full if needed
-    const readWindow = Math.min(st.size, 8 * 1024 * 1024);
-    const fd = fs.openSync(filePath, "r");
-    const buf = Buffer.alloc(readWindow);
-    fs.readSync(fd, buf, 0, readWindow, st.size - readWindow);
-    fs.closeSync(fd);
-
-    const lines = buf.toString("utf8").split("\n");
-    let contextUsed = 0;
-    let systemPromptTokens = 0;
-    let mcpToolsTokens = 0;
-    let systemToolsTokens = 0;
-    let loadedMcpCount = 0;
-    let deferredMcpCount = 0;
-    let loadedSystemToolCount = 0;
-    let lastCompactedAt: string | null = null;
-    let lastCompactPreTokens: number | null = null;
-    let lastCompactPostTokens: number | null = null;
-    let foundShape = false;
-
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line.startsWith("{")) continue;
-      if (contextUsed > 0 && foundShape && lastCompactedAt !== null) break;
-      // Fast substring pre-filter skips 98%+ of unrelated JSONL lines without JSON.parse overhead
-      const maybeUsage = contextUsed === 0 && line.includes('"usage"') && line.includes('"assistant"');
-      const maybeShape = !foundShape && line.includes('"api-request-shape"');
-      const maybeCompact = lastCompactedAt === null && line.includes('"compact_boundary"');
-      if (!maybeUsage && !maybeShape && !maybeCompact) continue;
-      try {
-        const o = JSON.parse(line) as {
-          type?: string;
-          subtype?: string;
-          timestamp?: string;
-          message?: {
-            usage?: {
-              input_tokens?: number;
-              cache_creation_input_tokens?: number;
-              cache_read_input_tokens?: number;
-            };
-          };
-          shape?: {
-            system?: Array<{ text?: string }>;
-            tools?: Array<{ name?: string; defer_loading?: boolean }>;
-          };
-          compactMetadata?: { preTokens?: number; postTokens?: number };
-        };
-        if (contextUsed === 0 && o.type === "assistant" && o.message?.usage) {
-          const u = o.message.usage;
-          const total =
-            (u.input_tokens || 0) +
-            (u.cache_creation_input_tokens || 0) +
-            (u.cache_read_input_tokens || 0);
-          if (total > 0) contextUsed = total;
-        }
-        if (!foundShape && o.type === "api-request-shape" && o.shape) {
-          foundShape = true;
-          const sysArr = Array.isArray(o.shape.system) ? o.shape.system : [];
-          const sysChars = sysArr.reduce((sum, b) => sum + (typeof b?.text === "string" ? b.text.length : 0), 0);
-          systemPromptTokens = Math.round(sysChars / 3.5);
-
-          const toolsArr = Array.isArray(o.shape.tools) ? o.shape.tools : [];
-          const loadedMcp: unknown[] = [];
-          const loadedSys: unknown[] = [];
-          for (const t of toolsArr) {
-            const isMcp = typeof t?.name === "string" && t.name.startsWith("mcp__");
-            if (t?.defer_loading) {
-              if (isMcp) deferredMcpCount++;
-            } else if (isMcp) {
-              loadedMcpCount++;
-              loadedMcp.push(t);
-            } else {
-              loadedSystemToolCount++;
-              loadedSys.push(t);
-            }
-          }
-          mcpToolsTokens = Math.round(JSON.stringify(loadedMcp).length / 3.5);
-          systemToolsTokens = Math.round(JSON.stringify(loadedSys).length / 3.5);
-        }
-        if (lastCompactedAt === null && o.type === "system" && o.subtype === "compact_boundary") {
-          lastCompactedAt = o.timestamp ?? null;
-          lastCompactPreTokens = o.compactMetadata?.preTokens ?? null;
-          lastCompactPostTokens = o.compactMetadata?.postTokens ?? null;
-        }
-      } catch {
-        // skip truncated first line
-      }
+    // Read tail 512KB first to avoid allocating 8MB buffers on every refresh; expand only if needed
+    const FAST_WINDOW = 512 * 1024;
+    const FULL_WINDOW = 8 * 1024 * 1024;
+    let scanned = scanClaudeJsonlWindow(filePath, st.size, FAST_WINDOW);
+    if (st.size > FAST_WINDOW && (scanned.contextUsed === 0 || !scanned.foundShape)) {
+      scanned = scanClaudeJsonlWindow(filePath, st.size, FULL_WINDOW);
     }
 
     const parsed: ParsedClaudeJsonlStats = {
       mtimeMs: st.mtimeMs,
       size: st.size,
-      contextUsed,
-      systemPromptTokens,
-      mcpToolsTokens,
-      systemToolsTokens,
-      loadedMcpCount,
-      deferredMcpCount,
-      loadedSystemToolCount,
-      lastCompactedAt,
-      lastCompactPreTokens,
-      lastCompactPostTokens,
+      contextUsed: scanned.contextUsed,
+      systemPromptTokens: scanned.systemPromptTokens,
+      mcpToolsTokens: scanned.mcpToolsTokens,
+      systemToolsTokens: scanned.systemToolsTokens,
+      loadedMcpCount: scanned.loadedMcpCount,
+      deferredMcpCount: scanned.deferredMcpCount,
+      loadedSystemToolCount: scanned.loadedSystemToolCount,
+      lastCompactedAt: scanned.lastCompactedAt,
+      lastCompactPreTokens: scanned.lastCompactPreTokens,
+      lastCompactPostTokens: scanned.lastCompactPostTokens,
     };
     claudeJsonlCache.set(filePath, parsed);
+    if (claudeJsonlCache.size > CLAUDE_JSONL_CACHE_MAX) {
+      const oldestKey = claudeJsonlCache.keys().next().value;
+      if (oldestKey !== undefined) claudeJsonlCache.delete(oldestKey);
+    }
     return parsed;
   } catch {
     return null;

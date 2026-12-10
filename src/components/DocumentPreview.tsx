@@ -92,12 +92,25 @@ export function DocumentPreview({
   const [rawMode, setRawMode] = useState(false);
   const [copiedMode, setCopiedMode] = useState<"path" | "content" | null>(null);
   const [zoom, setZoom] = useState(1);
-  const [imgBaseWidth, setImgBaseWidth] = useState<number | null>(null);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [draggingPan, setDraggingPan] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const panRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
-  const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
+  const viewRef = useRef<{ zoom: number; x: number; y: number }>({ zoom: 1, x: 0, y: 0 });
+  const panDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
+  const panCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      panCleanupRef.current?.();
+    };
+  }, []);
+  const touchRef = useRef<
+    | { mode: "pinch"; dist: number; startZoom: number; startX: number; startY: number; midX: number; midY: number }
+    | { mode: "pan"; startX: number; startY: number; originX: number; originY: number }
+    | null
+  >(null);
 
   const isSvgFile = file.kind === "svg" || file.path.toLowerCase().endsWith(".svg");
   const canToggleRendered = file.kind === "markdown" || file.kind === "html" || isSvgFile;
@@ -110,91 +123,234 @@ export function DocumentPreview({
   const fileName = file.path.split("/").pop() || file.path;
 
   const clampZoom = useCallback((next: number) => {
-    return Math.min(5, Math.max(0.25, Math.round(next * 100) / 100));
+    return Math.min(5, Math.max(0.25, next));
+  }, []);
+
+  const clampPan = useCallback((x: number, y: number, z: number): { x: number; y: number } => {
+    if (z <= 1.001) return { x: 0, y: 0 };
+    const stage = stageRef.current;
+    const img = imgRef.current;
+    if (!stage || !img) return { x, y };
+    const viewW = stage.clientWidth;
+    const viewH = stage.clientHeight;
+    const scaledW = img.offsetWidth * z;
+    const scaledH = img.offsetHeight * z;
+    const pad = 16;
+    const maxX = scaledW > viewW - pad * 2 ? (scaledW - viewW) / 2 + pad : 0;
+    const maxY = scaledH > viewH - pad * 2 ? (scaledH - viewH) / 2 + pad : 0;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  const applyView = useCallback(
+    (nextZoomRaw: number, anchor?: { clientX: number; clientY: number }) => {
+      const prev = viewRef.current;
+      const nextZoom = clampZoom(nextZoomRaw);
+      let nextX = prev.x;
+      let nextY = prev.y;
+
+      if (file.kind === "image") {
+        if (nextZoom <= 1.001) {
+          nextX = 0;
+          nextY = 0;
+        } else {
+          const stage = stageRef.current;
+          let dx = 0;
+          let dy = 0;
+          if (anchor && stage) {
+            const rect = stage.getBoundingClientRect();
+            dx = anchor.clientX - (rect.left + rect.width / 2);
+            dy = anchor.clientY - (rect.top + rect.height / 2);
+          }
+          const ix = (dx - prev.x) / prev.zoom;
+          const iy = (dy - prev.y) / prev.zoom;
+          const clamped = clampPan(dx - ix * nextZoom, dy - iy * nextZoom, nextZoom);
+          nextX = clamped.x;
+          nextY = clamped.y;
+        }
+      }
+
+      viewRef.current = { zoom: nextZoom, x: nextX, y: nextY };
+      setZoom(nextZoom);
+      setPan({ x: nextX, y: nextY });
+    },
+    [clampZoom, clampPan, file.kind]
+  );
+
+  const resetView = useCallback(() => {
+    viewRef.current = { zoom: 1, x: 0, y: 0 };
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
   }, []);
 
   const stepZoom = useCallback(
     (delta: number) => {
-      setZoom((cur) => {
-        const step = cur >= 2 ? 0.5 : 0.25;
-        return clampZoom(cur + (delta > 0 ? step : -step));
-      });
+      const cur = viewRef.current.zoom;
+      const step = delta > 0 ? (cur >= 2 ? 0.5 : 0.25) : cur > 2 ? 0.5 : 0.25;
+      const target =
+        delta > 0
+          ? Math.floor(cur / step + 1e-6) * step + step
+          : Math.ceil(cur / step - 1e-6) * step - step;
+      applyView(target);
     },
-    [clampZoom]
+    [applyView]
   );
 
   useEffect(() => {
-    setZoom(1);
-    setImgBaseWidth(null);
-  }, [file.path, file.absPath, file.rawUrl, rawMode]);
+    resetView();
+  }, [file.path, file.absPath, file.rawUrl, rawMode, resetView]);
 
-  // macOS trackpad pinch-zoom (wheel + ctrlKey) and Ctrl/Cmd+Wheel inside preview pane
+  // Calibrated trackpad pinch (ctrlKey + wheel), Ctrl/Cmd + mouse wheel, and 2-finger pan for zoomed images
   useEffect(() => {
     const el = bodyRef.current;
     if (!el || !supportsZoom) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      // Clamp per-event deltaY so trackpad pinch feels smooth while mouse Ctrl+Wheel steps ~25% per notch
-      const clampedDelta = Math.max(-40, Math.min(40, e.deltaY));
-      const factor = Math.exp(-clampedDelta * 0.006);
-      setZoom((cur) => clampZoom(cur * factor));
+      const isZoomGesture = e.ctrlKey || e.metaKey;
+      if (isZoomGesture) {
+        if (file.kind === "pdf") return;
+        e.preventDefault();
+        let dy = e.deltaY;
+        if (e.deltaMode === 1) dy *= 16;
+        else if (e.deltaMode === 2) dy *= 100;
+        if (dy === 0) return;
+
+        // Discrete mouse wheel tick vs smooth trackpad pinch / smooth mouse
+        const isDiscreteWheel = e.deltaMode !== 0 || (Math.abs(dy) >= 48 && Number.isInteger(dy));
+        const factor = isDiscreteWheel
+          ? dy > 0
+            ? 1 / 1.1
+            : 1.1
+          : Math.exp(-Math.max(-24, Math.min(24, dy)) * 0.0028);
+
+        applyView(viewRef.current.zoom * factor, { clientX: e.clientX, clientY: e.clientY });
+        return;
+      }
+
+      // When an image is zoomed in, 2-finger trackpad scroll pans smoothly inside the viewport
+      if (file.kind === "image" && viewRef.current.zoom > 1.001) {
+        e.preventDefault();
+        const cur = viewRef.current;
+        const clamped = clampPan(cur.x - e.deltaX, cur.y - e.deltaY, cur.zoom);
+        viewRef.current = { zoom: cur.zoom, x: clamped.x, y: clamped.y };
+        setPan(clamped);
+      }
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [supportsZoom, clampZoom]);
+  }, [supportsZoom, file.kind, applyView, clampPan]);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!supportsZoom || e.touches.length !== 2) return;
-    const dx = e.touches[0].clientX - e.touches[1].clientX;
-    const dy = e.touches[0].clientY - e.touches[1].clientY;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 10) {
-      pinchRef.current = { dist, startZoom: zoom };
+    if (!supportsZoom) return;
+    if (e.touches.length === 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      if (dist > 10) {
+        touchRef.current = {
+          mode: "pinch",
+          dist,
+          startZoom: viewRef.current.zoom,
+          startX: viewRef.current.x,
+          startY: viewRef.current.y,
+          midX: (t0.clientX + t1.clientX) / 2,
+          midY: (t0.clientY + t1.clientY) / 2,
+        };
+      }
+    } else if (e.touches.length === 1 && file.kind === "image" && viewRef.current.zoom > 1.001) {
+      touchRef.current = {
+        mode: "pan",
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        originX: viewRef.current.x,
+        originY: viewRef.current.y,
+      };
     }
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    const p = pinchRef.current;
-    if (!p || e.touches.length !== 2) return;
-    const dx = e.touches[0].clientX - e.touches[1].clientX;
-    const dy = e.touches[0].clientY - e.touches[1].clientY;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 10) {
-      setZoom(clampZoom(p.startZoom * (dist / p.dist)));
+    const t = touchRef.current;
+    if (!t) return;
+    if (t.mode === "pinch" && e.touches.length === 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      if (dist > 10) {
+        const nextZoom = clampZoom(t.startZoom * (dist / t.dist));
+        const curMidX = (t0.clientX + t1.clientX) / 2;
+        const curMidY = (t0.clientY + t1.clientY) / 2;
+        if (file.kind === "image") {
+          const stage = stageRef.current;
+          let dx = 0;
+          let dy = 0;
+          if (stage) {
+            const rect = stage.getBoundingClientRect();
+            dx = t.midX - (rect.left + rect.width / 2);
+            dy = t.midY - (rect.top + rect.height / 2);
+          }
+          const ix = (dx - t.startX) / t.startZoom;
+          const iy = (dy - t.startY) / t.startZoom;
+          const rawX = dx - ix * nextZoom + (curMidX - t.midX);
+          const rawY = dy - iy * nextZoom + (curMidY - t.midY);
+          const clamped = clampPan(rawX, rawY, nextZoom);
+          viewRef.current = { zoom: nextZoom, x: clamped.x, y: clamped.y };
+          setZoom(nextZoom);
+          setPan(clamped);
+        } else {
+          viewRef.current = { zoom: nextZoom, x: 0, y: 0 };
+          setZoom(nextZoom);
+        }
+      }
+    } else if (t.mode === "pan" && e.touches.length === 1 && file.kind === "image") {
+      const cur = viewRef.current;
+      const clamped = clampPan(
+        t.originX + (e.touches[0].clientX - t.startX),
+        t.originY + (e.touches[0].clientY - t.startY),
+        cur.zoom
+      );
+      viewRef.current = { zoom: cur.zoom, x: clamped.x, y: clamped.y };
+      setPan(clamped);
     }
   };
 
   const handleTouchEnd = () => {
-    pinchRef.current = null;
+    touchRef.current = null;
   };
 
   const handlePanMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (file.kind !== "image" || zoom <= 1 || e.button !== 0) return;
-    const el = bodyRef.current;
-    if (!el) return;
+    if (file.kind !== "image" || viewRef.current.zoom <= 1.001 || e.button !== 0) return;
     e.preventDefault();
+    panCleanupRef.current?.();
     setDraggingPan(true);
-    panRef.current = {
+    panDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      scrollLeft: el.scrollLeft,
-      scrollTop: el.scrollTop,
+      originX: viewRef.current.x,
+      originY: viewRef.current.y,
     };
     const onMove = (ev: MouseEvent) => {
-      const p = panRef.current;
-      if (!p || !bodyRef.current) return;
-      bodyRef.current.scrollLeft = p.scrollLeft - (ev.clientX - p.startX);
-      bodyRef.current.scrollTop = p.scrollTop - (ev.clientY - p.startY);
+      const p = panDragRef.current;
+      if (!p) return;
+      const cur = viewRef.current;
+      const clamped = clampPan(
+        p.originX + (ev.clientX - p.startX),
+        p.originY + (ev.clientY - p.startY),
+        cur.zoom
+      );
+      viewRef.current = { zoom: cur.zoom, x: clamped.x, y: clamped.y };
+      setPan(clamped);
     };
-    const onUp = () => {
-      panRef.current = null;
+    const cleanup = () => {
+      panDragRef.current = null;
       setDraggingPan(false);
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      if (panCleanupRef.current === cleanup) panCleanupRef.current = null;
     };
+    panCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const virtualHtmlSrcDoc = useMemo(() => {
@@ -370,7 +526,7 @@ export function DocumentPreview({
                 type="button"
                 className="doc-zoom-pct"
                 title="100% 맞춤으로 초기화"
-                onClick={() => setZoom(1)}
+                onClick={resetView}
               >
                 {Math.round(zoom * 100)}%
               </button>
@@ -436,7 +592,7 @@ export function DocumentPreview({
 
       <div
         ref={bodyRef}
-        className={`doc-preview-body ${file.kind === "image" && zoom > 1 ? (draggingPan ? "is-panning" : "can-pan") : ""}`}
+        className={`doc-preview-body ${file.kind === "image" ? "image-mode" : ""} ${file.kind === "image" && zoom > 1.001 ? (draggingPan ? "is-panning" : "can-pan") : ""}`}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -446,26 +602,25 @@ export function DocumentPreview({
         {loading ? (
           <div className="doc-preview-empty">문서를 불러오는 중...</div>
         ) : file.kind === "image" && file.rawUrl ? (
-          <div className={`doc-preview-image-wrap ${zoom > 1 ? "zoomed" : ""}`}>
+          <div ref={stageRef} className="doc-preview-image-stage">
             <img
               ref={imgRef}
               src={file.rawUrl}
               alt={fileName}
               className="doc-preview-image"
               draggable={false}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (!imgBaseWidth) {
-                  setImgBaseWidth(img.clientWidth || img.naturalWidth || 420);
+              onDoubleClick={(e) => {
+                if (Math.abs(viewRef.current.zoom - 1) < 0.05) {
+                  applyView(2, { clientX: e.clientX, clientY: e.clientY });
+                } else {
+                  resetView();
                 }
               }}
-              onDoubleClick={() => setZoom((z) => (Math.abs(z - 1) < 0.05 ? 2 : 1))}
               style={
-                zoom !== 1
+                zoom !== 1 || pan.x !== 0 || pan.y !== 0
                   ? {
-                      width: `${Math.round((imgBaseWidth || imgRef.current?.clientWidth || 420) * zoom)}px`,
-                      maxWidth: "none",
-                      maxHeight: "none",
+                      transform: `translate(${pan.x.toFixed(2)}px, ${pan.y.toFixed(2)}px) scale(${zoom.toFixed(4)})`,
+                      transformOrigin: "center center",
                     }
                   : undefined
               }

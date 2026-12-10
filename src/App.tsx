@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, LayoutGrid, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
 import { api } from "./api";
 import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
@@ -6,9 +6,14 @@ import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadVie
 import { Composer, type AgentBandItem, type SlashAction } from "./components/Composer";
 import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
 import type { InlineArtifactPayload } from "./components/DocumentPreview";
-import { MissionBoard } from "./components/MissionBoard";
-import { GoPalette } from "./components/GoPalette";
 import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
+
+const LazyMissionBoard = React.lazy(() =>
+  import("./components/MissionBoard").then((m) => ({ default: m.MissionBoard }))
+);
+const LazyGoPalette = React.lazy(() =>
+  import("./components/GoPalette").then((m) => ({ default: m.GoPalette }))
+);
 import type {
   GitSnapshot,
   HandoffRecord,
@@ -115,7 +120,17 @@ export default function App() {
         const prev = map[targetThreadId] ?? DEFAULT_DRAWER_STATE;
         const next = updater(prev);
         if (next === prev) return map;
-        return { ...map, [targetThreadId]: next };
+        const nextMap: Record<string, ThreadDrawerState> = { ...map };
+        // Re-insert touched key at the end so oldest entries can be pruned cleanly
+        delete nextMap[targetThreadId];
+        nextMap[targetThreadId] = next;
+        const keys = Object.keys(nextMap);
+        if (keys.length > 8) {
+          for (const k of keys.slice(0, keys.length - 8)) {
+            delete nextMap[k];
+          }
+        }
+        return nextMap;
       });
     },
     []
@@ -172,10 +187,15 @@ export default function App() {
   const wasRunningRef = useRef(false);
   const activeThreadTitleRef = useRef("");
   const drawerOpenRef = useRef(drawerOpen);
+  const drawerTabRef = useRef(drawerTab);
 
   useEffect(() => {
     drawerOpenRef.current = drawerOpen;
   }, [drawerOpen]);
+
+  useEffect(() => {
+    drawerTabRef.current = drawerTab;
+  }, [drawerTab]);
 
   useEffect(() => {
     activeThreadTitleRef.current = activeThread?.title || "";
@@ -194,8 +214,10 @@ export default function App() {
     else localStorage.setItem("bridge-theme", themePref);
   }, [theme, themePref]);
 
-  // Prune finished agent-band items after 15 seconds
+  // Prune finished agent-band items after 15 seconds (only run interval while finished items exist)
+  const hasFinishedBandItems = bandItems.some((item) => Boolean(item.finishedAt));
   useEffect(() => {
+    if (!hasFinishedBandItems) return;
     const timer = setInterval(() => {
       const now = Date.now();
       setBandItems((prev) => {
@@ -204,7 +226,7 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [hasFinishedBandItems]);
 
   const toggleDrawer = useCallback(() => {
     setDrawerOpen((open) => {
@@ -546,22 +568,24 @@ export default function App() {
   }, [selectedThreadId, loadThreadDetail]);
 
   useEffect(() => {
-    if (drawerOpen && activeProject?.id) {
+    if (!drawerOpen || !activeProject?.id) return;
+    if (drawerTab === "diff") {
       void refreshGit(activeProject.id, activeThread?.id);
+    } else if (drawerTab === "env") {
       void refreshEnv(activeProject.id);
     }
-  }, [drawerOpen, activeProject?.id, activeThread?.id, refreshGit, refreshEnv]);
+  }, [drawerOpen, drawerTab, activeProject?.id, activeThread?.id, refreshGit, refreshEnv]);
 
   useEffect(() => {
     if (!selectedThreadId) return;
     const es = new EventSource(`/api/threads/${selectedThreadId}/stream`);
 
-    // Batch streaming delta / thinking_delta chunks per animation frame to avoid per-token re-render storms
+    // Batch streaming delta / thinking_delta chunks at ~15fps (65ms) to cut full-tree markdown re-renders by ~75%
     const pendingDeltas = new Map<string, string>();
     const pendingThinking = new Map<string, string>();
-    let rafId: number | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const flushStreamBuffers = () => {
-      rafId = null;
+      flushTimer = null;
       if (pendingDeltas.size === 0 && pendingThinking.size === 0) return;
       const dSnap = new Map(pendingDeltas);
       const tSnap = new Map(pendingThinking);
@@ -581,8 +605,8 @@ export default function App() {
       );
     };
     const scheduleFlush = () => {
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(flushStreamBuffers);
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(flushStreamBuffers, 65);
     };
 
     es.addEventListener("turn_start", (ev) => {
@@ -680,8 +704,8 @@ export default function App() {
           )
       );
       if (drawerOpenRef.current) {
-        void refreshGit();
-        void refreshEnv();
+        if (drawerTabRef.current === "diff") void refreshGit();
+        else if (drawerTabRef.current === "env") void refreshEnv();
       }
     });
 
@@ -735,7 +759,7 @@ export default function App() {
     });
 
     return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (flushTimer !== null) clearTimeout(flushTimer);
       es.close();
       setPendingPermissions([]);
     };
@@ -854,6 +878,14 @@ export default function App() {
   const handleDeleteProject = async (id: string) => {
     await api.deleteProject(id);
     setProjects((prev) => prev.filter((p) => p.id !== id));
+    const removedIds = new Set(threads.filter((t) => t.project_id === id).map((t) => t.id));
+    if (removedIds.size > 0) {
+      setDrawerByThread((map) => {
+        const nextMap = { ...map };
+        for (const tid of removedIds) delete nextMap[tid];
+        return nextMap;
+      });
+    }
     setThreads((prev) => {
       const next = prev.filter((t) => t.project_id !== id);
       if (activeProject?.id === id) {
@@ -956,6 +988,12 @@ export default function App() {
 
   const handleDeleteThread = async (id: string) => {
     await api.deleteThread(id);
+    setDrawerByThread((map) => {
+      if (!(id in map)) return map;
+      const nextMap = { ...map };
+      delete nextMap[id];
+      return nextMap;
+    });
     setThreads((prev) => {
       const next = prev.filter((t) => t.id !== id);
       if (selectedThreadId === id) setSelectedThreadId(next[0]?.id ?? null);
@@ -2008,11 +2046,13 @@ export default function App() {
 
             <div className="workspace-body">
               {boardOpen ? (
-                <MissionBoard
-                  projects={projects}
-                  onSelectThread={(id) => handleSelectThread(id)}
-                  onClose={() => setBoardOpen(false)}
-                />
+                <Suspense fallback={<div className="empty-state">세션 보드를 불러오는 중...</div>}>
+                  <LazyMissionBoard
+                    projects={projects}
+                    onSelectThread={(id) => handleSelectThread(id)}
+                    onClose={() => setBoardOpen(false)}
+                  />
+                </Suspense>
               ) : (
                 <section className="chat-column">
                   <ThreadView
@@ -2110,15 +2150,19 @@ export default function App() {
         )}
       </main>
 
-      <GoPalette
-        open={goPalette.open}
-        initialQuery={goPalette.query}
-        threads={threads}
-        projects={projects}
-        selectedThreadId={selectedThreadId}
-        onSelect={(id) => handleSelectThread(id)}
-        onClose={() => setGoPalette({ open: false, query: "" })}
-      />
+      {goPalette.open && (
+        <Suspense fallback={null}>
+          <LazyGoPalette
+            open={goPalette.open}
+            initialQuery={goPalette.query}
+            threads={threads}
+            projects={projects}
+            selectedThreadId={selectedThreadId}
+            onSelect={(id) => handleSelectThread(id)}
+            onClose={() => setGoPalette({ open: false, query: "" })}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

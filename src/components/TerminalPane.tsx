@@ -12,11 +12,47 @@ interface TerminalPaneProps {
   theme: "light" | "dark";
 }
 
+function buildTerminalTheme(theme: "light" | "dark") {
+  return theme === "dark"
+    ? {
+        background: "#161513",
+        foreground: "#ece7df",
+        cursor: "#d97757",
+        cursorAccent: "#161513",
+        selectionBackground: "rgba(217, 119, 87, 0.3)",
+      }
+    : {
+        background: "#ffffff",
+        foreground: "#1f1e1a",
+        cursor: "#d97757",
+        cursorAccent: "#ffffff",
+        selectionBackground: "rgba(217, 119, 87, 0.22)",
+        black: "#1f1e1a",
+        red: "#c93b2b",
+        green: "#1e7a3d",
+        yellow: "#9a6700",
+        blue: "#1d63d6",
+        magenta: "#8246af",
+        cyan: "#0f7b8a",
+        white: "#6c6960",
+        brightBlack: "#6c6960",
+        brightRed: "#d94a38",
+        brightGreen: "#248f48",
+        brightYellow: "#b07800",
+        brightBlue: "#2d74e8",
+        brightMagenta: "#9956cc",
+        brightCyan: "#1490a1",
+        brightWhite: "#1f1e1a",
+      };
+}
+
 export default function TerminalPane({ projectId, threadId, cwd, theme }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionIdRef = useRef<string | null>(null);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
   const [status, setStatus] = useState<"connecting" | "connected" | "exited" | "error">("connecting");
   const [sessionCwd, setSessionCwd] = useState(cwd);
   const [restartTick, setRestartTick] = useState(0);
@@ -27,48 +63,24 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
     void api.sendTerminalInput(sid, data).catch(() => {});
   }, []);
 
+  // Update xterm colors in-place without tearing down the PTY/SSE connection
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = buildTerminalTheme(theme);
+    }
+  }, [theme]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const isDark = theme === "dark";
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 12.5,
       lineHeight: 1.35,
       fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace',
       scrollback: 3000,
-      theme: isDark
-        ? {
-            background: "#161513",
-            foreground: "#ece7df",
-            cursor: "#d97757",
-            cursorAccent: "#161513",
-            selectionBackground: "rgba(217, 119, 87, 0.3)",
-          }
-        : {
-            background: "#ffffff",
-            foreground: "#1f1e1a",
-            cursor: "#d97757",
-            cursorAccent: "#ffffff",
-            selectionBackground: "rgba(217, 119, 87, 0.22)",
-            black: "#1f1e1a",
-            red: "#c93b2b",
-            green: "#1e7a3d",
-            yellow: "#9a6700",
-            blue: "#1d63d6",
-            magenta: "#8246af",
-            cyan: "#0f7b8a",
-            white: "#6c6960",
-            brightBlack: "#6c6960",
-            brightRed: "#d94a38",
-            brightGreen: "#248f48",
-            brightYellow: "#b07800",
-            brightBlue: "#2d74e8",
-            brightMagenta: "#9956cc",
-            brightCyan: "#1490a1",
-            brightWhite: "#1f1e1a",
-          },
+      theme: buildTerminalTheme(themeRef.current),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -84,6 +96,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
     let cancelled = false;
     let es: EventSource | null = null;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
     let inputBuf = "";
     let inputTimer: ReturnType<typeof setTimeout> | null = null;
     let inputChain = Promise.resolve();
@@ -174,7 +187,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
             term.writeln("\r\n\x1b[90m[터미널 종료됨]\x1b[0m");
           }
         });
-        setTimeout(() => {
+        focusTimer = setTimeout(() => {
           syncSize();
           term.focus();
         }, 80);
@@ -188,6 +201,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
     return () => {
       cancelled = true;
       if (resizeTimer) clearTimeout(resizeTimer);
+      if (focusTimer) clearTimeout(focusTimer);
       if (inputTimer) clearTimeout(inputTimer);
       ro.disconnect();
       dataDisposable.dispose();
@@ -197,7 +211,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [projectId, threadId, cwd, restartTick, theme]);
+  }, [projectId, threadId, cwd, restartTick]);
 
   const handleRestart = () => {
     const sid = sessionIdRef.current;

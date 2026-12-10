@@ -233,6 +233,7 @@ function customUrlTransform(url: string): string {
 }
 
 const MARKDOWN_PLUGINS = [remarkGfm];
+const TurnStreamingContext = React.createContext<boolean>(false);
 
 function MarkdownAnchor({ href, children }: { href?: string; children?: React.ReactNode }) {
   const { projectCwd, onPreviewFile, onPreviewUrl } = React.useContext(PreviewLinkContext);
@@ -408,20 +409,21 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
     return null;
   })();
 
+  const isStreamingTurn = React.useContext(TurnStreamingContext);
   const highlightedHtml = useMemo(() => {
     if (!codeText) return null;
     try {
       if (lang && hljs.getLanguage(lang)) {
         return hljs.highlight(codeText, { language: lang, ignoreIllegals: true }).value;
       }
-      if (codeText.length < 12_000) {
+      if (!isStreamingTurn && codeText.length < 12_000) {
         return hljs.highlightAuto(codeText).value;
       }
     } catch {
       // fall back to plain code
     }
     return null;
-  }, [codeText, lang]);
+  }, [codeText, lang, isStreamingTurn]);
 
   const copyCode = async () => {
     try {
@@ -602,8 +604,8 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
 }) {
   const [copied, setCopied] = useState(false);
   const speaker = formatSpeaker(turn);
-  const tools = parseTools(turn.tool_events_json);
-  const usage = parseUsage(turn.usage_json);
+  const tools = useMemo(() => parseTools(turn.tool_events_json), [turn.tool_events_json]);
+  const usage = useMemo(() => parseUsage(turn.usage_json), [turn.usage_json]);
   const durationSec = usage?.duration_ms ? formatKoreanDuration(usage.duration_ms / 1000, true) : "";
   const ctxUsed = usage?.context_used;
   const inTok = ctxUsed || (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0);
@@ -663,13 +665,15 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
 
       <div className="md-body">
         {turn.response ? (
-          <ReactMarkdown
-            remarkPlugins={MARKDOWN_PLUGINS}
-            urlTransform={customUrlTransform}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {turn.response}
-          </ReactMarkdown>
+          <TurnStreamingContext.Provider value={isThisTurnRunning}>
+            <ReactMarkdown
+              remarkPlugins={MARKDOWN_PLUGINS}
+              urlTransform={customUrlTransform}
+              components={MARKDOWN_COMPONENTS}
+            >
+              {turn.response}
+            </ReactMarkdown>
+          </TurnStreamingContext.Provider>
         ) : isThisTurnRunning && !hasRunningTool ? (
           <span className="streaming-status">
             <span className="streaming-spinner" aria-hidden="true" />
