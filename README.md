@@ -1,5 +1,9 @@
 # Bridge
 
+[![CI](https://github.com/TAEW00KIM/bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/TAEW00KIM/bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TAEW00KIM/bridge)](https://github.com/TAEW00KIM/bridge/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md) | [한국어](README.ko.md)
 
 **A Chat-first macOS desktop app and mobile PWA for orchestrating Claude Code (`claude`), Antigravity (`agy`), and Codex (`codex`) CLIs in one workspace.**

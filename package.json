@@ -32,7 +32,7 @@
     "build:dmg": "node scripts/build-dmg.mjs",
     "release:dmg": "node scripts/build-dmg.mjs --notarize",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test server/*.test.ts"
+    "test": "tsx --test server/*.test.ts src/utils/*.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",

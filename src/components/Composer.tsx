@@ -13,6 +13,13 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { tr, useI18n, type Lang } from "../i18n";
+import {
+  applyAutoReplaceRevert,
+  applyInlineAutoFormat,
+  applyListIndent,
+  applySmartNewline,
+  type AutoReplaceRecord,
+} from "../utils/chatAutoFormat";
 import type {
   EffortLevel,
   ModelOption,
@@ -404,6 +411,7 @@ export function Composer({
   const prevRunningRef = useRef(running);
   const suppressNextAutoDispatchRef = useRef(false);
   const lastPrefillNonceRef = useRef<number | null>(null);
+  const lastAutoReplaceRef = useRef<AutoReplaceRecord | null>(null);
 
   const selectBusySendMode = (next: "steer" | "queue" | "interrupt") => {
     setBusySendMode(next);
@@ -1077,6 +1085,55 @@ export function Composer({
       }
     }
 
+    if (e.key === "Backspace" && lastAutoReplaceRef.current) {
+      const el = e.currentTarget;
+      const reverted = applyAutoReplaceRevert(
+        el.value,
+        el.selectionStart ?? 0,
+        el.selectionEnd ?? 0,
+        lastAutoReplaceRef.current
+      );
+      lastAutoReplaceRef.current = null;
+      if (reverted) {
+        e.preventDefault();
+        applyFormattedValue(el, reverted.value, reverted.caret);
+        return;
+      }
+    } else if (e.key !== "Shift" && e.key !== "Meta" && e.key !== "Control" && e.key !== "Alt") {
+      lastAutoReplaceRef.current = null;
+    }
+
+    if (e.key === "Tab") {
+      const el = e.currentTarget;
+      const indented = applyListIndent(
+        el.value,
+        el.selectionStart ?? 0,
+        el.selectionEnd ?? 0,
+        e.shiftKey
+      );
+      if (indented) {
+        e.preventDefault();
+        applyFormattedValue(el, indented.value, indented.caret);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && (e.shiftKey || isMobile)) {
+      const el = e.currentTarget;
+      const continued = applySmartNewline(
+        el.value,
+        el.selectionStart ?? 0,
+        el.selectionEnd ?? 0
+      );
+      if (continued) {
+        e.preventDefault();
+        applyFormattedValue(el, continued.value, continued.caret);
+        return;
+      }
+      if (isMobile) return;
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       if (isMobile) return;
       e.preventDefault();
@@ -1084,13 +1141,41 @@ export function Composer({
     }
   };
 
-  const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const val = e.target.value;
-    setText(val);
-    saveDraft(thread.id, val);
+  const applyFormattedValue = (el: HTMLTextAreaElement, nextVal: string, nextCaret: number) => {
+    setText(nextVal);
+    saveDraft(thread.id, nextVal);
     if (openPop) setOpenPop(null);
-    detectMention(val, e.target.selectionStart ?? val.length);
+    detectMention(nextVal, nextCaret);
+    requestAnimationFrame(() => {
+      if (!textareaRef.current) return;
+      textareaRef.current.selectionStart = nextCaret;
+      textareaRef.current.selectionEnd = nextCaret;
+      textareaRef.current.style.height = "26px";
+      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 170)}px`;
+    });
+  };
+
+  const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const el = e.target;
+    const rawVal = el.value;
+    const caret = el.selectionStart ?? rawVal.length;
+    const nativeEvt = e.nativeEvent as InputEvent | undefined;
+    const isComposing = Boolean(nativeEvt?.isComposing);
+    const inputType = nativeEvt?.inputType;
+
+    if (!isComposing) {
+      const formatted = applyInlineAutoFormat(text, rawVal, caret, inputType);
+      if (formatted) {
+        lastAutoReplaceRef.current = formatted.record ?? null;
+        applyFormattedValue(el, formatted.value, formatted.caret);
+        return;
+      }
+    }
+    lastAutoReplaceRef.current = null;
+    setText(rawVal);
+    saveDraft(thread.id, rawVal);
+    if (openPop) setOpenPop(null);
+    detectMention(rawVal, caret);
     el.style.height = "26px";
     el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
   };

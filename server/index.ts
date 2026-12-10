@@ -1612,7 +1612,7 @@ export function createApp(
   });
 
   const SECRET_FILE_RE =
-    /^\.env(\.|$)|\.p8$|\.pem$|\.key$|^application-.*\.(yml|yaml|properties)$|credentials|secret|oauth[-_]?token|oauth_creds|^auth\.json$|^\.claude\.json$|^hosts\.yml$|_history$|^id_(rsa|ed25519|ecdsa)|^\.npmrc$|^\.netrc$|^cookies$/i;
+    /^\.env(\.|$)|\.p8$|\.pem$|\.key$|^application-.*\.(yml|yaml|properties)$|credentials|secret|oauth[-_]?token|oauth_creds|^auth\.json$|^\.claude\.json$|^hosts\.yml$|_history$|^id_(rsa|ed25519|ecdsa)|^\.npmrc$|^\.netrc$|^cookies$|^\.(zshrc|zprofile|zshenv|bashrc|bash_profile|profile)$/i;
 
   const SENSITIVE_DIR_SEGMENTS = new Set([
     ".ssh",
