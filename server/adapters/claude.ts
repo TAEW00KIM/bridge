@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import type { AdapterRunOptions, AdapterRunResult, ToolEventItem, TurnUsage } from "../types.js";
+import type { AdapterRunOptions, AdapterRunResult, QuestionFieldItem, ToolEventItem, TurnUsage } from "../types.js";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
   killProcessGroup,
@@ -294,6 +294,74 @@ export function appendSeparatedStreamChunk(
   return { sep, next: current + sep + incoming };
 }
 
+export function parseClaudeAskUserQuestions(input: Record<string, unknown>): QuestionFieldItem[] {
+  const raw = Array.isArray(input.questions) ? input.questions : [];
+  const out: QuestionFieldItem[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const q = raw[i] as Record<string, unknown> | undefined;
+    if (!q || typeof q !== "object") continue;
+    const question = typeof q.question === "string" ? q.question.trim() : "";
+    if (!question) continue;
+    const header = typeof q.header === "string" ? q.header.trim() : undefined;
+    const multiSelect = Boolean(q.multiSelect);
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((o) => {
+        if (typeof o === "string") return { value: o, label: o };
+        if (o && typeof o === "object") {
+          const obj = o as Record<string, unknown>;
+          const label = typeof obj.label === "string" ? obj.label.trim() : "";
+          const description = typeof obj.description === "string" ? obj.description.trim() : undefined;
+          if (label) return { value: label, label, description };
+        }
+        return null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    out.push({
+      id: question,
+      header,
+      question,
+      multiSelect,
+      options,
+      allowOther: true,
+    });
+  }
+  return out;
+}
+
+export function buildClaudeAskUserAnswers(
+  questions: QuestionFieldItem[],
+  rawPicked: string | null
+): Record<string, string> | null {
+  if (!rawPicked) return null;
+  try {
+    const parsed = JSON.parse(rawPicked) as {
+      __bridge_answers__?: Record<string, { selected?: string[]; other?: string }>;
+    };
+    const map = parsed?.__bridge_answers__;
+    if (!map || typeof map !== "object") return null;
+    const answers: Record<string, string> = {};
+    for (const q of questions) {
+      const entry = map[q.id];
+      if (!entry) continue;
+      const pickedList = Array.isArray(entry.selected)
+        ? entry.selected.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+      const otherText = typeof entry.other === "string" ? entry.other.trim() : "";
+      if (q.multiSelect) {
+        const combined = otherText ? [...pickedList, otherText] : pickedList;
+        if (combined.length > 0) answers[q.id] = combined.join(", ");
+      } else {
+        const chosen = otherText || pickedList[0] || "";
+        if (chosen) answers[q.id] = chosen;
+      }
+    }
+    return Object.keys(answers).length > 0 ? answers : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isClaudeSubagentEvent(obj: Record<string, unknown>): boolean {
   return typeof obj.parent_tool_use_id === "string" && obj.parent_tool_use_id.length > 0;
 }
@@ -445,11 +513,11 @@ function attachTurnHandler(
           const toolName = String(reqObj.tool_name || "tool");
           const input = (reqObj.input && typeof reqObj.input === "object" ? reqObj.input : {}) as Record<string, unknown>;
           const reason = typeof reqObj.decision_reason === "string" ? reqObj.decision_reason : "";
-          const sendControl = (allow: boolean) => {
+          const sendControl = (allow: boolean, updatedInput: Record<string, unknown> = input, denyMessage?: string) => {
             if (activeWorker.dead || activeWorker.child.exitCode !== null) return;
             const body = allow
-              ? { behavior: "allow", updatedInput: input }
-              : { behavior: "deny", message: "사용자가 권한 요청을 거부했습니다." };
+              ? { behavior: "allow", updatedInput }
+              : { behavior: "deny", message: denyMessage || "사용자가 권한 요청을 거부했습니다." };
             try {
               activeWorker.child.stdin.write(
                 `${JSON.stringify({
@@ -462,12 +530,39 @@ function attachTurnHandler(
             }
           };
 
+          if (toolName === "AskUserQuestion" && turnOpts.onPermissionRequest) {
+            const questions = parseClaudeAskUserQuestions(input);
+            if (questions.length > 0) {
+              const title = questions.length === 1 ? questions[0].question : `질문 ${questions.length}개`;
+              void turnOpts
+                .onPermissionRequest({
+                  provider: "claude",
+                  kind: "question",
+                  toolName,
+                  title,
+                  options: [],
+                  questions,
+                })
+                .then((picked) => {
+                  const answers = buildClaudeAskUserAnswers(questions, picked);
+                  if (answers) {
+                    sendControl(true, { ...input, answers });
+                  } else {
+                    sendControl(false, input, "사용자가 질문에 답변하지 않고 취소했습니다.");
+                  }
+                })
+                .catch(() => sendControl(false, input, "질문 응답 처리 중 오류가 발생했습니다."));
+              return;
+            }
+          }
+
           if (turnOpts.onPermissionRequest) {
             const title = summarizeToolInput(toolName, input);
             const detail = [reason, JSON.stringify(input, null, 2).slice(0, 700)].filter(Boolean).join("\n");
             void turnOpts
               .onPermissionRequest({
                 provider: "claude",
+                kind: "permission",
                 toolName,
                 title,
                 detail,

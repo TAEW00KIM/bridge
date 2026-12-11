@@ -8,6 +8,7 @@ import type {
   AdapterRunOptions,
   AdapterRunResult,
   PermissionOption,
+  QuestionFieldItem,
   ToolEventItem,
   TurnUsage,
 } from "../types.js";
@@ -160,11 +161,133 @@ function extractMcpServerAndTool(toolCall: Record<string, unknown> | undefined):
   return null;
 }
 
+export function parseAgyElicitationSchema(params: Record<string, unknown>): QuestionFieldItem[] {
+  const schema = (params.requestedSchema && typeof params.requestedSchema === "object"
+    ? params.requestedSchema
+    : {}) as { properties?: Record<string, Record<string, unknown>> };
+  const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const keys = Object.keys(props);
+  const out: QuestionFieldItem[] = [];
+
+  for (const key of keys) {
+    if (key.endsWith("_other") && props[key.slice(0, -"_other".length)]) continue;
+    const def = props[key];
+    if (!def || typeof def !== "object") continue;
+    const question =
+      (typeof def.title === "string" && def.title.trim()) ||
+      (typeof def.description === "string" && def.description.trim()) ||
+      key;
+    const otherKey = `${key}_other`;
+    const hasOther = Boolean(props[otherKey]);
+
+    // Single select via oneOf
+    if (Array.isArray(def.oneOf)) {
+      const options = (def.oneOf as Array<Record<string, unknown>>)
+        .map((o) => {
+          const val = typeof o?.const === "string" ? o.const : String(o?.const ?? "");
+          const label = typeof o?.title === "string" ? o.title.trim() : val;
+          return val && label ? { value: val, label } : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      out.push({
+        id: key,
+        otherId: hasOther ? otherKey : undefined,
+        question,
+        multiSelect: false,
+        options,
+        allowOther: hasOther,
+      });
+      continue;
+    }
+
+    // Multi select via array + items.anyOf
+    const items = (def.items && typeof def.items === "object" ? def.items : null) as
+      | { anyOf?: Array<Record<string, unknown>>; oneOf?: Array<Record<string, unknown>> }
+      | null;
+    const arrChoices = Array.isArray(items?.anyOf)
+      ? items!.anyOf
+      : Array.isArray(items?.oneOf)
+        ? items!.oneOf
+        : null;
+    if (def.type === "array" && arrChoices) {
+      const options = arrChoices
+        .map((o) => {
+          const val = typeof o?.const === "string" ? o.const : String(o?.const ?? "");
+          const label = typeof o?.title === "string" ? o.title.trim() : val;
+          return val && label ? { value: val, label } : null;
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      out.push({
+        id: key,
+        otherId: hasOther ? otherKey : undefined,
+        question,
+        multiSelect: true,
+        options,
+        allowOther: hasOther,
+      });
+      continue;
+    }
+
+    // Plain free-text fallback
+    if (def.type === "string") {
+      out.push({
+        id: key,
+        otherId: key,
+        question,
+        multiSelect: false,
+        options: [],
+        allowOther: true,
+      });
+    }
+  }
+  return out;
+}
+
+export function buildAgyElicitationContent(
+  questions: QuestionFieldItem[],
+  rawPicked: string | null
+): Record<string, string | string[]> | null {
+  if (!rawPicked) return null;
+  try {
+    const parsed = JSON.parse(rawPicked) as {
+      __bridge_answers__?: Record<string, { selected?: string[]; other?: string }>;
+    };
+    const map = parsed?.__bridge_answers__;
+    if (!map || typeof map !== "object") return null;
+    const content: Record<string, string | string[]> = {};
+    for (const q of questions) {
+      const entry = map[q.id];
+      if (!entry) continue;
+      const pickedList = Array.isArray(entry.selected)
+        ? entry.selected.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+      const otherText = typeof entry.other === "string" ? entry.other.trim() : "";
+      if (q.multiSelect) {
+        if (pickedList.length > 0) content[q.id] = pickedList;
+        if (otherText && q.otherId) content[q.otherId] = otherText;
+      } else if (q.options.length === 0) {
+        if (otherText) content[q.id] = otherText;
+      } else {
+        if (otherText && q.otherId) {
+          content[q.otherId] = otherText;
+        } else if (pickedList[0]) {
+          content[q.id] = pickedList[0];
+        }
+      }
+    }
+    return Object.keys(content).length > 0 ? content : null;
+  } catch {
+    return null;
+  }
+}
+
 export function shouldAutoAllowAgyToolCall(
   toolCall: Record<string, unknown> | undefined,
   policyOverride?: { deny?: Iterable<string>; ask?: Iterable<string> }
 ): boolean {
   if (!toolCall) return false;
+  const rawName = String(toolCall.name || "").trim().toLowerCase();
+  if (rawName === "ask_question" || rawName === "askuserquestion") return false;
   const mcp = extractMcpServerAndTool(toolCall);
   if (mcp) {
     if (mcp.tool.toLowerCase().startsWith("computer_")) return false;
@@ -221,6 +344,7 @@ function getBridgeAcpMcpServers(): Array<Record<string, unknown>> {
 interface SessionTurnSubscriber {
   onUpdate: (update: Record<string, unknown>) => void;
   onPermissionRequest: (params: Record<string, unknown>) => Promise<string | null>;
+  onElicitationRequest: (params: Record<string, unknown>) => Promise<Record<string, string | string[]> | null>;
 }
 
 export class AgyAcpDaemon {
@@ -316,6 +440,30 @@ export class AgyAcpDaemon {
           }
           return;
         }
+        if (msg.method === "elicitation/create") {
+          const sid = typeof params.sessionId === "string" ? params.sessionId : "";
+          const sub = this.subscribers.get(sid);
+          const replyElicit = (content: Record<string, string | string[]> | null) => {
+            if (!this.child || this.child.exitCode !== null) return;
+            const payload = content
+              ? { jsonrpc: "2.0", id: reqId, result: { action: "accept", content } }
+              : { jsonrpc: "2.0", id: reqId, result: { action: "cancel" } };
+            try {
+              this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+            } catch {
+              // ignore closed pipe
+            }
+          };
+          if (sub) {
+            void sub
+              .onElicitationRequest(params)
+              .then((content) => replyElicit(content))
+              .catch(() => replyElicit(null));
+          } else {
+            replyElicit(null);
+          }
+          return;
+        }
         // Unsupported server request -> clean method not found response
         try {
           child.stdin.write(
@@ -375,8 +523,8 @@ export class AgyAcpDaemon {
       "initialize",
       {
         protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: "bridge", version: "0.1.0" },
+        clientCapabilities: { elicitation: { form: {} } },
+        clientInfo: { name: "bridge", version: "0.2.0" },
       },
       20_000
     )
@@ -836,6 +984,23 @@ export class AgyAcpDaemon {
 
             const deny = options.find((o) => o.kind.includes("reject") || o.kind.includes("deny"));
             return deny?.optionId ?? null;
+          },
+          onElicitationRequest: async (params) => {
+            if (aborted || steerRecoverTriggered || !opts.onPermissionRequest) return null;
+            const questions = parseAgyElicitationSchema(params);
+            if (questions.length === 0) return null;
+            const msg = typeof params.message === "string" ? params.message.trim() : "";
+            const title =
+              questions.length === 1 ? questions[0].question : msg || `질문 ${questions.length}개`;
+            const rawPicked = await opts.onPermissionRequest({
+              provider: "agy",
+              kind: "question",
+              toolName: "ask_question",
+              title,
+              options: [],
+              questions,
+            });
+            return buildAgyElicitationContent(questions, rawPicked);
           },
         };
         currentSubscriber = mySubscriber;

@@ -6,8 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import { createApp, findIdleCompactCandidate } from "./index.js";
 import { detectVerdict } from "./orchestrator.js";
-import { AgyAcpDaemon, isAgyInvalidArgumentError, shouldAutoAllowAgyToolCall } from "./adapters/agy.js";
-import { appendSeparatedStreamChunk, isClaudeSubagentEvent } from "./adapters/claude.js";
+import {
+  AgyAcpDaemon,
+  buildAgyElicitationContent,
+  isAgyInvalidArgumentError,
+  parseAgyElicitationSchema,
+  shouldAutoAllowAgyToolCall,
+} from "./adapters/agy.js";
+import {
+  appendSeparatedStreamChunk,
+  buildClaudeAskUserAnswers,
+  isClaudeSubagentEvent,
+  parseClaudeAskUserQuestions,
+} from "./adapters/claude.js";
 import { isLoopbackIp } from "./tailscale.js";
 import { scoreGoMatch } from "../src/utils/fuzzyGo.js";
 
@@ -1193,5 +1204,86 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     }
 
     db.close();
+  });
+
+  it("parses and builds interactive question answers for both Claude AskUserQuestion and AGY elicitation/create", () => {
+    // 1. Claude AskUserQuestion single + multi-select + other
+    const claudeQs = parseClaudeAskUserQuestions({
+      questions: [
+        {
+          question: "Pick a color",
+          header: "Color",
+          multiSelect: false,
+          options: [
+            { label: "Red", description: "Warm" },
+            { label: "Blue", description: "Cool" },
+          ],
+        },
+        {
+          question: "Pick features",
+          multiSelect: true,
+          options: [{ label: "A" }, { label: "B" }],
+        },
+      ],
+    });
+    assert.equal(claudeQs.length, 2);
+    assert.equal(claudeQs[0].options[0].description, "Warm");
+    const claudeAns = buildClaudeAskUserAnswers(
+      claudeQs,
+      JSON.stringify({
+        __bridge_answers__: {
+          "Pick a color": { selected: ["Blue"], other: "" },
+          "Pick features": { selected: ["A", "B"], other: "C" },
+        },
+      })
+    );
+    assert.deepEqual(claudeAns, {
+      "Pick a color": "Blue",
+      "Pick features": "A, B, C",
+    });
+    assert.equal(buildClaudeAskUserAnswers(claudeQs, null), null);
+
+    // 2. AGY elicitation/create single + multi-select + other
+    const agyQs = parseAgyElicitationSchema({
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Pick one",
+            oneOf: [
+              { const: "1", title: "Red" },
+              { const: "2", title: "Blue" },
+            ],
+          },
+          q1_other: { type: "string", title: "Other" },
+          q2: {
+            type: "array",
+            title: "Pick many",
+            items: {
+              anyOf: [
+                { const: "1", title: "X" },
+                { const: "2", title: "Y" },
+              ],
+            },
+          },
+          q2_other: { type: "string", title: "Other" },
+        },
+      },
+    });
+    assert.equal(agyQs.length, 2);
+    assert.equal(agyQs[0].multiSelect, false);
+    assert.equal(agyQs[1].multiSelect, true);
+    const agyContent = buildAgyElicitationContent(
+      agyQs,
+      JSON.stringify({
+        __bridge_answers__: {
+          q1: { selected: ["2"], other: "" },
+          q2: { selected: ["1", "2"], other: "Z" },
+        },
+      })
+    );
+    assert.deepEqual(agyContent, { q1: "2", q2: ["1", "2"], q2_other: "Z" });
+    assert.equal(shouldAutoAllowAgyToolCall({ name: "ask_question" }), false);
   });
 });

@@ -134,15 +134,33 @@ export interface PermissionOption {
   kind: string;
 }
 
+export interface QuestionOptionItem {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export interface QuestionFieldItem {
+  id: string;
+  otherId?: string;
+  header?: string;
+  question: string;
+  multiSelect: boolean;
+  options: QuestionOptionItem[];
+  allowOther?: boolean;
+}
+
 export interface PermissionRequestItem {
   id: string;
   threadId: string;
   turnId: string;
   provider: Provider;
+  kind?: "permission" | "question";
   toolName: string;
   title: string;
   detail?: string;
   options: PermissionOption[];
+  questions?: QuestionFieldItem[];
   createdAt: string;
 }
 
@@ -192,10 +210,12 @@ export interface AdapterRunOptions {
   onTool?: (tool: ToolEventItem) => void;
   onPermissionRequest?: (req: {
     provider: Provider;
+    kind?: "permission" | "question";
     toolName: string;
     title: string;
     detail?: string;
     options: PermissionOption[];
+    questions?: QuestionFieldItem[];
   }) => Promise<string | null>;
   onBackgroundWakeup?: (info: {
     summary?: string;

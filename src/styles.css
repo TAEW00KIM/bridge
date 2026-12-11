@@ -5215,3 +5215,122 @@ body.is-electron .topbar {
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
+
+.question-card {
+  gap: 10px;
+}
+
+.question-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.question-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.question-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.question-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.question-opt-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.question-opt-btn:hover {
+  border-color: var(--text-muted);
+}
+
+.question-opt-btn.selected {
+  border-color: var(--accent, #d97757);
+  background: color-mix(in srgb, var(--accent, #d97757) 10%, var(--bg));
+}
+
+.question-opt-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--surface-hover, rgba(128, 128, 128, 0.14));
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.question-opt-btn.selected .question-opt-num {
+  background: var(--accent, #d97757);
+  color: #fff;
+}
+
+.question-opt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.question-opt-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.question-opt-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.question-opt-check {
+  color: var(--accent, #d97757);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.question-other-input {
+  margin-bottom: 0;
+  font-size: 12.5px;
+}

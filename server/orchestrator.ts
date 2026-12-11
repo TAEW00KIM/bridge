@@ -334,29 +334,32 @@ export class Orchestrator {
     };
 
     return (req) => {
+      const isQuestion = req.kind === "question";
       const scope = permissionScopeKey(req.title, req.toolName);
-      const allowOpt =
-        req.options.find((o) => o.kind === "allow_once") ??
-        req.options.find((o) => o.kind.includes("allow"));
+      const allowOpt = isQuestion
+        ? undefined
+        : req.options.find((o) => o.kind === "allow_once") ??
+          req.options.find((o) => o.kind.includes("allow"));
 
-      if (turnAllowedScopes.has(scope) && allowOpt) {
+      if (!isQuestion && turnAllowedScopes.has(scope) && allowOpt) {
         return Promise.resolve(allowOpt.optionId);
       }
 
-      const enhancedOptions = allowOpt
-        ? [
-            {
-              optionId: `${ALLOW_TURN_PREFIX}${allowOpt.optionId}`,
-              label: `이 턴 ${scope} 모두 허용`,
-              kind: "allow_turn",
-            },
-            ...req.options.map((o) =>
-              o.optionId === allowOpt.optionId
-                ? { ...o, label: "이번만 허용", kind: "allow_once_secondary" }
-                : o
-            ),
-          ]
-        : req.options;
+      const enhancedOptions =
+        !isQuestion && allowOpt
+          ? [
+              {
+                optionId: `${ALLOW_TURN_PREFIX}${allowOpt.optionId}`,
+                label: `이 턴 ${scope} 모두 허용`,
+                kind: "allow_turn",
+              },
+              ...req.options.map((o) =>
+                o.optionId === allowOpt.optionId
+                  ? { ...o, label: "이번만 허용", kind: "allow_once_secondary" }
+                  : o
+              ),
+            ]
+          : req.options;
 
       return new Promise<string | null>((resolve) => {
         const id = crypto.randomUUID();
@@ -365,14 +368,16 @@ export class Orchestrator {
           threadId: thread.id,
           turnId,
           provider: req.provider,
+          kind: req.kind ?? "permission",
           toolName: req.toolName,
           title: req.title,
           detail: req.detail,
           options: enhancedOptions,
+          questions: req.questions,
           createdAt: new Date().toISOString(),
         };
         const finish = (selected: string | null) => {
-          if (selected && selected.startsWith(ALLOW_TURN_PREFIX)) {
+          if (!isQuestion && selected && selected.startsWith(ALLOW_TURN_PREFIX)) {
             turnAllowedScopes.add(scope);
             resolve(selected.slice(ALLOW_TURN_PREFIX.length));
           } else {
@@ -398,7 +403,9 @@ export class Orchestrator {
           if (!this.pendingPermissions.has(id)) return;
           sendPushNotification({
             dedupeKey: `perm:${thread.id}`,
-            title: `Bridge 승인 필요 (${thread.title})`,
+            title: isQuestion
+              ? `Bridge 선택 필요 (${thread.title})`
+              : `Bridge 승인 필요 (${thread.title})`,
             body: `${thread.title}: ${item.title}`,
             level: "warn",
           });

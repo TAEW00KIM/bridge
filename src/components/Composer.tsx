@@ -355,6 +355,131 @@ function saveDraft(threadId: string, val: string) {
   }, 300);
 }
 
+function QuestionPromptCard({
+  req,
+  onSubmit,
+  onCancel,
+}: {
+  req: PermissionRequestItem;
+  onSubmit: (payload: string) => void;
+  onCancel: () => void;
+}) {
+  const { t } = useI18n();
+  const questions = req.questions ?? [];
+  const [answers, setAnswers] = useState<Record<string, { selected: string[]; other: string }>>(() => {
+    const init: Record<string, { selected: string[]; other: string }> = {};
+    for (const q of questions) init[q.id] = { selected: [], other: "" };
+    return init;
+  });
+
+  const toggleOption = (qId: string, val: string, multi: boolean) => {
+    setAnswers((prev) => {
+      const cur = prev[qId] ?? { selected: [], other: "" };
+      if (multi) {
+        const exists = cur.selected.includes(val);
+        const nextSel = exists ? cur.selected.filter((x) => x !== val) : [...cur.selected, val];
+        return { ...prev, [qId]: { ...cur, selected: nextSel } };
+      }
+      return { ...prev, [qId]: { selected: [val], other: "" } };
+    });
+  };
+
+  const setOther = (qId: string, val: string, multi: boolean) => {
+    setAnswers((prev) => {
+      const cur = prev[qId] ?? { selected: [], other: "" };
+      return {
+        ...prev,
+        [qId]: { selected: multi ? cur.selected : val.trim() ? [] : cur.selected, other: val },
+      };
+    });
+  };
+
+  const canSubmit =
+    questions.length > 0 &&
+    questions.every((q) => {
+      const cur = answers[q.id];
+      if (!cur) return false;
+      return cur.selected.length > 0 || cur.other.trim().length > 0;
+    });
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    onSubmit(JSON.stringify({ __bridge_answers__: answers }));
+  };
+
+  return (
+    <form className="permission-card question-card" onSubmit={handleSubmit}>
+      <div className="permission-head">
+        <span className={`dot ${req.provider}`} />
+        <strong>{t("선택이 필요합니다", "Choice needed")}</strong>
+        <span className="permission-tool">
+          {req.provider === "claude" ? "Claude" : "Neon"}
+        </span>
+      </div>
+      <div className="question-list">
+        {questions.map((q, qIdx) => {
+          const cur = answers[q.id] ?? { selected: [], other: "" };
+          return (
+            <div key={q.id} className="question-block">
+              <div className="question-title-row">
+                <span className="question-title">
+                  {questions.length > 1 ? `${qIdx + 1}. ` : ""}
+                  {q.question}
+                </span>
+                {q.multiSelect && (
+                  <span className="question-hint">{t("복수 선택", "Multi-select")}</span>
+                )}
+              </div>
+              {q.options.length > 0 && (
+                <div className="question-options">
+                  {q.options.map((opt, idx) => {
+                    const active = cur.selected.includes(opt.value);
+                    return (
+                      <button
+                        key={`${q.id}-${opt.value}-${idx}`}
+                        type="button"
+                        className={`question-opt-btn ${active ? "selected" : ""}`}
+                        onClick={() => toggleOption(q.id, opt.value, q.multiSelect)}
+                      >
+                        <span className="question-opt-num">{idx + 1}</span>
+                        <span className="question-opt-body">
+                          <span className="question-opt-label">{opt.label}</span>
+                          {opt.description && (
+                            <span className="question-opt-desc">{opt.description}</span>
+                          )}
+                        </span>
+                        {active && <Check size={14} className="question-opt-check" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {q.allowOther && (
+                <input
+                  type="text"
+                  className="inline-input question-other-input"
+                  placeholder={t("직접 입력 (선택)", "Other (optional)")}
+                  value={cur.other}
+                  onChange={(e) => setOther(q.id, e.target.value, q.multiSelect)}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <div className="permission-actions">
+        <button type="submit" className="primary-btn" disabled={!canSubmit}>
+          {t("선택 완료", "Submit answer")}
+        </button>
+        <button type="button" className="perm-deny-btn" onClick={onCancel}>
+          {t("취소", "Cancel")}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function Composer({
   thread,
   projectId,
@@ -1230,42 +1355,51 @@ export function Composer({
           </div>
         </div>
       )}
-      {/* Inline Interactive Permission Approval Cards (Notion/Figma ask rules, dangerous commands) */}
-      {pendingPermissions.map((req) => (
-        <div key={req.id} className="permission-card">
-          <div className="permission-head">
-            <span className={`dot ${req.provider}`} />
-            <strong>{t("권한 승인 필요", "Permission required")}</strong>
-            <span className="permission-tool">{req.title}</span>
+      {/* Inline Interactive Permission & Agent Question Cards */}
+      {pendingPermissions.map((req) =>
+        req.kind === "question" && req.questions && req.questions.length > 0 ? (
+          <QuestionPromptCard
+            key={req.id}
+            req={req}
+            onSubmit={(payload) => onResolvePermission(req.id, payload)}
+            onCancel={() => onResolvePermission(req.id, null)}
+          />
+        ) : (
+          <div key={req.id} className="permission-card">
+            <div className="permission-head">
+              <span className={`dot ${req.provider}`} />
+              <strong>{t("권한 승인 필요", "Permission required")}</strong>
+              <span className="permission-tool">{req.title}</span>
+            </div>
+            {req.detail && <pre className="permission-detail">{req.detail}</pre>}
+            <div className="permission-actions">
+              {req.options.map((opt) => {
+                const isDeny = opt.kind.includes("reject") || opt.kind.includes("deny");
+                const isAllow = opt.kind.includes("allow");
+                const isPrimaryAllow =
+                  opt.kind === "allow_turn" || (isAllow && !opt.kind.includes("always") && !opt.kind.includes("secondary"));
+                return (
+                  <button
+                    key={opt.optionId}
+                    type="button"
+                    className={isPrimaryAllow ? "primary-btn" : isDeny ? "perm-deny-btn" : "mini-btn"}
+                    onClick={() => onResolvePermission(req.id, opt.optionId)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="perm-deny-btn"
+                onClick={() => onResolvePermission(req.id, null)}
+              >
+                {t("취소", "Cancel")}
+              </button>
+            </div>
           </div>
-          {req.detail && <pre className="permission-detail">{req.detail}</pre>}
-          <div className="permission-actions">
-            {req.options.map((opt) => {
-              const isDeny = opt.kind.includes("reject") || opt.kind.includes("deny");
-              const isAllow = opt.kind.includes("allow");
-              const isPrimaryAllow =
-                opt.kind === "allow_turn" || (isAllow && !opt.kind.includes("always") && !opt.kind.includes("secondary"));
-              return (
-                <button
-                  key={opt.optionId}
-                  type="button"
-                  className={isPrimaryAllow ? "primary-btn" : isDeny ? "perm-deny-btn" : "mini-btn"}
-                  onClick={() => onResolvePermission(req.id, opt.optionId)}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              className="perm-deny-btn"
-              onClick={() => onResolvePermission(req.id, null)}
-            >
-              {t("취소", "Cancel")}
-            </button>
-          </div>
-        </div>
-      ))}
+        )
+      )}
 
       {/* Follow-up Queue Strip (auto-dispatches when active turn finishes) */}
       {queuedItems.length > 0 && (
