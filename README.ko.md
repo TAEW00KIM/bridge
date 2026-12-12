@@ -8,11 +8,13 @@
 
 **Claude Code(`claude`), Antigravity(`agy`), Codex(`codex`) CLI를 하나의 워크스페이스에서 운영하는 Chat-first macOS 데스크톱 앱과 모바일 PWA입니다.**
 
-기존 멀티 에이전트 오케스트레이터 대부분이 터미널 분할(`tmux`)이나 칸반 보드 중심인 것과 달리, Bridge는 **대화형 Chat-first UI**에 집중합니다. 깔끔한 스트리밍 문단 분리, 접이식 도구 실행 타임라인, 인라인 교차 검증(`PASS / REVISE`), 원클릭 권한 승인, 필요할 때만 여는 우측 패널(Git Diff, 문서 미리보기, 브라우저, PTY 터미널)을 하나의 경량 앱에 담았습니다.
+기존 멀티 에이전트 오케스트레이터 대부분이 터미널 분할(`tmux`)이나 칸반 보드 중심인 것과 달리, Bridge는 **대화형 Chat-first UI**에 집중합니다. 깔끔한 스트리밍 문단 분리, 접이식 도구 실행 타임라인, 인라인 교차 검증(`PASS / REVISE`), 서로 띄우고 메시지를 주고받고 결과를 보고하는 세션, 원클릭 권한 승인, 필요할 때만 여는 우측 패널(Git Diff, 문서 미리보기, 브라우저, PTY 터미널)을 하나의 경량 앱에 담았습니다.
 
 16GB RAM 맥북에서 무거운 데스크톱 에이전트 앱을 여러 개 동시에 띄우는 부담을 줄이면서, 기존 로컬 CLI 구독과 규칙, 스킬, MCP 서버 설정을 그대로 유지하기 위해 만들었습니다.
 
 ![Bridge Chat-first Desktop UI](docs/screenshots/desktop-chat.png)
+
+*주 Claude 세션이 하위 세션 두 개를 띄우고, 돌아온 Codex 점검 보고를 읽은 뒤 아직 실행 중인 Gemini 세션에 후속 요청을 대기열로 보낸 화면입니다. 사이드바에는 부모 아래 하위 세션과 Claude, Gemini 사용량이 보입니다.*
 
 ## 왜 Chat-first UI인가요?
 
@@ -21,19 +23,24 @@
 | **기본 화면** | 원시 터미널 로그 또는 티켓 보드 | 구조화된 도구 카드와 응답이 정리된 깔끔한 채팅 스레드 |
 | **멀티 CLI 전환** | 창을 오가며 수동 복사 | 한 스레드 안에서 `claude`, `agy`, `codex` 전환 및 페어 운영 |
 | **교차 검증** | 탭을 오가며 수동 리뷰 | 주 에이전트와 검증기를 짝지어 `VERDICT: PASS / REVISE` 자동 판정 |
+| **여러 세션 운영** | 터미널을 하나씩 열어 직접 확인 | 세션이 하위 세션을 띄우고, 바쁜 세션에는 메시지를 대기열로 보내고, 끝나면 부모 스레드로 보고가 돌아옴 |
 | **모바일 제어** | 폰에서 터미널 화면 확인이 불편함 | 별도 앱 설치 없이 Tailscale PWA로 스와이프와 탭 승인 지원 |
 | **언어 지원** | 영어 전용 | 상단 바에서 **KO / EN** 즉시 전환 (초성 `/go` 점프 포함) |
 
 ## 스크린샷
 
 <details open>
-<summary><strong>데스크톱 + 실시간 Git Diff 드로어 &amp; 모바일 PWA</strong></summary>
+<summary><strong>페어 모드 + 실시간 Git Diff 드로어 &amp; 모바일 PWA</strong></summary>
 
 ![Bridge Desktop with Live Git Diff Drawer](docs/screenshots/desktop-drawer.png)
+
+*페어 모드: Claude가 고치고 Codex가 diff를 검증해 `PASS`를 돌려주며, 우측 드로어에 작업 트리 diff가 보입니다.*
 
 <p align="center">
   <img src="docs/screenshots/mobile-pwa.png" alt="Bridge Mobile PWA" width="320" />
 </p>
+
+<p align="center"><em>폰에서 본 주 세션: 띄운 하위 세션과, 머리 줄에 상태가 붙은 하위 세션 보고가 보입니다.</em></p>
 
 </details>
 
@@ -42,9 +49,11 @@
 - **Chat-first 멀티 CLI 통합**: `claude`, `agy`(상주 ACP 데몬), `codex`를 하나의 React + Electron 앱에서 제어합니다. 설치된 CLI를 자동 감지하며 UI에서 기본 프로바이더를 직접 고를 수 있습니다.
 - **페어 모드와 교차 검증**: 주 에이전트와 독립 검증기(수동 `/verify` 또는 코드 변경 시 자동 검증)를 묶어 `VERDICT: PASS / REVISE` 배지, REVISE 처리(`자동 회송` / `나만 보기`), 검증기 테스트 실행 허용 토글을 제공합니다.
 - **자체 내장 Bridge MCP 서버 (`server/mcp-bridge.ts`)**: `bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session` 도구를 제공해 에이전트가 하위 세션을 생성, 조회, 지시하고 작업 완료 후 스스로 닫기(아카이브/삭제)까지 처리할 수 있습니다. (선택적 macOS Computer Use 도구 `computer_*` 포함)
+- **서로 협업하는 세션**: 하위 세션이 끝나거나 실패하거나 사용자 확인을 기다리면 부모 세션에 짧은 보고가 새 메시지로 들어옵니다. 실행 중인 세션에 보낸 메시지는 서버 대기열(`대기 N번`)에서 기다리며, 취소하거나 바로 보내거나 실행 중인 턴에 끼워 넣을 수 있습니다. 각 대화에는 그 세션이 띄우고 보내고 닫은 세션이 줄로 남고, 줄을 누르면 해당 세션으로 이동합니다.
 - **필요할 때 여는 우측 드로어와 스킬 런처**: 평소에는 대화에 집중하고, 필요할 때만 실시간 Git Diff, 문서 미리보기(확대/축소), 임베디드 브라우저, PTY 터미널(`xterm.js`), 분류형 스킬 런처(내 스킬 / 플러그인 / 프로젝트 원클릭 실행), 파일 우클릭 메뉴(Finder에서 보기, 에디터로 열기, 파일 복사, 경로 복사)를 엽니다.
-- **Tailscale 소유자 검증 모바일 PWA**: 로컬 Tailscale을 감지해 본인 소유 기기만(`tailscale whois`) 접속을 허용하며, 모바일에서 스와이프 전환과 권한 승인이 가능합니다.
-- **한국어 / 영어 전환과 스마트 입력창**: 상단 바 `KO / EN` 토글, 채팅창 자동 포매팅(`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace 되돌리기), 창 어디서나 드래그앤드롭 첨부 및 말풍선 이미지 썸네일, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
+- **Tailscale 소유자 검증 모바일 PWA**: 로컬 Tailscale을 감지해 본인 소유 기기만(`tailscale whois`) 접속을 허용하며, 모바일에서 스와이프 전환과 권한 승인이 가능합니다. 화면 왼쪽 절반에서 오른쪽으로 밀면 세션 목록이 열리고, 입력창은 iOS 키보드 위에 붙어 있습니다.
+- **사용량과 유지 관리**: 사이드바에 Claude와 Gemini(`agy`)의 5시간, 주간 한도 사용량을 보여 줍니다. 6시간마다 `claude update`를 실행해 쉬고 있는 워커를 새 버전으로 바꾸고, `/compact`는 긴 세션의 문맥을 실제로 줄입니다.
+- **한국어 / 영어 전환과 스마트 입력창**: 상단 바 `KO / EN` 토글, 채팅창 자동 포매팅(`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace 되돌리기), 창 어디서나 드래그앤드롭 첨부 및 말풍선 이미지 썸네일(누르면 전체 화면 보기), 에이전트 질문(`AskUserQuestion`, AGY elicitation)에 답하는 선택 카드, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
 
 ## 사전 요구사항
 
@@ -136,6 +145,8 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+README 스크린샷은 가상의 데모 데이터로 찍습니다. `node scripts/demo-screenshots.mjs`가 임시 DB에 데모 데이터를 넣고, 별도 포트와 가짜 CLI로 격리한 서버를 띄워 `docs/screenshots/`를 다시 만듭니다(먼저 `npm run build:web`, `npm i --no-save playwright-core`).
 
 ## 라이선스
 

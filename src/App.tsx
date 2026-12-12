@@ -9,6 +9,7 @@ import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
 import { FileContextMenuHost } from "./components/FileContextMenu";
 import type { InlineArtifactPayload } from "./components/DocumentPreview";
 import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
+import { canStartSidebarSwipe, classifySwipe, computeViewportState, sidebarOpenAfterSwipe } from "./utils/mobileUi";
 
 const LazyMissionBoard = React.lazy(() =>
   import("./components/MissionBoard").then((m) => ({ default: m.MissionBoard }))
@@ -26,6 +27,8 @@ import type {
   ProjectRecord,
   Provider,
   ProviderInfo,
+  QueuedMessage,
+  SessionLink,
   SubagentSummary,
   ThreadRecord,
   ToolEventItem,
@@ -74,12 +77,24 @@ function sortThreads(list: ThreadRecord[]): ThreadRecord[] {
 }
 
 const DEFAULT_PROVIDER_STORAGE_KEY = "bridge.defaultProvider";
+const EMPTY_QUEUE: QueuedMessage[] = [];
 
 const PROVIDER_CHOICES: Array<{ id: Provider; label: string }> = [
   { id: "claude", label: "Claude Code" },
   { id: "agy", label: "Antigravity" },
   { id: "codex", label: "Codex" },
 ];
+
+/** True when the touch starts inside something that scrolls sideways (code block, wide table): leave that swipe alone. */
+function isInsideHorizontalScroller(el: HTMLElement | null, stopAt: HTMLElement): boolean {
+  for (let node = el; node && node !== stopAt; node = node.parentElement) {
+    if (node.scrollWidth > node.clientWidth + 1) {
+      const ox = getComputedStyle(node).overflowX;
+      if (ox === "auto" || ox === "scroll") return true;
+    }
+  }
+  return false;
+}
 
 function isProvider(v: string | null | undefined): v is Provider {
   return v === "claude" || v === "agy" || v === "codex";
@@ -165,6 +180,7 @@ export default function App() {
   const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
   const [turns, setTurns] = useState<TurnRecord[]>([]);
+  const [sessionLinks, setSessionLinks] = useState<SessionLink[]>([]);
   const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
   const [running, setRunning] = useState(false);
   const [runStage, setRunStage] = useState("");
@@ -356,54 +372,100 @@ export default function App() {
     lastX: number;
     lastT: number;
     vx: number;
-    edge: boolean;
     open: boolean;
     panelW: number;
     locked: boolean;
     aborted: boolean;
   } | null>(null);
 
-  // Sync visualViewport height on mobile so input hugs the iOS keyboard with minimal gap
+  // While a sidebar drag is horizontal, ask the browser not to scroll the transcript under the finger. React touch
+  // listeners are passive, so this is a native listener; it classifies on its own because it runs before React's
+  // handler locks the drag. iOS ignores it once its own scroll has started, so it only helps on the first moves.
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = shellRef.current;
+    if (!el) return;
+    const onMove = (ev: TouchEvent) => {
+      const drag = swipeStartRef.current;
+      if (!drag || drag.aborted || ev.touches.length !== 1 || !ev.cancelable) return;
+      const dx = ev.touches[0].clientX - drag.startX;
+      const dy = ev.touches[0].clientY - drag.startY;
+      const towardTarget = drag.open ? dx < 0 : dx > 0;
+      if (drag.locked || (towardTarget && classifySwipe(dx, dy) === "horizontal")) ev.preventDefault();
+    };
+    el.addEventListener("touchmove", onMove, { passive: false });
+    return () => el.removeEventListener("touchmove", onMove);
+  }, []);
+
+  // Sync the shell to visualViewport on mobile so the composer hugs the iOS keyboard
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
     let rafId = 0;
     let lastKb = "";
     let lastVvh = "";
+    let lastTop = "";
+    // ?vvdebug=1 (remembered) shows live viewport numbers for diagnosing keyboard gaps on a real phone; ?vvdebug=0 hides
+    const debugParam = new URLSearchParams(window.location.search).get("vvdebug");
+    if (debugParam === "1") window.localStorage.setItem("bridge.vvdebug", "1");
+    if (debugParam === "0") window.localStorage.removeItem("bridge.vvdebug");
+    let debugEl: HTMLDivElement | null = null;
+    if (window.localStorage.getItem("bridge.vvdebug") === "1") {
+      debugEl = document.createElement("div");
+      debugEl.className = "vv-debug";
+      document.body.appendChild(debugEl);
+    }
+    const setTop = (next: string) => {
+      if (next === lastTop) return;
+      if (next) document.documentElement.style.setProperty("--app-vv-top", next);
+      else document.documentElement.style.removeProperty("--app-vv-top");
+      lastTop = next;
+    };
+    let baseline = 0;
+    let baselineWidth = 0;
+    const clearMobileVars = () => {
+      setTop("");
+      if (lastKb !== "") {
+        delete document.documentElement.dataset.kbOpen;
+        lastKb = "";
+      }
+      if (lastVvh !== "") {
+        document.documentElement.style.removeProperty("--app-vvh");
+        lastVvh = "";
+      }
+    };
     const applyViewport = () => {
       rafId = 0;
+      if (debugEl) {
+        debugEl.textContent = `inner ${window.innerWidth}x${window.innerHeight} vv ${Math.round(vv.width)}x${Math.round(vv.height)} top ${Math.round(vv.offsetTop)} left ${Math.round(vv.offsetLeft)} scale ${vv.scale.toFixed(2)} scroll ${Math.round(window.scrollX)},${Math.round(window.scrollY)} sw ${document.documentElement.scrollWidth} base ${Math.round(baseline)} kb ${lastKb || 0}`;
+      }
       if (window.innerWidth > 768) {
-        if (lastKb !== "") {
-          delete document.documentElement.dataset.kbOpen;
-          lastKb = "";
-        }
-        if (lastVvh !== "") {
-          document.documentElement.style.removeProperty("--app-vvh");
-          lastVvh = "";
-        }
+        clearMobileVars();
         return;
       }
-      const kbOpen = window.innerHeight - vv.height > 100;
-      if (kbOpen) {
-        if (lastKb !== "1") {
-          document.documentElement.dataset.kbOpen = "1";
-          lastKb = "1";
-        }
-        const nextVvh = `${Math.round(vv.height)}px`;
-        if (lastVvh !== nextVvh) {
-          document.documentElement.style.setProperty("--app-vvh", nextVvh);
-          lastVvh = nextVvh;
-        }
-      } else {
-        if (lastKb !== "") {
-          delete document.documentElement.dataset.kbOpen;
-          lastKb = "";
-        }
-        if (lastVvh !== "") {
-          document.documentElement.style.removeProperty("--app-vvh");
-          lastVvh = "";
-        }
+      // Keyboard-closed height is remembered per width (rotation resets it); pinch zoom is left alone.
+      if (Math.round(vv.width) !== baselineWidth) {
+        baselineWidth = Math.round(vv.width);
+        baseline = 0;
       }
+      if (vv.scale > 1.01) return;
+      baseline = Math.max(baseline, vv.height);
+      const state = computeViewportState({ vvHeight: vv.height, vvOffsetTop: vv.offsetTop, baselineHeight: baseline });
+      // The shell always matches the visible area, so the composer sits right above the keyboard in Safari tabs
+      // and in home-screen apps alike; data-kb-open only tightens paddings.
+      setTop(state.top > 0 ? `${state.top}px` : "");
+      const nextVvh = `${state.height}px`;
+      if (lastVvh !== nextVvh) {
+        document.documentElement.style.setProperty("--app-vvh", nextVvh);
+        lastVvh = nextVvh;
+      }
+      const nextKb = state.kbOpen ? "1" : "";
+      if (lastKb !== nextKb) {
+        if (nextKb) document.documentElement.dataset.kbOpen = "1";
+        else delete document.documentElement.dataset.kbOpen;
+        lastKb = nextKb;
+      }
+      if (debugEl) debugEl.textContent += ` -> h ${state.height} top ${state.top} kb ${state.kbOpen ? 1 : 0}`;
     };
     const syncViewport = () => {
       if (rafId) return;
@@ -415,6 +477,7 @@ export default function App() {
     window.addEventListener("resize", syncViewport);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      debugEl?.remove();
       vv.removeEventListener("resize", syncViewport);
       vv.removeEventListener("scroll", syncViewport);
       window.removeEventListener("resize", syncViewport);
@@ -575,6 +638,7 @@ export default function App() {
     setActiveProject(detail.project);
     setTurns(detail.turns);
     setHandoffs(detail.handoffs);
+    setSessionLinks(detail.links ?? []);
     const isRun = Boolean(detail.thread.running);
     setRunning(isRun);
     wasRunningRef.current = isRun;
@@ -801,6 +865,11 @@ export default function App() {
       setHandoffs((prev) => [...prev, data.handoff]);
     });
 
+    es.addEventListener("session_link", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { link: SessionLink };
+      setSessionLinks((prev) => (prev.some((l) => l.id === data.link.id) ? prev : [...prev, data.link]));
+    });
+
     es.addEventListener("thread_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { thread: ThreadRecord };
       setActiveThread((prev) =>
@@ -808,7 +877,7 @@ export default function App() {
       );
       setThreads((prev) =>
         sortThreads(
-          prev.map((t) => (t.id === data.thread.id ? { ...data.thread, running: t.running } : t))
+          prev.map((t) => (t.id === data.thread.id ? { ...data.thread, running: t.running, queued: t.queued } : t))
         )
       );
     });
@@ -1122,7 +1191,8 @@ export default function App() {
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
       void Notification.requestPermission().catch(() => {});
     }
-    if (concurrentRuns >= 5 && !opts?.steer && !opts?.interrupt) {
+    // While this session runs, a plain send goes into its server-side queue: no new concurrent run.
+    if (concurrentRuns >= 5 && !running && !opts?.steer && !opts?.interrupt) {
       setErrorBanner(
         t(
           "동시 실행 세션이 5개 상한에 도달했습니다. 16GB 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다.",
@@ -1147,11 +1217,36 @@ export default function App() {
       });
       return true;
     } catch (ex) {
-      if (!opts?.steer && !opts?.interrupt) {
-        setErrorBanner(ex instanceof Error ? ex.message : t("메시지 전송 실패", "Failed to send message"));
-      }
+      setErrorBanner(ex instanceof Error ? ex.message : t("메시지 전송 실패", "Failed to send message"));
       return false;
     }
+  };
+
+  const refreshThreadList = useCallback(() => {
+    void api
+      .listThreads()
+      .then((res) => setThreads(sortThreads(res.threads)))
+      .catch(() => {});
+  }, []);
+
+  const handleCancelQueued = async (queueId: string) => {
+    if (!activeThread) return;
+    try {
+      await api.cancelQueuedMessage(activeThread.id, queueId);
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : t("대기 취소 실패", "Failed to remove queued message"));
+    }
+    refreshThreadList();
+  };
+
+  const handleSendQueuedNow = async (queueId: string, mode?: "steer" | "interrupt") => {
+    if (!activeThread) return;
+    try {
+      await api.sendQueuedMessageNow(activeThread.id, queueId, mode);
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : t("대기 메시지 전송 실패", "Failed to send queued message"));
+    }
+    refreshThreadList();
   };
 
   const handleRewind = async (turnId: string) => {
@@ -1804,14 +1899,23 @@ export default function App() {
     }
     const touch = e.touches[0];
     const targetEl = e.target as HTMLElement | null;
-    if (sidebarCollapsed && targetEl?.closest("pre, table, code, input, textarea")) {
+    // Portaled overlays (image lightbox) live outside .app-shell in the DOM but still bubble React touch events here.
+    if (!(targetEl instanceof Node) || !e.currentTarget.contains(targetEl)) {
       swipeStartRef.current = null;
       return;
     }
-    const edge = touch.clientX <= 36;
-    if (sidebarCollapsed && !edge) {
-      swipeStartRef.current = null;
-      return;
+    if (sidebarCollapsed) {
+      const standalone =
+        window.matchMedia?.("(display-mode: standalone)").matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true;
+      if (
+        !canStartSidebarSwipe({ x: touch.clientX, viewportWidth: window.innerWidth, standalone }) ||
+        targetEl?.closest("input, textarea, select, [contenteditable='true'], .composer-wrap") ||
+        isInsideHorizontalScroller(targetEl, e.currentTarget)
+      ) {
+        swipeStartRef.current = null;
+        return;
+      }
     }
     const panelW = sidebarAsideRef.current?.offsetWidth || Math.min(window.innerWidth * 0.84, 316);
     const now = performance.now();
@@ -1821,7 +1925,6 @@ export default function App() {
       lastX: touch.clientX,
       lastT: now,
       vx: 0,
-      edge,
       open: !sidebarCollapsed,
       panelW,
       locked: false,
@@ -1836,16 +1939,9 @@ export default function App() {
     const dx = touch.clientX - drag.startX;
     const dy = touch.clientY - drag.startY;
     if (!drag.locked) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      if (Math.abs(dy) > Math.abs(dx) * 0.9) {
-        drag.aborted = true;
-        return;
-      }
-      if (!drag.open && dx <= 0) {
-        drag.aborted = true;
-        return;
-      }
-      if (drag.open && dx >= 0) {
+      const axis = classifySwipe(dx, dy);
+      if (axis === "pending") return;
+      if (axis === "vertical" || (!drag.open && dx <= 0) || (drag.open && dx >= 0)) {
         drag.aborted = true;
         return;
       }
@@ -1886,9 +1982,7 @@ export default function App() {
     const progress = drag.open
       ? Math.max(0, Math.min(1, 1 + dx / drag.panelW))
       : Math.max(0, Math.min(1, dx / drag.panelW));
-    const shouldOpen = drag.open
-      ? !(progress < 0.68 || drag.vx < -0.35)
-      : progress > 0.32 || drag.vx > 0.35;
+    const shouldOpen = sidebarOpenAfterSwipe({ wasOpen: drag.open, progress, vx: drag.vx });
 
     if (sidebarAsideRef.current) {
       delete sidebarAsideRef.current.dataset.dragging;
@@ -1904,6 +1998,7 @@ export default function App() {
 
   return (
     <div
+      ref={shellRef}
       className="app-shell"
       onTouchStart={handleShellTouchStart}
       onTouchMove={handleShellTouchMove}
@@ -2281,6 +2376,9 @@ export default function App() {
                     onPreviewFile={handlePreviewFile}
                     onPreviewUrl={handlePreviewUrl}
                     onPreviewArtifact={handlePreviewArtifact}
+                    sessionLinks={sessionLinks}
+                    threads={threads}
+                    onSelectThread={(id) => handleSelectThread(id)}
                   />
                   <Composer
                     thread={activeThread}
@@ -2295,6 +2393,9 @@ export default function App() {
                     onSend={handleSend}
                     prefillRequest={composerPrefill}
                     onAbort={handleAbort}
+                    queuedItems={threads.find((th) => th.id === activeThread.id)?.queued ?? EMPTY_QUEUE}
+                    onCancelQueued={(qid) => void handleCancelQueued(qid)}
+                    onSendQueuedNow={(qid, mode) => void handleSendQueuedNow(qid, mode)}
                     onResolvePermission={(reqId, optId) => void handleResolvePermission(reqId, optId)}
                     onSlashAction={handleSlashAction}
                     onSelectThread={(id) => handleSelectThread(id)}

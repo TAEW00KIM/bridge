@@ -12,6 +12,7 @@ import type {
   ProjectEnvReport,
   ProjectGroup,
   ProjectRecord,
+  SessionLink,
   ProjectWorkspaceDetails,
   Provider,
   ProviderInfo,
@@ -23,6 +24,8 @@ import type {
   TurnRecord,
   UploadedAttachment,
   UsageReport,
+  UsageLimitsReport,
+  CliVersionsReport,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -44,6 +47,11 @@ export const api = {
   health: () => req<HealthInfo>("/api/health"),
 
   getUsage: () => req<UsageReport>("/api/usage"),
+
+  getUsageLimits: (refresh = false) =>
+    req<UsageLimitsReport>(refresh ? "/api/usage/limits?refresh=1" : "/api/usage/limits"),
+
+  getCliVersions: () => req<CliVersionsReport>("/api/cli-versions"),
 
   listProviders: (refresh = false) =>
     req<{ providers: ProviderInfo[]; defaultProvider?: Provider }>(
@@ -200,6 +208,7 @@ export const api = {
       project: ProjectRecord;
       turns: TurnRecord[];
       handoffs: HandoffRecord[];
+      links?: SessionLink[];
     }>(`/api/threads/${id}`),
 
   updateThread: (
@@ -240,9 +249,21 @@ export const api = {
       interrupt?: boolean;
     }
   ) =>
-    req<{ accepted: boolean; steered?: boolean; interrupted?: boolean }>(`/api/threads/${threadId}/messages`, {
+    req<{ accepted: boolean; queued?: boolean; position?: number; queueId?: string; steered?: boolean; interrupted?: boolean }>(
+      `/api/threads/${threadId}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  cancelQueuedMessage: (threadId: string, queueId: string) =>
+    req<{ ok: boolean }>(`/api/threads/${threadId}/queue/${encodeURIComponent(queueId)}`, { method: "DELETE" }),
+
+  sendQueuedMessageNow: (threadId: string, queueId: string, mode?: "steer" | "interrupt") =>
+    req<{ ok: boolean }>(`/api/threads/${threadId}/queue/${encodeURIComponent(queueId)}/send`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ mode }),
     }),
 
   rewindThread: (threadId: string, turnId: string) =>

@@ -160,6 +160,8 @@ interface WarmClaudeWorker {
   lastBgNotification: { taskId?: string; summary?: string } | null;
   onBackgroundWakeup?: AdapterRunOptions["onBackgroundWakeup"];
   dead: boolean;
+  /** Binary generation at spawn; workers from an older generation are replaced once idle. */
+  generation: number;
 }
 
 const MAX_WARM_CLAUDE_WORKERS = 4;
@@ -167,6 +169,51 @@ const WORKER_IDLE_TTL_MS = 20 * 60_000;
 const BG_TASK_MAX_AGE_MS = DEFAULT_TURN_TIMEOUT_MS;
 const TERMINAL_BG_STATUSES = new Set(["completed", "failed", "stopped", "killed", "cancelled", "error"]);
 const warmWorkers = new Map<string, WarmClaudeWorker>();
+let claudeBinaryGeneration = 0;
+
+function isWorkerStale(worker: WarmClaudeWorker): boolean {
+  return worker.generation !== claudeBinaryGeneration;
+}
+
+function canRecycleWorker(worker: WarmClaudeWorker): boolean {
+  return (
+    !worker.busy &&
+    !worker.activeTurn &&
+    !worker.unsolicitedInFlight &&
+    pruneStaleBackgroundTasks(worker) === 0
+  );
+}
+
+/**
+ * Mark the installed claude binary as changed. Idle warm workers are disposed now (the next turn respawns with
+ * --resume on the new binary); busy workers or ones with background tasks are replaced when they go idle.
+ */
+export function markClaudeBinaryUpdated(): { recycled: number; deferred: number } {
+  claudeBinaryGeneration += 1;
+  let recycled = 0;
+  let deferred = 0;
+  for (const w of [...warmWorkers.values()]) {
+    if (w.dead || w.child.exitCode !== null) continue;
+    if (canRecycleWorker(w)) {
+      disposeWorker(w);
+      recycled += 1;
+    } else {
+      deferred += 1;
+    }
+  }
+  return { recycled, deferred };
+}
+
+export function getClaudeWorkerGenerationSummary(): { generation: number; total: number; stale: number } {
+  let total = 0;
+  let stale = 0;
+  for (const w of warmWorkers.values()) {
+    if (w.dead || w.child.exitCode !== null) continue;
+    total += 1;
+    if (isWorkerStale(w)) stale += 1;
+  }
+  return { generation: claudeBinaryGeneration, total, stale };
+}
 
 function pruneStaleBackgroundTasks(worker: WarmClaudeWorker): number {
   const cutoff = Date.now() - BG_TASK_MAX_AGE_MS;
@@ -221,6 +268,8 @@ function buildConfigKey(opts: AdapterRunOptions): string {
     opts.claudePermMode || "auto",
     opts.extraDirs ?? [],
     opts.projectInstructions ?? "",
+    // The bridge MCP server's env carries the calling thread id, so a worker never serves another thread.
+    opts.threadId ?? "",
   ]);
 }
 
@@ -259,6 +308,11 @@ function scheduleWorkerIdle(worker: WarmClaudeWorker) {
   }
   if (pruneStaleBackgroundTasks(worker) > 0 || worker.unsolicitedInFlight) {
     // Keep warm worker alive while background commands/subagents are still running
+    return;
+  }
+  if (isWorkerStale(worker) && !worker.busy && !worker.activeTurn) {
+    // Binary was updated while this worker was busy: replace it now that it is idle.
+    disposeWorker(worker);
     return;
   }
   worker.idleTimer = setTimeout(() => {
@@ -720,15 +774,25 @@ function attachTurnHandler(
   };
 }
 
-function ensureBridgeMcpConfig(): string | null {
+const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Writes the bridge MCP config for a Claude worker. With a thread id the config is per thread and its env carries
+ * BRIDGE_THREAD_ID, so bridge tools know which session called them (parent link on spawn, close permission).
+ */
+export function ensureBridgeMcpConfig(threadId?: string | null): string | null {
   const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
   if (!fs.existsSync(mcpEntry)) return null;
   const dataDir = process.env.BRIDGE_DATA_DIR
     ? path.resolve(process.env.BRIDGE_DATA_DIR)
     : path.resolve(process.cwd(), ".data");
-  const cfgPath = path.join(dataDir, "bridge-mcp.json");
+  const callerId = threadId && THREAD_ID_RE.test(threadId) ? threadId.toLowerCase() : null;
+  const cfgPath = callerId
+    ? path.join(dataDir, "mcp", `bridge-mcp-${callerId}.json`)
+    : path.join(dataDir, "bridge-mcp.json");
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   const mcpEnv: Record<string, string> = { BRIDGE_PORT: String(process.env.PORT || 4173) };
+  if (callerId) mcpEnv.BRIDGE_THREAD_ID = callerId;
   if (process.env.ELECTRON_RUN_AS_NODE === "1") {
     mcpEnv.ELECTRON_RUN_AS_NODE = "1";
   }
@@ -826,7 +890,7 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
   } else {
     args.push("--permission-mode", opts.claudePermMode || "auto");
     args.push("--permission-prompt-tool", "stdio");
-    const bridgeMcpCfg = ensureBridgeMcpConfig();
+    const bridgeMcpCfg = ensureBridgeMcpConfig(opts.threadId);
     if (bridgeMcpCfg) {
       args.push("--mcp-config", bridgeMcpCfg);
     }
@@ -874,6 +938,7 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
     lastBgNotification: null,
     onBackgroundWakeup: opts.onBackgroundWakeup,
     dead: false,
+    generation: claudeBinaryGeneration,
   };
   warmWorkers.set(initialKey, worker);
 
@@ -1128,6 +1193,10 @@ export async function runClaudeAdapter(opts: AdapterRunOptions): Promise<Adapter
       worker.child.killed)
   ) {
     if (worker.dead) warmWorkers.delete(worker.key);
+    worker = undefined;
+  }
+  if (worker && isWorkerStale(worker) && canRecycleWorker(worker)) {
+    disposeWorker(worker);
     worker = undefined;
   }
 

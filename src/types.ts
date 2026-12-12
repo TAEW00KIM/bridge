@@ -47,6 +47,20 @@ export interface ThreadRecord {
   running?: boolean;
   waitingApproval?: boolean;
   subagents?: SubagentSummary[];
+  /** Messages waiting for this session's current turn to end (server-side queue). */
+  queued?: QueuedMessage[];
+}
+
+export interface QueuedMessage {
+  id: string;
+  threadId: string;
+  prompt: string;
+  target: "primary" | "verifier";
+  attachments: string[];
+  autoVerify: boolean | null;
+  source: "user" | "session";
+  sourceThreadId: string | null;
+  createdAt: string;
 }
 
 export interface SubagentSummary {
@@ -90,6 +104,22 @@ export interface TurnRecord {
   usage_json: string | null;
   status: TurnStatus;
   round: number;
+  created_at: string;
+  /** User turns sent by another Bridge session (bridge MCP) or an automatic child report. */
+  source_thread_id?: string | null;
+  source_kind?: "session" | "child_report" | null;
+}
+
+/** A spawn/send/close this session made toward another session (shown as a line in its transcript). */
+export interface SessionLink {
+  id: string;
+  thread_id: string;
+  turn_id: string | null;
+  action: "spawn" | "send" | "close";
+  target_thread_id: string;
+  target_title: string;
+  queued: number;
+  position: number | null;
   created_at: string;
 }
 
@@ -197,6 +227,44 @@ export interface UploadedAttachment {
   isImage: boolean;
 }
 
+export interface LimitWindow {
+  remainingPct: number;
+  resetsAt: string | null;
+}
+
+export interface ProviderLimits {
+  status: "ok" | "login_required" | "unavailable";
+  fiveHour: LimitWindow | null;
+  weekly: LimitWindow | null;
+  error?: string;
+  fetchedAt: string;
+}
+
+export interface UsageLimitsReport {
+  claude: ProviderLimits;
+  agy: ProviderLimits;
+}
+
+export interface CliVersionEvent {
+  tool: "claude" | "agy";
+  from: string | null;
+  to: string;
+  at: string;
+  workers?: string;
+}
+
+export interface CliVersionsReport {
+  state: {
+    claude: { version: string | null; checkedAt: string | null };
+    agy: { version: string | null; checkedAt: string | null };
+    lastCheckAt: string | null;
+    lastError: string | null;
+    events: CliVersionEvent[];
+  };
+  claudeWorkers?: { generation: number; total: number; stale: number };
+  agyAutoCompact?: string | null;
+}
+
 export interface UsageReport {
   agyQuota: Array<{ group: string; metric: string; remaining: string; resetAt: string }>;
   server: { rssMB: number; activeRuns: number };
@@ -235,7 +303,10 @@ export interface ThreadContextReport {
 export interface IdleCompactSettings {
   enabled: boolean;
   idleMinutes: number;
+  /** Claude idle-compaction minimum context (default 200k). */
   minTokens: number;
+  /** AGY idle-compaction minimum context (default 524288, 512k). */
+  agyMinTokens: number;
 }
 
 export interface ProjectWorkspaceDetails {

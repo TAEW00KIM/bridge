@@ -319,12 +319,18 @@ function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): bool
   return false;
 }
 
-function getBridgeAcpMcpServers(): Array<Record<string, unknown>> {
+const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** BRIDGE_THREAD_ID tells the bridge MCP server which session called it (see claude.ts ensureBridgeMcpConfig). */
+export function getBridgeAcpMcpServers(threadId?: string | null): Array<Record<string, unknown>> {
   const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
   if (!fs.existsSync(mcpEntry)) return [];
   const envList: Array<{ name: string; value: string }> = [
     { name: "BRIDGE_PORT", value: String(process.env.PORT || 4173) },
   ];
+  if (threadId && THREAD_ID_RE.test(threadId)) {
+    envList.push({ name: "BRIDGE_THREAD_ID", value: threadId.toLowerCase() });
+  }
   if (process.env.ELECTRON_RUN_AS_NODE === "1") {
     envList.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
   }
@@ -347,8 +353,46 @@ interface SessionTurnSubscriber {
   onElicitationRequest: (params: Record<string, unknown>) => Promise<Record<string, string | string[]> | null>;
 }
 
+// Passed to the ACP daemon for parity with the CLI, but `agy acp` 1.5.29 ignores it (verified 2026-12-12: no compaction at
+// 137k context with 100000 or 10%, while `agy -p` honored the same value). Bridge enforces the threshold itself after
+// each turn (see compact-policy.ts) by sending `/compact` over ACP.
+export const AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+export const DEFAULT_AGY_AUTO_COMPACT = "524288";
+
+/**
+ * Validate an AGY auto-compaction threshold in the forms AGY_CLI_AUTO_COMPACT_OVERRIDE accepts:
+ * a token count (524288), K/M shorthand (512K, 0.5M), or a percentage (50%). Returns the canonical string or null.
+ */
+export function normalizeAgyAutoCompactValue(input: unknown): string | null {
+  if (typeof input === "number" && Number.isFinite(input)) input = String(Math.round(input));
+  if (typeof input !== "string") return null;
+  const raw = input.trim().toUpperCase().replace(/[,_\s]/g, "");
+  if (!raw) return null;
+  const pct = raw.match(/^(\d+(?:\.\d+)?)%$/);
+  if (pct) {
+    const v = Number(pct[1]);
+    return v >= 10 && v <= 100 ? `${pct[1]}%` : null;
+  }
+  const m = raw.match(/^(\d+(?:\.\d+)?)([KM]?)$/);
+  if (!m) return null;
+  const mult = m[2] === "M" ? 1_000_000 : m[2] === "K" ? 1_000 : 1;
+  const tokens = Number(m[1]) * mult;
+  if (!Number.isFinite(tokens) || tokens < 50_000 || tokens > 2_000_000) return null;
+  return m[2] ? `${m[1]}${m[2]}` : String(Math.round(tokens));
+}
+
+let agyAutoCompactOverride: string | null = DEFAULT_AGY_AUTO_COMPACT;
+
+export function buildAgyDaemonEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = { ...base };
+  if (agyAutoCompactOverride) env[AGY_AUTO_COMPACT_ENV] = agyAutoCompactOverride;
+  return env;
+}
+
 export class AgyAcpDaemon {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  private activeTurnCount = 0;
+  private recyclePending = false;
   private initPromise: Promise<void> | null = null;
   private nextId = 1;
   private pending = new Map<
@@ -370,9 +414,9 @@ export class AgyAcpDaemon {
     }
 
     const agyBin = path.join(os.homedir(), ".local/bin/agy");
-    const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+    const bin = process.env.AGY_BIN || (fs.existsSync(agyBin) ? agyBin : "agy");
     const child = spawn(bin, ["acp"], {
-      env: process.env,
+      env: buildAgyDaemonEnv(),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
@@ -524,7 +568,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.2.0" },
+        clientInfo: { name: "bridge", version: "0.3.0" },
       },
       20_000
     )
@@ -581,7 +625,62 @@ export class AgyAcpDaemon {
     }
   }
 
+  /** True when no turn, RPC, or prompt is in flight, so the ACP process can be replaced safely. */
+  isIdle(): boolean {
+    return (
+      this.activeTurnCount === 0 &&
+      this.pending.size === 0 &&
+      this.inflightPromptBySid.size === 0 &&
+      this.subscribers.size === 0
+    );
+  }
+
+  isProcessRunning(): boolean {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  /**
+   * Restart the ACP process on the next turn (new binary or env). Idle: stop it now. Busy: stop it after the last
+   * running turn finishes. Running turns are never interrupted.
+   */
+  requestRecycle(): "recycled" | "deferred" | "not_running" {
+    if (!this.isProcessRunning()) {
+      this.recyclePending = false;
+      return "not_running";
+    }
+    if (!this.isIdle()) {
+      this.recyclePending = true;
+      return "deferred";
+    }
+    this.recycleNow();
+    return "recycled";
+  }
+
+  protected recycleNow() {
+    this.recyclePending = false;
+    const child = this.child;
+    this.child = null;
+    this.initPromise = null;
+    this.knownSessions.clear();
+    this.sessionModels.clear();
+    this.sessionModes.clear();
+    this.inflightPromptBySid.clear();
+    if (child && child.exitCode === null && !child.killed) killProcessGroup(child);
+  }
+
   async runTurn(opts: AdapterRunOptions): Promise<AdapterRunResult> {
+    this.activeTurnCount += 1;
+    try {
+      return await this.runTurnInner(opts);
+    } finally {
+      this.activeTurnCount -= 1;
+      if (this.recyclePending && this.isIdle()) {
+        this.recycleNow();
+      }
+    }
+  }
+
+  protected async runTurnInner(opts: AdapterRunOptions): Promise<AdapterRunResult> {
     const startedAt = Date.now();
     if (opts.signal?.aborted) {
       return {
@@ -598,7 +697,7 @@ export class AgyAcpDaemon {
 
     let sessionId = opts.sessionId ?? null;
     const isReadOnly = opts.role === "verifier" || Boolean(opts.readOnly);
-    const mcpServers = isReadOnly ? [] : getBridgeAcpMcpServers();
+    const mcpServers = isReadOnly ? [] : getBridgeAcpMcpServers(opts.threadId);
 
     if (sessionId && !this.knownSessions.has(sessionId)) {
       try {
@@ -1159,6 +1258,24 @@ const agyDaemon = new AgyAcpDaemon();
 
 export function warmupAgyDaemon(): void {
   agyDaemon.warmup();
+}
+
+/** Apply a new auto-compaction threshold (null = leave AGY default). Restarts the idle ACP process to pick it up. */
+export function setAgyAutoCompactOverride(value: string | null): { value: string | null; recycle: string } {
+  const next = value === null ? null : normalizeAgyAutoCompactValue(value);
+  if (value !== null && !next) throw new Error(`잘못된 AGY 압축 기준: ${value}`);
+  if (next === agyAutoCompactOverride) return { value: next, recycle: "unchanged" };
+  agyAutoCompactOverride = next;
+  return { value: next, recycle: agyDaemon.requestRecycle() };
+}
+
+export function getAgyAutoCompactOverride(): string | null {
+  return agyAutoCompactOverride;
+}
+
+/** The agy binary changed on disk: replace the ACP process once no turn is running. */
+export function recycleAgyDaemon(): "recycled" | "deferred" | "not_running" {
+  return agyDaemon.requestRecycle();
 }
 
 export function canSteerAgySession(sessionId: string | null | undefined): boolean {

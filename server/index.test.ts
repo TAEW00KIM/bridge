@@ -980,6 +980,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     assert.equal(defSettings.enabled, true);
     assert.equal(defSettings.idleMinutes, 54);
     assert.equal(defSettings.minTokens, 200_000);
+    assert.equal((defSettings as { agyMinTokens?: number }).agyMinTokens, 524_288);
 
     const patchRes = await app.request("/api/settings/idle-compact", {
       method: "PATCH",

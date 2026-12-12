@@ -5,6 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { decideSessionClose, type ProjectLink, type ThreadLink } from "./session-permissions.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +39,25 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+/** Records a spawn/send/close in the calling session's transcript. Best effort: never fails the tool call. */
+async function recordSessionLink(link: {
+  action: "spawn" | "send" | "close";
+  targetThreadId: string;
+  targetTitle?: string;
+  queued?: boolean;
+  position?: number | null;
+}) {
+  if (!CALLER_THREAD_ID) return;
+  try {
+    await bridgeApi(`/api/threads/${CALLER_THREAD_ID}/session-links`, "POST", {
+      ...link,
+      position: link.position ?? undefined,
+    });
+  } catch {
+    // the transcript line is cosmetic
+  }
+}
+
 async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: unknown): Promise<T> {
   const res = await fetch(`${BASE_URL}${endpoint}`, {
     method,
@@ -52,6 +72,11 @@ async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: u
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The Bridge session that launched this MCP server (set per thread by the adapters). Null when unknown. */
+const CALLER_THREAD_ID = UUID_RE.test(process.env.BRIDGE_THREAD_ID || "")
+  ? String(process.env.BRIDGE_THREAD_ID).toLowerCase()
+  : null;
 
 function assertValidThreadId(raw: unknown): string {
   const id = String(raw || "").trim();
@@ -97,7 +122,7 @@ const BRIDGE_TOOLS = [
         effort: { type: "string", enum: ["low", "medium", "high", "max"], description: "추론 강도" },
         auto_verify: { type: "boolean", description: "페어 자동 검증 여부" },
         use_worktree: { type: "boolean", description: "독립 git worktree 브랜치 격리 여부" },
-        parentThreadId: { type: "string", description: "상위 부모 세션 ID (생략 시 현재 실행 중인 세션 자동 연결)" },
+        parentThreadId: { type: "string", description: "상위 부모 세션 ID (생략 시 이 도구를 부른 세션이 부모가 됩니다)" },
       },
       required: ["project", "prompt"],
     },
@@ -116,7 +141,8 @@ const BRIDGE_TOOLS = [
   },
   {
     name: "bridge_send_to_session",
-    description: "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다.",
+    description:
+      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중이면 대기열에 넣고(queued: true, position) 지금 턴이 끝나면 순서대로 보냅니다.",
     inputSchema: {
       type: "object",
       properties: {
@@ -129,7 +155,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_close_session",
     description:
-      "완료되었거나 더 이상 필요 없는 Bridge 세션을 닫습니다(기본은 아카이브로 사이드바에서 숨김, mode='delete' 지정 시 영구 삭제). 실행 중이면 먼저 안전하게 중단합니다.",
+      "완료되었거나 더 이상 필요 없는 Bridge 세션을 닫습니다(기본은 아카이브로 사이드바에서 숨김, mode='delete' 지정 시 영구 삭제). 실행 중이면 먼저 안전하게 중단합니다. 이 세션이 띄운 하위 세션(손자 포함)만 닫을 수 있고, Main 그룹 세션은 모든 세션을 닫을 수 있습니다.",
     inputSchema: {
       type: "object",
       properties: {
@@ -301,6 +327,8 @@ async function callTool(name: string, args: Record<string, unknown>) {
       typeof args.parentThreadId === "string" && args.parentThreadId.trim()
         ? args.parentThreadId.trim()
         : undefined;
+    // The caller is the natural parent: its completion reports go back to it. Guess only when the caller is unknown.
+    if (!parentThreadId && CALLER_THREAD_ID) parentThreadId = CALLER_THREAD_ID;
     if (!parentThreadId) {
       try {
         const [{ activeThreadIds = [] }, { threads: allThreads = [] }] = await Promise.all([
@@ -328,7 +356,9 @@ async function callTool(name: string, args: Record<string, unknown>) {
       }
     }
 
-    const { thread } = await bridgeApi<{ thread: { id: string; title: string; mode: string; auto_verify: number } }>(
+    const { thread } = await bridgeApi<{
+      thread: { id: string; title: string; mode: string; auto_verify: number; parent_thread_id?: string | null };
+    }>(
       "/api/threads",
       "POST",
       {
@@ -348,14 +378,20 @@ async function callTool(name: string, args: Record<string, unknown>) {
       prompt,
       target: "primary",
       autoVerify: thread.mode === "pair" && Boolean(thread.auto_verify),
+      sourceThreadId: CALLER_THREAD_ID ?? undefined,
     });
 
+    await recordSessionLink({ action: "spawn", targetThreadId: thread.id, targetTitle: thread.title });
     return {
       ok: true,
       threadId: thread.id,
       title: thread.title,
       project: target.name,
       status: "started",
+      parentThreadId: thread.parent_thread_id ?? null,
+      ...(thread.parent_thread_id
+        ? {}
+        : { warning: "부모 세션을 연결하지 못했습니다. 완료 보고가 오지 않습니다. parentThreadId를 지정해 다시 띄워 주세요." }),
     };
   }
 
@@ -388,11 +424,29 @@ async function callTool(name: string, args: Record<string, unknown>) {
     const safeId = assertValidThreadId(args.threadId);
     const prompt = String(args.prompt || "").trim();
     if (!prompt) throw new Error("threadId와 prompt가 필요합니다.");
-    await bridgeApi(`/api/threads/${safeId}/messages`, "POST", {
-      prompt,
-      target: "primary",
+    const res = await bridgeApi<{ queued?: boolean; position?: number; queueId?: string }>(
+      `/api/threads/${safeId}/messages`,
+      "POST",
+      { prompt, target: "primary", sourceThreadId: CALLER_THREAD_ID ?? undefined }
+    );
+    await recordSessionLink({
+      action: "send",
+      targetThreadId: safeId.toLowerCase(),
+      queued: Boolean(res.queued),
+      position: res.position ?? null,
     });
-    return { ok: true, threadId: String(args.threadId).trim(), status: "sent" };
+    if (res.queued) {
+      // The target was busy: the server holds the message and sends it when the current turn ends (FIFO).
+      return {
+        ok: true,
+        threadId: String(args.threadId).trim(),
+        status: "queued",
+        queued: true,
+        position: res.position ?? null,
+        queueId: res.queueId ?? null,
+      };
+    }
+    return { ok: true, threadId: String(args.threadId).trim(), status: "sent", queued: false };
   }
 
   if (name === "bridge_close_session") {
@@ -400,6 +454,18 @@ async function callTool(name: string, args: Record<string, unknown>) {
     const rawId = String(args.threadId).trim();
     const mode = args.mode === "delete" ? "delete" : "archive";
     const stopIfRunning = args.stopIfRunning !== false;
+
+    const [{ threads = [] }, { projects = [] }] = await Promise.all([
+      bridgeApi<{ threads?: ThreadLink[] }>("/api/threads"),
+      bridgeApi<{ projects?: ProjectLink[] }>("/api/projects"),
+    ]);
+    const decision = decideSessionClose({
+      callerThreadId: CALLER_THREAD_ID,
+      targetThreadId: safeId.toLowerCase(),
+      threads,
+      projects,
+    });
+    if (!decision.ok) throw new Error(decision.reason);
 
     const detail = await bridgeApi<{
       thread: { id: string; title: string; running?: boolean; archived?: number };
@@ -416,10 +482,12 @@ async function callTool(name: string, args: Record<string, unknown>) {
 
     if (mode === "delete") {
       await bridgeApi(`/api/threads/${safeId}`, "DELETE");
+      await recordSessionLink({ action: "close", targetThreadId: safeId.toLowerCase(), targetTitle: detail.thread.title });
       return { ok: true, threadId: rawId, title: detail.thread.title, action: "deleted", stoppedRunning };
     }
 
     await bridgeApi(`/api/threads/${safeId}`, "PATCH", { archived: true });
+    await recordSessionLink({ action: "close", targetThreadId: safeId.toLowerCase(), targetTitle: detail.thread.title });
     return { ok: true, threadId: rawId, title: detail.thread.title, action: "archived", stoppedRunning };
   }
 

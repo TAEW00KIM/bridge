@@ -7,6 +7,7 @@ import { canSteerAgySession, isAgyInvalidArgumentError, runAgyAdapter } from "./
 import { runCodexAdapter } from "./adapters/codex.js";
 import { sendPushNotification } from "./notify.js";
 import { buildFallbackTitle, generateSmartSessionTitle } from "./title-gen.js";
+import { ParentReportQueue, type ChildReportStatus } from "./parent-report.js";
 import type {
   AdapterRunOptions,
   AdapterRunResult,
@@ -14,6 +15,7 @@ import type {
   PermissionRequestItem,
   Provider,
   RuntimeInitMeta,
+  SessionLinkRecord,
   StreamEvent,
   SubagentSummary,
   ThreadRecord,
@@ -73,6 +75,9 @@ export function extractSubagentsFromTools(tools: ToolEventItem[], turnRunning: b
 
 type Listener = (event: StreamEvent) => void;
 
+/** What started a run. "child_report" runs (parent reading a child report) never report upward. */
+export type RunOrigin = "user" | "child_report" | "background";
+
 export function detectVerdict(text: string): "pass" | "revise" {
   // 전체 텍스트에서 명시적 VERDICT 줄을 모두 찾아 마지막 판정을 채택
   const explicit = [...text.matchAll(/\bVERDICT\s*:\s*(PASS|REVISE)\b/gi)];
@@ -117,7 +122,105 @@ export class Orchestrator {
     }
   >();
 
-  constructor(private db: BridgeDB) {}
+  private runLastTurn = new Map<AbortSignal, TurnRecord>();
+  private runOrigins = new Map<AbortController, RunOrigin>();
+  private extraBusyCheck: ((threadId: string) => boolean) | null = null;
+  readonly parentReports: ParentReportQueue;
+
+  constructor(private db: BridgeDB) {
+    this.parentReports = new ParentReportQueue({
+      isBusy: (tid) => this.activeControllers.has(tid) || Boolean(this.extraBusyCheck?.(tid)),
+      canReceive: (tid) => {
+        const t = this.db.getThread(tid);
+        return Boolean(t && !t.archived);
+      },
+      send: async (tid, prompt, batch) => {
+        if (this.activeControllers.has(tid)) throw new Error("부모 세션이 실행 중입니다.");
+        // sendUserMessage registers the run synchronously; do not await the whole run here.
+        const run = this.sendUserMessage(tid, prompt, {
+          target: "primary",
+          autoVerify: false,
+          origin: "child_report",
+          sourceThreadId: batch?.[0]?.childThreadId ?? null,
+        });
+        run.catch((err) => {
+          console.warn(`[parent-report] parent run failed (${tid}): ${err instanceof Error ? err.message : String(err)}`);
+        });
+      },
+      log: (msg) => console.warn(msg),
+    });
+  }
+
+  private runFinishedListeners = new Set<(threadId: string, lastTurn: TurnRecord | null, aborted: boolean) => void>();
+
+  /** Called once per finished run (after the thread is idle), with the run's last primary turn. */
+  addRunFinishedListener(fn: (threadId: string, lastTurn: TurnRecord | null, aborted: boolean) => void): () => void {
+    this.runFinishedListeners.add(fn);
+    return () => {
+      this.runFinishedListeners.delete(fn);
+    };
+  }
+
+  /** Extra busy signal for threads doing work outside Orchestrator runs (e.g. manual compaction). */
+  setExtraBusyCheck(fn: ((threadId: string) => boolean) | null) {
+    this.extraBusyCheck = fn;
+  }
+
+  flushParentReports(threadId: string) {
+    void this.parentReports.flush(threadId);
+  }
+
+  private isReportOriginRun(threadId: string): boolean {
+    const ctrl = this.activeControllers.get(threadId);
+    return Boolean(ctrl && this.runOrigins.get(ctrl) === "child_report");
+  }
+
+  private reportToParent(threadId: string, status: ChildReportStatus, key: string, text: string) {
+    const thread = this.db.getThread(threadId);
+    const parentId = thread?.parent_thread_id;
+    if (!thread || !parentId || parentId === thread.id) return;
+    this.parentReports.enqueue({
+      key,
+      parentThreadId: parentId,
+      childThreadId: thread.id,
+      childTitle: thread.title,
+      status,
+      text,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Called once when a run's controller is released. Delivers this thread's queued child reports (it may be a parent)
+   * and reports this run's outcome upward. Runs started by a child report never report upward (loop guard).
+   */
+  private onRunFinished(threadId: string, ctrl: AbortController, lastTurn?: TurnRecord | null) {
+    const origin = this.runOrigins.get(ctrl) ?? "user";
+    this.runOrigins.delete(ctrl);
+    const turn = lastTurn ?? this.runLastTurn.get(ctrl.signal) ?? null;
+    this.runLastTurn.delete(ctrl.signal);
+    // Listeners first: a post-turn compaction marks the thread busy synchronously, so queued child reports wait for it.
+    for (const fn of this.runFinishedListeners) {
+      try {
+        fn(threadId, turn, ctrl.signal.aborted);
+      } catch (err) {
+        console.warn(`[orchestrator] run-finished listener error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (ctrl.signal.aborted) {
+      // Aborted runs are usually followed right away by an interrupting message, reset, or close: let that go first.
+      // flush() re-checks busy/archived, so a report waits for that run's end instead of taking the slot.
+      const timer = setTimeout(() => void this.parentReports.flush(threadId), 300);
+      timer.unref?.();
+    } else {
+      void this.parentReports.flush(threadId);
+    }
+    if (origin === "child_report" || !turn) return;
+    const status: ChildReportStatus | null =
+      turn.status === "done" ? "done" : turn.status === "error" ? "failed" : null;
+    if (!status) return;
+    this.reportToParent(threadId, status, `${turn.id}:${status}`, turn.response || "");
+  }
 
   cleanupThread(threadId: string): void {
     this.pendingForks.delete(`${threadId}:primary`);
@@ -136,6 +239,18 @@ export class Orchestrator {
 
   getRuntimeMetas(projectId: string): Partial<Record<Provider, RuntimeInitMeta>> | undefined {
     return this.runtimeMetas.get(projectId);
+  }
+
+  /** The primary turn currently streaming for a thread, if any. */
+  getLiveTurnId(threadId: string): string | null {
+    for (const [turnId, entry] of this.liveTurnStates.entries()) {
+      if (entry.threadId === threadId) return turnId;
+    }
+    return null;
+  }
+
+  emitSessionLink(link: SessionLinkRecord) {
+    this.emit(link.thread_id, { type: "session_link", threadId: link.thread_id, link });
   }
 
   getActiveThreadIds(): string[] {
@@ -401,6 +516,14 @@ export class Orchestrator {
         timer.unref?.();
         const notifyTimer = setTimeout(() => {
           if (!this.pendingPermissions.has(id)) return;
+          if (!this.isReportOriginRun(thread.id)) {
+            this.reportToParent(
+              thread.id,
+              "waiting",
+              `${turnId}:waiting`,
+              [item.title, item.detail].filter(Boolean).join("\n")
+            );
+          }
           sendPushNotification({
             dedupeKey: `perm:${thread.id}`,
             title: isQuestion
@@ -426,6 +549,7 @@ export class Orchestrator {
 
       const controller = new AbortController();
       this.activeControllers.set(threadId, controller);
+      this.runOrigins.set(controller, "background");
 
       let resolveRun!: () => void;
       const runPromise = new Promise<void>((r) => {
@@ -516,6 +640,7 @@ export class Orchestrator {
         },
         onPermissionRequest,
         onComplete: (result) => {
+          let finishedTurn: TurnRecord | null = null;
           try {
             this.clearThreadPermissions(thread.id);
             this.liveTurnStates.delete(turn.id);
@@ -537,6 +662,7 @@ export class Orchestrator {
                 usage_json: JSON.stringify(result.usage),
                 status: finalStatus,
               }) ?? turn;
+            finishedTurn = finalTurn;
 
             this.emit(thread.id, { type: "turn_done", threadId: thread.id, turn: finalTurn });
             this.emit(thread.id, { type: "run_state", threadId: thread.id, running: false });
@@ -566,6 +692,9 @@ export class Orchestrator {
             this.liveTurnStates.delete(turn.id);
             if (this.activeControllers.get(thread.id) === controller) {
               this.activeControllers.delete(thread.id);
+            }
+            if (this.runOrigins.has(controller)) {
+              this.onRunFinished(thread.id, controller, finishedTurn);
             }
             resolveRun();
           }
@@ -882,6 +1011,9 @@ export class Orchestrator {
       }) ?? turn;
 
     this.emit(thread.id, { type: "turn_done", threadId: thread.id, turn: finalTurn });
+    if (role === "primary" || !this.runLastTurn.has(signal)) {
+      this.runLastTurn.set(signal, finalTurn);
+    }
     const elapsedMs = result.usage?.duration_ms ?? 0;
     if (finalStatus === "error") {
       sendPushNotification({
@@ -954,9 +1086,13 @@ export class Orchestrator {
       attachments?: string[];
       steer?: boolean;
       interrupt?: boolean;
+      origin?: RunOrigin;
+      /** The Bridge session that sent this message (bridge MCP spawn/send, or the reporting child). */
+      sourceThreadId?: string | null;
     }
   ): Promise<void> {
     const targetRole = opts?.target ?? "primary";
+    const origin: RunOrigin = opts?.origin ?? "user";
     if (opts?.interrupt && this.activeControllers.has(threadId)) {
       await this.abortAndWait(threadId);
     }
@@ -970,7 +1106,7 @@ export class Orchestrator {
     if (!project) throw new Error("프로젝트를 찾을 수 없습니다.");
 
     // 첫 사용자 메시지면 임시 제목을 넣고 백그라운드에서 AI로 간결한 세션 제목 자동 생성
-    if (thread.title.startsWith("새 ")) {
+    if (thread.title.startsWith("새 ") && origin !== "child_report") {
       const fallbackTitle = buildFallbackTitle(prompt);
       if (fallbackTitle) {
         const renamed = this.db.updateThread(threadId, { title: fallbackTitle });
@@ -1006,6 +1142,7 @@ export class Orchestrator {
       };
     });
 
+    const sourceKind = origin === "child_report" ? "child_report" : opts?.sourceThreadId ? "session" : null;
     const userTurn = this.db.createTurn({
       thread_id: threadId,
       role: "user",
@@ -1015,6 +1152,8 @@ export class Orchestrator {
       response: prompt,
       status: "done",
       round: 0,
+      source_thread_id: sourceKind ? (opts?.sourceThreadId ?? null) : null,
+      source_kind: sourceKind,
     });
     if (attachmentEvents.length > 0) {
       const serialized = JSON.stringify(attachmentEvents);
@@ -1026,6 +1165,7 @@ export class Orchestrator {
 
     const ctrl = new AbortController();
     this.activeControllers.set(threadId, ctrl);
+    this.runOrigins.set(ctrl, origin);
     const autoVerify =
       thread.mode === "pair" && targetRole === "primary" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
     const verifyRecipient: "agent" | "user" = thread.verify_recipient === "user" ? "user" : "agent";
@@ -1147,6 +1287,11 @@ export class Orchestrator {
       if (this.activeControllers.get(threadId) === ctrl) {
         this.activeControllers.delete(threadId);
         this.emit(threadId, { type: "run_state", threadId, running: false });
+        this.onRunFinished(threadId, ctrl);
+      } else {
+        // Superseded by a steer/interrupt run; that run reports instead.
+        this.runOrigins.delete(ctrl);
+        this.runLastTurn.delete(ctrl.signal);
       }
     }
     })();
@@ -1171,6 +1316,7 @@ export class Orchestrator {
 
     const ctrl = new AbortController();
     this.activeControllers.set(threadId, ctrl);
+    this.runOrigins.set(ctrl, "user");
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: target });
 
     const effectiveCwd = thread.worktree_path || project.cwd;
@@ -1227,6 +1373,10 @@ export class Orchestrator {
       if (this.activeControllers.get(threadId) === ctrl) {
         this.activeControllers.delete(threadId);
         this.emit(threadId, { type: "run_state", threadId, running: false });
+        this.onRunFinished(threadId, ctrl);
+      } else {
+        this.runOrigins.delete(ctrl);
+        this.runLastTurn.delete(ctrl.signal);
       }
     }
   }
@@ -1246,6 +1396,7 @@ export class Orchestrator {
 
     const ctrl = new AbortController();
     this.activeControllers.set(threadId, ctrl);
+    this.runOrigins.set(ctrl, "user");
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: turn.role });
     try {
       await this.executeAgentTurn({
@@ -1260,6 +1411,10 @@ export class Orchestrator {
       if (this.activeControllers.get(threadId) === ctrl) {
         this.activeControllers.delete(threadId);
         this.emit(threadId, { type: "run_state", threadId, running: false });
+        this.onRunFinished(threadId, ctrl);
+      } else {
+        this.runOrigins.delete(ctrl);
+        this.runLastTurn.delete(ctrl.signal);
       }
     }
   }

@@ -24,8 +24,36 @@ import {
 import { createThreadWorktree, getGitSnapshot, listProjectFiles, removeThreadWorktree } from "./git.js";
 import { Orchestrator } from "./orchestrator.js";
 import { detectInstalledProvidersSync, getProvidersCatalog } from "./providers.js";
-import { getClaudeBackgroundTaskSummary, runClaudeAdapter } from "./adapters/claude.js";
-import { warmupAgyDaemon } from "./adapters/agy.js";
+import {
+  getClaudeBackgroundTaskSummary,
+  getClaudeWorkerGenerationSummary,
+  markClaudeBinaryUpdated,
+  runClaudeAdapter,
+} from "./adapters/claude.js";
+import { shouldCompactAgyAfterTurn } from "./compact-policy.js";
+import {
+  getAgyAutoCompactOverride,
+  normalizeAgyAutoCompactValue,
+  recycleAgyDaemon,
+  runAgyAdapter,
+  setAgyAutoCompactOverride,
+  warmupAgyDaemon,
+  isAgyInvalidArgumentError,
+} from "./adapters/agy.js";
+import {
+  parseCliVersionState,
+  resolveAgyBin,
+  resolveClaudeBin,
+  runCliUpdateCheck,
+  type CliVersionState,
+} from "./cli-updates.js";
+import {
+  UsageLimitsCache,
+  fetchAgyLimits,
+  fetchClaudeLimits,
+  readClaudeKeychainAccessToken,
+  runAgyUsageCommand,
+} from "./usage-limits.js";
 import { killAllTrackedChildren } from "./adapters/proc.js";
 import {
   getTailscaleHostInfo,
@@ -33,6 +61,7 @@ import {
   verifyTailscalePeer,
   type TailscaleHostInfo,
 } from "./tailscale.js";
+import { MessageQueue } from "./message-queue.js";
 import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
 import type {
@@ -126,7 +155,9 @@ export function findIdleCompactCandidate(opts: {
       }
     }
 
-    if (effectiveTokens < opts.settings.minTokens) continue;
+    // Per-provider minimum: AGY 512k (its own auto-compaction sits near there), Claude 200k (prompt-cache expiry)
+    const minTokens = thread.primary_provider === "agy" ? opts.settings.agyMinTokens : opts.settings.minTokens;
+    if (effectiveTokens < minTokens) continue;
     return {
       thread,
       latestTurnId: latest.id,
@@ -322,6 +353,11 @@ export function createApp(
   db.ensureDefaultProject(resolveDefaultWorkspaceCwd());
   const orchestrator = new Orchestrator(db);
   const terminals = new TerminalManager();
+  try {
+    setAgyAutoCompactOverride(db.getAgyCompactSettings(normalizeAgyAutoCompactValue).threshold);
+  } catch (err) {
+    console.warn(`[bridge-server] agy compact setting ignored: ${err instanceof Error ? err.message : String(err)}`);
+  }
   const MAX_REWIND_SNAPSHOTS = 10;
   const REWIND_TTL_MS = 15 * 60_000;
   const lastRewindByThread = new Map<
@@ -479,6 +515,77 @@ export function createApp(
         activeRuns: orchestrator.getActiveThreadIds().length,
       },
     });
+  });
+
+  const usageLimits = new UsageLimitsCache({
+    claude: () => fetchClaudeLimits({ readAccessToken: readClaudeKeychainAccessToken, fetchImpl: fetch }),
+    agy: () => fetchAgyLimits({ runUsage: () => runAgyUsageCommand(resolveAgyBin()) }),
+  });
+
+  // Remaining 5h / weekly plan usage for Claude and AGY (Gemini). Cached server-side; no tokens in the response.
+  app.get("/api/usage/limits", async (c) => {
+    const report = await usageLimits.get(c.req.query("refresh") === "1");
+    return c.json(report);
+  });
+
+  const CLI_VERSIONS_KEY = "cli_versions";
+  let cliCheckRunning: Promise<CliVersionState> | null = null;
+  const runCliCheck = (runClaudeUpdate: boolean): Promise<CliVersionState> => {
+    if (cliCheckRunning) return cliCheckRunning;
+    cliCheckRunning = runCliUpdateCheck({
+      exec: async (bin, args, timeoutMs) => {
+        const env = { ...process.env };
+        delete env.ANTHROPIC_API_KEY;
+        // stdin closed so `claude update` can never wait on a prompt
+        const p = execFileAsync(bin, args, { timeout: timeoutMs, env });
+        p.child.stdin?.end();
+        const { stdout, stderr } = await p;
+        return { stdout: String(stdout), stderr: String(stderr) };
+      },
+      claudeBin: resolveClaudeBin(),
+      agyBin: resolveAgyBin(),
+      runClaudeUpdate,
+      load: () => parseCliVersionState(db.getSetting(CLI_VERSIONS_KEY)),
+      save: (state) => db.setSetting(CLI_VERSIONS_KEY, JSON.stringify(state)),
+      onClaudeChanged: (from, to) => {
+        const r = markClaudeBinaryUpdated();
+        console.log(
+          `[bridge-server] claude ${from} -> ${to}: replaced ${r.recycled} idle warm worker(s), ${r.deferred} after their turn`
+        );
+        return `유휴 워커 ${r.recycled}개 교체, 실행 중 ${r.deferred}개는 턴 종료 후 교체`;
+      },
+      onAgyChanged: (from, to) => {
+        const r = recycleAgyDaemon();
+        console.log(`[bridge-server] agy ${from} -> ${to}: ACP daemon ${r}`);
+        return r === "recycled"
+          ? "ACP 데몬 재기동"
+          : r === "deferred"
+            ? "실행 중인 턴이 끝난 뒤 ACP 데몬 재기동"
+            : "다음 턴부터 새 버전";
+      },
+    })
+      .then((out) => {
+        if (out.changed.length > 0) orchestrator.emitGlobal({ type: "cli_versions_changed" });
+        return out.state;
+      })
+      .finally(() => {
+        cliCheckRunning = null;
+      });
+    return cliCheckRunning;
+  };
+
+  app.get("/api/cli-versions", (c) => {
+    return c.json({
+      state: parseCliVersionState(db.getSetting(CLI_VERSIONS_KEY)),
+      claudeWorkers: getClaudeWorkerGenerationSummary(),
+      agyAutoCompact: getAgyAutoCompactOverride(),
+    });
+  });
+
+  app.post("/api/cli-versions/check", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { update?: boolean };
+    const state = await runCliCheck(body.update !== false);
+    return c.json({ state, claudeWorkers: getClaudeWorkerGenerationSummary() });
   });
 
   app.get("/api/fs/list", (c) => {
@@ -929,11 +1036,13 @@ export function createApp(
 
   app.get("/api/threads", (c) => {
     const projectId = c.req.query("projectId");
+    const queues = messageQueue.byThread();
     const threads = db.listThreads(projectId || undefined).map((t) => {
       const running = orchestrator.isRunning(t.id);
       return {
         ...t,
         running,
+        queued: queues.get(t.id) ?? [],
         waitingApproval: orchestrator.hasPendingPermission(t.id),
         subagents: running ? orchestrator.getLiveSubagents(t.id) : [],
       };
@@ -1047,11 +1156,44 @@ export function createApp(
         running: orchestrator.isRunning(id),
         waitingApproval: orchestrator.hasPendingPermission(id),
         subagents: orchestrator.isRunning(id) ? orchestrator.getLiveSubagents(id) : [],
+        queued: messageQueue.list(id),
       },
       project,
       turns,
       handoffs,
+      links: db.listSessionLinks(id),
     });
+  });
+
+  // Called by the bridge MCP server after a spawn/send/close succeeded: :id is the calling session. The line is
+  // attached to the caller's streaming turn so its transcript shows "-> <session>" where the tool call happened.
+  app.post("/api/threads/:id/session-links", async (c) => {
+    const id = c.req.param("id");
+    const caller = db.getThread(id);
+    if (!caller) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      action?: string;
+      targetThreadId?: string;
+      targetTitle?: string;
+      queued?: boolean;
+      position?: number;
+    };
+    const action = body.action === "spawn" || body.action === "send" || body.action === "close" ? body.action : null;
+    const targetId = typeof body.targetThreadId === "string" ? body.targetThreadId.trim() : "";
+    if (!action || !targetId) return c.json({ error: "action과 targetThreadId가 필요합니다." }, 400);
+    const target = db.getThread(targetId);
+    const lastTurn = db.listTurns(id).filter((t) => t.role !== "user").pop();
+    const link = db.insertSessionLink({
+      thread_id: id,
+      turn_id: orchestrator.getLiveTurnId(id) ?? lastTurn?.id ?? null,
+      action,
+      target_thread_id: targetId,
+      target_title: (target?.title || (typeof body.targetTitle === "string" ? body.targetTitle : "") || "").slice(0, 200),
+      queued: body.queued ? 1 : 0,
+      position: typeof body.position === "number" && Number.isFinite(body.position) ? body.position : null,
+    });
+    orchestrator.emitSessionLink(link);
+    return c.json({ ok: true, link });
   });
 
   app.get("/api/threads/:id/context", (c) => {
@@ -1187,35 +1329,116 @@ export function createApp(
       attachments?: string[];
       steer?: boolean;
       interrupt?: boolean;
+      /** Set by the bridge MCP server: the session that sent this message. */
+      sourceThreadId?: string;
     };
     const prompt = body.prompt?.trim();
     if (!prompt) return c.json({ error: "메시지가 비어 있습니다." }, 400);
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     const targetRole = body.target ?? "primary";
+    const attachments = Array.isArray(body.attachments)
+      ? body.attachments.filter((x): x is string => typeof x === "string")
+      : undefined;
+    const sourceThreadId =
+      typeof body.sourceThreadId === "string" && body.sourceThreadId !== id && db.getThread(body.sourceThreadId)
+        ? body.sourceThreadId
+        : null;
     const wasRunning = orchestrator.isRunning(id);
     const willInterrupt = Boolean(wasRunning && body.interrupt);
     const canSteer = Boolean(!willInterrupt && body.steer && orchestrator.canSteer(id, targetRole));
-    if (wasRunning && !canSteer && !willInterrupt) {
-      return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
-    }
-    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     lastRewindByThread.delete(id);
+
+    // Busy (a turn that cannot take a steer, or a compaction): hold the message on the server and send it when the
+    // session goes idle. Replaces the old 409 and the single "after compaction" slot.
+    const compacting = compactingThreads.has(id);
+    if ((wasRunning && !canSteer && !willInterrupt) || (!wasRunning && compacting)) {
+      const queued = messageQueue.enqueue(id, {
+        prompt,
+        target: targetRole,
+        attachments,
+        autoVerify: typeof body.autoVerify === "boolean" ? body.autoVerify : null,
+        source: sourceThreadId ? "session" : "user",
+        sourceThreadId,
+      });
+      return c.json(
+        {
+          accepted: true,
+          queued: !queued.dispatched,
+          position: queued.dispatched ? 0 : queued.position,
+          queueId: queued.message.id,
+          steered: false,
+          interrupted: false,
+          afterCompact: compacting,
+        },
+        202
+      );
+    }
 
     void orchestrator
       .sendUserMessage(id, prompt, {
         target: targetRole,
         autoVerify: body.autoVerify,
         maxRounds: body.maxRounds,
-        attachments: Array.isArray(body.attachments)
-          ? body.attachments.filter((x): x is string => typeof x === "string")
-          : undefined,
+        attachments,
         steer: canSteer,
         interrupt: willInterrupt,
+        sourceThreadId,
       })
       .catch((err) => {
         console.error("[orchestrator] sendUserMessage error:", err);
       });
 
-    return c.json({ accepted: true, steered: wasRunning && canSteer, interrupted: willInterrupt }, 202);
+    return c.json(
+      { accepted: true, queued: false, steered: wasRunning && canSteer, interrupted: willInterrupt, afterCompact: false },
+      202
+    );
+  });
+
+  app.get("/api/threads/:id/queue", (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    return c.json({ queue: messageQueue.list(id), held: messageQueue.isHeld(id) });
+  });
+
+  app.delete("/api/threads/:id/queue/:qid", (c) => {
+    const ok = messageQueue.remove(c.req.param("id"), c.req.param("qid"));
+    if (!ok) return c.json({ error: "대기 메시지를 찾을 수 없습니다." }, 404);
+    return c.json({ ok: true });
+  });
+
+  // "Send now" for one queued message: steer into the running turn, interrupt it, or start a turn when idle.
+  app.post("/api/threads/:id/queue/:qid/send", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { mode?: "steer" | "interrupt" };
+    const msg = messageQueue.take(id, c.req.param("qid"));
+    if (!msg) return c.json({ error: "대기 메시지를 찾을 수 없습니다." }, 404);
+    const running = orchestrator.isRunning(id);
+    if (!running && compactingThreads.has(id)) {
+      messageQueue.restoreFront(msg);
+      return c.json({ error: "압축이 끝나면 대기 메시지가 순서대로 전송됩니다." }, 409);
+    }
+    const canSteer = running && body.mode !== "interrupt" && orchestrator.canSteer(id, msg.target);
+    messageQueue.clearHold(id);
+    const turnsBefore = db.listTurns(id).length;
+    void orchestrator
+      .sendUserMessage(id, msg.prompt, {
+        target: msg.target,
+        autoVerify: msg.autoVerify ?? undefined,
+        attachments: msg.attachments,
+        steer: canSteer,
+        interrupt: running && !canSteer,
+        sourceThreadId: msg.sourceThreadId,
+      })
+      .catch((err) => {
+        console.error("[orchestrator] queued send-now error:", err);
+        // Rejected before the message became a turn (e.g. the interrupted run did not stop in time): keep it queued.
+        const delivered = db
+          .listTurns(id)
+          .slice(turnsBefore)
+          .some((t) => t.role === "user" && t.prompt === msg.prompt);
+        if (!delivered && db.getThread(id)) messageQueue.restoreFront(msg);
+      });
+    return c.json({ ok: true, steered: canSteer, interrupted: running && !canSteer }, 202);
   });
 
   app.post("/api/threads/:id/rewind", async (c) => {
@@ -1322,7 +1545,10 @@ export function createApp(
   });
 
   app.post("/api/threads/:id/abort", (c) => {
-    const stopped = orchestrator.abort(c.req.param("id"));
+    const id = c.req.param("id");
+    const stopped = orchestrator.abort(id);
+    // A user stop keeps queued messages but skips the auto-send for this run's end.
+    if (stopped) messageQueue.noteUserAbort(id);
     return c.json({ stopped });
   });
 
@@ -1370,7 +1596,10 @@ export function createApp(
   });
 
   const compactingThreads = new Set<string>();
+  // A stuck /compact must not hold the session (and messages queued behind it) for the 180-minute turn timeout.
+  const COMPACT_TIMEOUT_MS = 10 * 60_000;
   const idleCompactAttempted = new Map<string, string>();
+  orchestrator.setExtraBusyCheck((tid) => compactingThreads.has(tid));
 
   async function performThreadCompact(
     id: string,
@@ -1378,6 +1607,7 @@ export function createApp(
       role?: "primary" | "verifier";
       focus?: string;
       autoIdle?: { idleMinutes: number; contextTokens: number };
+      autoThreshold?: { contextTokens: number; thresholdTokens: number };
     }
   ): Promise<{ ok: true; provider: Provider; message: string } | { ok: false; status: number; error: string }> {
     const thread = db.getThread(id);
@@ -1408,37 +1638,50 @@ export function createApp(
         n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 
       if (provider === "agy") {
-        try {
-          const agyBin = path.join(os.homedir(), ".local/bin/agy");
-          const bin = fs.existsSync(agyBin) ? agyBin : "agy";
-          const { stdout, stderr } = await execFileAsync(bin, ["conversations", "compact", "-y", sid], {
-            cwd: thread.worktree_path || project.cwd,
-            timeout: 30_000,
-          });
-          const rawMsg = (stdout || stderr || "").trim() || `AGY 대화를 압축했습니다 (${sid.slice(0, 8)}).`;
-          const msg = opts?.autoIdle
-            ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰)`
-            : rawMsg;
-          const compactTurn = db.createTurn({
-            thread_id: id,
-            role: "system",
-            provider: null,
-            model: null,
-            prompt: "/compact",
-            response: msg,
-            status: "done",
-            round: 0,
-          });
-          orchestrator.emitTurnCreated(id, compactTurn);
-          orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
-          return { ok: true, provider, message: msg };
-        } catch (err) {
+        // `/compact` over ACP is AGY's context compaction (summarizes history, frees the context window).
+        // `agy conversations compact` only deduplicates saved files on disk and does not shrink context.
+        // No focus text: for AGY `/compact <text>` means "compact, then answer <text>", unlike Claude's focus hint.
+        const res = await runAgyAdapter({
+          threadId: id,
+          cwd: thread.worktree_path || project.cwd,
+          prompt: "/compact",
+          model,
+          effort: role === "verifier" ? thread.verifier_effort : thread.primary_effort,
+          role,
+          sessionId: sid,
+          allowTests: Boolean(thread.allow_tests),
+          readOnly: role === "verifier",
+          signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
+        });
+        if (res.isError || res.aborted || isAgyInvalidArgumentError(res.response || "")) {
           return {
             ok: false,
             status: 500,
-            error: `AGY 압축 실패: ${err instanceof Error ? err.message : String(err)}`,
+            error: `AGY 압축 실패: ${(res.errorMessage || res.response || "중단되었거나 시간 초과").slice(0, 300)}`,
           };
         }
+        if (res.sessionId && res.sessionId !== sid) {
+          const updated = db.updateThread(id, role === "verifier" ? { verifier_sid: res.sessionId } : { primary_sid: res.sessionId });
+          if (updated) orchestrator.emitThreadUpdated(updated);
+        }
+        const msg = opts?.autoIdle
+          ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰)`
+          : opts?.autoThreshold
+            ? `문맥 기준 자동 압축 완료 (문맥 ${formatTokLabel(opts.autoThreshold.contextTokens)} 토큰, 기준 ${formatTokLabel(opts.autoThreshold.thresholdTokens)})`
+            : (res.response || "").trim() || `AGY 대화 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
+        const compactTurn = db.createTurn({
+          thread_id: id,
+          role: "system",
+          provider: null,
+          model: null,
+          prompt: "/compact",
+          response: msg.slice(0, 240),
+          status: "done",
+          round: 0,
+        });
+        orchestrator.emitTurnCreated(id, compactTurn);
+        orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+        return { ok: true, provider, message: msg };
       }
 
       if (provider === "claude") {
@@ -1454,6 +1697,7 @@ export function createApp(
         }
         const effort = role === "verifier" ? thread.verifier_effort : thread.primary_effort;
         const res = await runClaudeAdapter({
+          threadId: id,
           cwd: thread.worktree_path || project.cwd,
           prompt,
           model,
@@ -1465,9 +1709,14 @@ export function createApp(
           claudePermMode: thread.claude_perm_mode,
           extraDirs,
           projectInstructions: (project.instructions || "").trim() || undefined,
+          signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
         });
-        if (res.isError) {
-          return { ok: false, status: 500, error: res.errorMessage || "Claude 압축 실패" };
+        if (res.isError || res.aborted) {
+          return {
+            ok: false,
+            status: 500,
+            error: res.errorMessage || (res.aborted ? "Claude 압축이 중단되었거나 시간 초과되었습니다." : "Claude 압축 실패"),
+          };
         }
         const rawMsg = res.response?.trim() || `Claude 세션 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
         const msg = opts?.autoIdle
@@ -1495,8 +1744,74 @@ export function createApp(
       };
     } finally {
       compactingThreads.delete(id);
+      // Messages queued during the compaction go first; child reports are deferred behind them.
+      messageQueue.drain(id);
+      const flushTimer = setTimeout(() => orchestrator.flushParentReports(id), 300);
+      flushTimer.unref?.();
     }
   }
+
+  const compactPromises = new Map<string, Promise<unknown>>();
+  function startThreadCompact(id: string, opts: Parameters<typeof performThreadCompact>[1]) {
+    const p = performThreadCompact(id, opts);
+    compactPromises.set(id, p);
+    void p.finally(() => {
+      if (compactPromises.get(id) === p) compactPromises.delete(id);
+    });
+    return p;
+  }
+
+  // AGY ignores AGY_CLI_AUTO_COMPACT_OVERRIDE in `agy acp` mode, so Bridge enforces the threshold after each turn.
+  const thresholdCompactAttempted = new Set<string>();
+  orchestrator.addRunFinishedListener((threadId, turn, aborted) => {
+    if (aborted || !turn) return;
+    const decision = shouldCompactAgyAfterTurn(turn, db.getAgyCompactSettings(normalizeAgyAutoCompactValue).threshold);
+    if (!decision || thresholdCompactAttempted.has(turn.id)) return;
+    thresholdCompactAttempted.add(turn.id);
+    if (thresholdCompactAttempted.size > 500) {
+      const oldest = thresholdCompactAttempted.values().next().value;
+      if (oldest !== undefined) thresholdCompactAttempted.delete(oldest);
+    }
+    console.log(
+      `[bridge-server] agy threshold compact: thread=${threadId} context=${decision.contextTokens} threshold=${decision.thresholdTokens}`
+    );
+    void startThreadCompact(threadId, { role: "primary", autoThreshold: decision }).then((res) => {
+      if (!res.ok) console.warn(`[bridge-server] agy threshold compact failed (${threadId}): ${res.error}`);
+    });
+  });
+
+  const messageQueue = new MessageQueue({
+    store: {
+      insert: (row) => db.insertQueuedMessage(row),
+      list: (threadId) => db.listQueuedMessages(threadId),
+      remove: (qid) => db.deleteQueuedMessage(qid),
+      minSeq: () => db.minQueuedSeq(),
+    },
+    isBusy: (tid) => orchestrator.isRunning(tid) || compactingThreads.has(tid),
+    canReceive: (tid) => {
+      const t = db.getThread(tid);
+      return Boolean(t && !t.archived);
+    },
+    send: (tid, msg) => {
+      // sendUserMessage registers the run before its first await, so isRunning is true right after the call.
+      void orchestrator
+        .sendUserMessage(tid, msg.prompt, {
+          target: msg.target,
+          autoVerify: msg.autoVerify ?? undefined,
+          attachments: msg.attachments,
+          sourceThreadId: msg.sourceThreadId,
+        })
+        .catch((err) => {
+          console.error("[message-queue] queued run error:", err);
+        });
+      return orchestrator.isRunning(tid);
+    },
+    onChange: (tid) => orchestrator.emitGlobal({ type: "threads_changed", threadId: tid }),
+    log: (msg) => console.warn(msg),
+  });
+  // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the
+  // queue then drains when that compaction ends (performThreadCompact's finally).
+  orchestrator.addRunFinishedListener((threadId, _turn, aborted) => messageQueue.onRunFinished(threadId, aborted));
 
   app.get("/api/settings/idle-compact", (c) => {
     return c.json({ settings: db.getIdleCompactSettings() });
@@ -1508,8 +1823,29 @@ export function createApp(
       enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
       idleMinutes: typeof body.idleMinutes === "number" ? body.idleMinutes : undefined,
       minTokens: typeof body.minTokens === "number" ? body.minTokens : undefined,
+      agyMinTokens: typeof body.agyMinTokens === "number" ? body.agyMinTokens : undefined,
     });
     return c.json({ settings });
+  });
+
+  app.get("/api/settings/agy-compact", (c) => {
+    return c.json({
+      settings: db.getAgyCompactSettings(normalizeAgyAutoCompactValue),
+      active: getAgyAutoCompactOverride(),
+    });
+  });
+
+  // threshold: token count (524288), K/M shorthand (512K), percent (50%), or null for AGY's default
+  app.patch("/api/settings/agy-compact", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { threshold?: unknown };
+    if (!("threshold" in body)) return c.json({ error: "threshold가 필요합니다." }, 400);
+    const next = body.threshold === null ? null : normalizeAgyAutoCompactValue(body.threshold);
+    if (body.threshold !== null && !next) {
+      return c.json({ error: "토큰 수(524288), K/M 표기(512K), 비율(50%) 중 하나로 입력해 주세요." }, 400);
+    }
+    const settings = db.setAgyCompactSettings(next);
+    const applied = setAgyAutoCompactOverride(next);
+    return c.json({ settings, active: applied.value, daemon: applied.recycle });
   });
 
   app.post("/api/threads/:id/compact", async (c) => {
@@ -1518,7 +1854,7 @@ export function createApp(
       role?: "primary" | "verifier";
       focus?: string;
     };
-    const out = await performThreadCompact(id, {
+    const out = await startThreadCompact(id, {
       role: body.role === "verifier" ? "verifier" : "primary",
       focus: typeof body.focus === "string" ? body.focus : "",
     });
@@ -2346,7 +2682,7 @@ export function createApp(
       console.log(
         `[bridge-server] idle auto-compact: thread=${candidate.thread.id} (${candidate.thread.title}) idle=${candidate.idleMinutes}m tokens=${candidate.contextTokens}`
       );
-      void performThreadCompact(candidate.thread.id, {
+      void startThreadCompact(candidate.thread.id, {
         role: "primary",
         autoIdle: { idleMinutes: candidate.idleMinutes, contextTokens: candidate.contextTokens },
       })
@@ -2365,6 +2701,27 @@ export function createApp(
         });
     }, 60_000);
     idleCompactTimer.unref?.();
+
+    // CLI update tracker: claude -p never self-updates, so run `claude update` periodically and record agy's version.
+    // BRIDGE_CLI_UPDATE=0 disables; BRIDGE_CLI_UPDATE=record only records versions without updating.
+    const cliMode = (process.env.BRIDGE_CLI_UPDATE || "1").trim();
+    if (cliMode !== "0") {
+      const hours = Number(process.env.BRIDGE_CLI_UPDATE_HOURS);
+      const intervalMs = (Number.isFinite(hours) && hours >= 1 ? hours : 6) * 60 * 60_000;
+      const tick = () => {
+        void runCliCheck(cliMode !== "record")
+          .then((state) => {
+            if (state.lastError) console.warn(`[bridge-server] cli update check: ${state.lastError}`);
+          })
+          .catch((err) => {
+            console.warn(`[bridge-server] cli update check error: ${err instanceof Error ? err.message : String(err)}`);
+          });
+      };
+      const firstTimer = setTimeout(tick, 3 * 60_000);
+      firstTimer.unref?.();
+      const cliTimer = setInterval(tick, intervalMs);
+      cliTimer.unref?.();
+    }
   }
 
   const distDir = path.resolve(process.cwd(), "dist");

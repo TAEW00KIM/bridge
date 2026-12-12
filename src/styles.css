@@ -501,6 +501,17 @@ body.is-electron .topbar {
   font-weight: 700;
 }
 
+.thread-item-parent {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.thread-item-sub.queued {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 @keyframes pulse {
   0%,
   100% {
@@ -679,6 +690,120 @@ body.is-electron .topbar {
   color: var(--text-muted);
 }
 
+/* Plan usage (sidebar) */
+.usage-limits {
+  padding: 8px 10px 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.usage-refresh {
+  padding: 2px;
+}
+
+.usage-provider {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.usage-row {
+  display: grid;
+  grid-template-columns: 34px minmax(30px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-meter {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.usage-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--text-muted);
+}
+
+.usage-meter-fill.is-warn {
+  background: var(--warning);
+}
+
+.usage-meter-fill.is-danger {
+  background: var(--danger);
+}
+
+.usage-value {
+  text-align: right;
+  min-width: 30px;
+  color: var(--text-secondary);
+}
+
+.usage-value.is-warn {
+  color: var(--warning);
+}
+
+.usage-value.is-danger {
+  color: var(--danger);
+}
+
+.usage-value.is-muted {
+  color: var(--text-muted);
+}
+
+.usage-reset {
+  min-width: 70px;
+  text-align: right;
+  color: var(--text-muted);
+}
+
+.usage-cli {
+  margin-top: 5px;
+  line-height: 1.4;
+}
+
+.usage-cli-event {
+  color: var(--text-secondary);
+}
+
+.spin {
+  animation: bridge-spin 0.9s linear infinite;
+}
+
+@keyframes bridge-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vv-debug {
+  position: fixed;
+  left: 4px;
+  top: calc(4px + env(safe-area-inset-top));
+  z-index: 9999;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font: 10px/1.3 ui-monospace, Menlo, monospace;
+  pointer-events: none;
+}
+
 /* Main workspace */
 .main-area {
   flex: 1;
@@ -838,6 +963,161 @@ body.is-electron .topbar {
   line-height: 23px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* A message another Bridge session sent: outlined instead of filled, with the sender line on top */
+.user-bubble.from-session {
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  font-weight: 400;
+}
+
+.msg-source {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
+  margin: 0 0 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+
+/* Long session titles wrap inside the bubble instead of running past its edge on narrow screens */
+.msg-source-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.msg-source-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+
+.msg-source-status {
+  flex-shrink: 0;
+  margin-left: 4px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.msg-source-status.done {
+  color: var(--success);
+}
+
+.msg-source-status.failed {
+  color: var(--danger);
+}
+
+.msg-source-status.waiting {
+  color: var(--warning);
+}
+
+.msg-source:hover:not(:disabled) .msg-source-label {
+  text-decoration: underline;
+}
+
+.report-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.report-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.report-item-head:disabled {
+  cursor: default;
+}
+
+.report-item-head:hover:not(:disabled) .report-item-title {
+  text-decoration: underline;
+}
+
+.report-item-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.report-note {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.msg-source:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+}
+
+/* Lines for spawn/send/close this session made toward other sessions */
+.session-links {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin: 2px 0 10px;
+}
+
+.session-link-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 3px 0 3px 10px;
+  border: none;
+  border-left: 2px solid var(--accent);
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-link-line:hover:not(:disabled) .session-link-text {
+  text-decoration: underline;
+}
+
+.session-link-line:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+}
+
+.session-link-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.session-link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-link-queued {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 /* Assistant plain text on warm canvas */
@@ -3162,6 +3442,44 @@ body.is-electron .topbar {
   color: var(--danger);
 }
 
+/* Pasted or attached images: a real preview without the file name */
+.attach-item.is-image {
+  position: relative;
+  padding: 0;
+  max-width: none;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.attach-item.is-image .attach-thumb {
+  width: auto;
+  height: 88px;
+  max-width: 180px;
+  min-width: 48px;
+  border-radius: 0;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+
+.attach-item.is-image .attach-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(20, 19, 17, 0.62);
+  color: #fff;
+}
+
+.attach-item.is-image .attach-remove:hover {
+  background: rgba(20, 19, 17, 0.82);
+  color: #fff;
+}
+
 /* @ mention and / slash autocomplete popover */
 .autocomplete-pop {
   position: absolute;
@@ -3905,6 +4223,13 @@ body.is-electron .topbar {
   white-space: nowrap;
 }
 
+.queue-source {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  margin-right: 6px;
+}
+
 ::highlight(bridge-search) {
   background-color: rgba(217, 119, 87, 0.28);
   color: inherit;
@@ -3966,9 +4291,39 @@ body.is-electron .topbar {
     -webkit-tap-highlight-color: transparent;
   }
 
+  html {
+    overflow: hidden;
+    overscroll-behavior-x: none;
+  }
+
+  /* No document scrolling on mobile: nothing can pan the page sideways; scrolling happens inside the shell */
+  body {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    overscroll-behavior-x: none;
+  }
+
+  /* Pinned to the visual viewport: top follows iOS keyboard scroll, height follows the visible area */
   .app-shell {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: var(--app-vv-top, 0px);
+    width: 100%;
+    max-width: 100vw;
     height: var(--app-vvh, 100dvh);
-    position: relative;
+    overflow: hidden;
+  }
+
+  .main-area {
+    min-width: 0;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .usage-limits {
+    padding: 8px 14px 6px;
   }
 
   .mobile-backdrop {
@@ -4094,10 +4449,23 @@ body.is-electron .topbar {
     font-size: 16px;
   }
 
+  /* overflow-y: auto alone makes overflow-x auto too, so one nowrap line wider than the phone let the whole
+     transcript pan sideways. Children are clipped to the column; code blocks and tables keep their own scroll. */
   .messages-scroll {
     padding: 12px 14px 16px;
     gap: 14px;
+    overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
+  }
+
+  .messages-scroll > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .messages-scroll .clear-divider span {
+    white-space: normal;
+    text-align: center;
   }
 
   .assistant-head {
@@ -4193,6 +4561,11 @@ body.is-electron .topbar {
 
   html[data-kb-open="1"] .composer-box {
     padding: 6px 9px 5px;
+  }
+
+  .attach-item.is-image .attach-thumb {
+    height: 64px;
+    max-width: 128px;
   }
 
   .agent-band {
@@ -4999,15 +5372,14 @@ body.is-electron .topbar {
   color: var(--text-muted);
 }
 
+/* Sent-message images: shown at their own aspect ratio (no crop), as large as the bubble allows. The file is the
+   original upload; a click opens the full-size lightbox. */
 .user-attachments-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 8px;
   margin-bottom: 8px;
-}
-
-.user-attachments-grid.single {
-  display: flex;
 }
 
 .user-attach-img-btn {
@@ -5016,24 +5388,28 @@ body.is-electron .topbar {
   border-radius: 10px;
   overflow: hidden;
   background: var(--bg);
-  cursor: pointer;
+  cursor: zoom-in;
   display: block;
-  max-width: 280px;
-  transition: transform 0.14s ease, border-color 0.14s ease;
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color 0.14s ease;
 }
 
 .user-attach-img-btn:hover {
   border-color: var(--accent, #d97757);
-  transform: translateY(-1px);
 }
 
 .user-attach-img {
   display: block;
-  max-width: 280px;
-  max-height: 220px;
-  width: 100%;
+  width: auto;
   height: auto;
-  object-fit: cover;
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+}
+
+.user-attachments-grid.single .user-attach-img {
+  max-height: 480px;
 }
 
 .user-attachments-files {
@@ -5333,4 +5709,103 @@ body.is-electron .topbar {
 .question-other-input {
   margin-bottom: 0;
   font-size: 12.5px;
+}
+
+/* Full-size image viewer (rendered into document.body) */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  background: rgba(10, 10, 9, 0.82);
+  touch-action: pinch-zoom;
+  animation: lightbox-in 0.12s ease-out;
+}
+
+.lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lightbox-btn {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(20, 19, 17, 0.62);
+  color: #fff;
+  cursor: pointer;
+}
+
+.lightbox-btn:hover {
+  background: rgba(20, 19, 17, 0.85);
+}
+
+.lightbox-close {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+
+.lightbox-prev {
+  left: max(12px, env(safe-area-inset-left));
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.lightbox-next {
+  right: max(12px, env(safe-area-inset-right));
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.lightbox-count {
+  position: absolute;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: rgba(20, 19, 17, 0.62);
+  color: #fff;
+  font-size: 12.5px;
+}
+
+@keyframes lightbox-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 768px) {
+  .user-attach-img {
+    max-height: 300px;
+  }
+
+  .user-attachments-grid.single .user-attach-img {
+    max-height: 420px;
+  }
+
+  .lightbox {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
 }

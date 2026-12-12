@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { tr, useI18n, type Lang } from "../i18n";
+import { pickClipboardFiles } from "../utils/mobileUi";
+import { ImageLightbox } from "./ImageLightbox";
 import {
   applyAutoReplaceRevert,
   applyInlineAutoFormat,
@@ -26,6 +28,7 @@ import type {
   PermissionRequestItem,
   Provider,
   ProviderInfo,
+  QueuedMessage,
   ThreadMode,
   ThreadRecord,
   UploadedAttachment,
@@ -80,6 +83,10 @@ interface ComposerProps {
   ) => Promise<boolean> | void;
   prefillRequest?: { text: string; nonce: number } | null;
   onAbort: () => void;
+  /** Server-side queue for this session (shared by every device and by other sessions over MCP). */
+  queuedItems: QueuedMessage[];
+  onCancelQueued: (queueId: string) => void;
+  onSendQueuedNow: (queueId: string, mode?: "steer" | "interrupt") => void;
   onResolvePermission: (requestId: string, optionId: string | null) => void;
   onSlashAction: (action: SlashAction) => void;
   onSelectThread?: (threadId: string) => void;
@@ -493,6 +500,9 @@ export function Composer({
   onSend,
   prefillRequest,
   onAbort,
+  queuedItems,
+  onCancelQueued,
+  onSendQueuedNow,
   onResolvePermission,
   onSlashAction,
   onSelectThread,
@@ -506,7 +516,6 @@ export function Composer({
     if (saved === "steer" || saved === "queue" || saved === "interrupt") return saved;
     return "steer";
   });
-  const [queuedItems, setQueuedItems] = useState<Array<{ id: string; prompt: string; target: "primary" | "verifier"; attachments: string[] }>>([]);
   const [target, setTarget] = useState<"primary" | "verifier">("primary");
   const [openPop, setOpenPop] = useState<"model" | "verify" | null>(null);
   const [browseProvider, setBrowseProvider] = useState<Provider>(thread.primary_provider);
@@ -515,6 +524,7 @@ export function Composer({
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadErr, setUploadErr] = useState("");
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const globalDragDepthRef = useRef(0);
@@ -534,8 +544,6 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  const prevRunningRef = useRef(running);
-  const suppressNextAutoDispatchRef = useRef(false);
   const lastPrefillNonceRef = useRef<number | null>(null);
   const lastAutoReplaceRef = useRef<AutoReplaceRecord | null>(null);
 
@@ -566,10 +574,8 @@ export function Composer({
 
   // Load saved draft; auto-focus input on desktop, dismiss keyboard on mobile when switching threads
   useEffect(() => {
-    suppressNextAutoDispatchRef.current = false;
     const draft = loadDraft(thread.id);
     setText(draft);
-    setQueuedItems([]);
     setAttachments([]);
     setMentionQuery(null);
     if (textareaRef.current) {
@@ -605,22 +611,6 @@ export function Composer({
     });
     return () => cancelAnimationFrame(raf);
   }, [thread.id]);
-
-  // Auto-dispatch next queued follow-up prompt when turn completes normally (skip right after user abort)
-  useEffect(() => {
-    if (!prevRunningRef.current && running) {
-      suppressNextAutoDispatchRef.current = false;
-    } else if (prevRunningRef.current && !running) {
-      if (suppressNextAutoDispatchRef.current) {
-        suppressNextAutoDispatchRef.current = false;
-      } else if (queuedItems.length > 0) {
-        const [next, ...rest] = queuedItems;
-        setQueuedItems(rest);
-        onSend(next.prompt, next.target, next.attachments);
-      }
-    }
-    prevRunningRef.current = running;
-  }, [running, queuedItems, onSend]);
 
   useEffect(() => {
     setBrowseProvider(thread.primary_provider);
@@ -941,35 +931,16 @@ export function Composer({
 
   const extractClipboardFiles = (dt: DataTransfer | null): File[] => {
     if (!dt) return [];
-    const collected: File[] = [];
-    const seen = new Set<string>();
-    const pushFile = (f: File | null) => {
-      if (!f || f.size === 0) return;
-      const key = `${f.name}:${f.size}:${f.type}:${f.lastModified}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      collected.push(f);
-    };
-    if (dt.files && dt.files.length > 0) {
-      for (const f of Array.from(dt.files)) pushFile(f);
-    }
-    if (dt.items && dt.items.length > 0) {
+    const files = dt.files ? Array.from(dt.files) : [];
+    const itemFiles: File[] = [];
+    if (files.length === 0 && dt.items) {
       for (const item of Array.from(dt.items)) {
         if (item.kind !== "file") continue;
-        const t = (item.type || "").toLowerCase();
         const f = item.getAsFile();
-        if (!f) continue;
-        if (
-          t.startsWith("image/") ||
-          t === "" ||
-          t === "application/octet-stream" ||
-          /\.(png|jpe?g|webp|gif|heic|heif|tiff?|bmp|pdf)$/i.test(f.name || "")
-        ) {
-          pushFile(f);
-        }
+        if (f) itemFiles.push(f);
       }
     }
-    return collected;
+    return pickClipboardFiles(files, itemFiles);
   };
 
   const handleClipboardPasteEvent = useCallback(
@@ -1109,34 +1080,16 @@ export function Composer({
       setOpenPop(null);
       if (textareaRef.current) textareaRef.current.style.height = "26px";
 
-      if (effectiveMode === "interrupt") {
-        void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { interrupt: true })).then((ok) => {
-          if (ok === false) {
-            setQueuedItems((prev) => [
-              ...prev,
-              { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
-            ]);
-          }
-        });
-        return;
-      }
-
-      if (effectiveMode === "steer") {
-        void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { steer: true })).then((ok) => {
-          if (ok === false) {
-            setQueuedItems((prev) => [
-              ...prev,
-              { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
-            ]);
-          }
-        });
-        return;
-      }
-
-      setQueuedItems((prev) => [
-        ...prev,
-        { id: `${Date.now()}-${Math.random()}`, prompt: effectivePrompt, target: sendTarget, attachments: paths },
-      ]);
+      // The server decides: steer into the turn, interrupt it, or hold the message in the session's queue
+      // (queue mode, or a steer the provider cannot take). On failure the text comes back to the input.
+      const sentAttachments = attachments;
+      const flags =
+        effectiveMode === "interrupt" ? { interrupt: true } : effectiveMode === "steer" ? { steer: true } : undefined;
+      void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, flags)).then((ok) => {
+        if (ok !== false) return;
+        setText((cur) => (cur.trim() ? cur : effectivePrompt));
+        setAttachments((cur) => (cur.length > 0 ? cur : sentAttachments));
+      });
       return;
     }
 
@@ -1401,50 +1354,47 @@ export function Composer({
         )
       )}
 
-      {/* Follow-up Queue Strip (auto-dispatches when active turn finishes) */}
+      {/* Server-side queue: sent in order when the running turn ends */}
       {queuedItems.length > 0 && (
         <div className="queue-strip">
-          {queuedItems.map((qItem, idx) => (
-            <div key={qItem.id} className="queue-row">
-              <span className="queue-badge">{t(`대기 ${idx + 1}`, `Queued ${idx + 1}`)}</span>
-              <span className="queue-text">{qItem.prompt}</span>
-              {running && (
+          {queuedItems.map((qItem, idx) => {
+            const canSteer =
+              (thread.primary_provider === "claude" || thread.primary_provider === "agy") &&
+              qItem.target === "primary";
+            return (
+              <div key={qItem.id} className="queue-row">
+                <span className="queue-badge">{t(`대기 ${idx + 1}`, `Queued ${idx + 1}`)}</span>
+                <span
+                  className="queue-text"
+                  title={qItem.source === "session" ? t("다른 세션이 보낸 메시지", "Sent by another session") : undefined}
+                >
+                  {qItem.source === "session" && <span className="queue-source">{t("세션", "Session")}</span>}
+                  {qItem.prompt}
+                </span>
                 <button
                   type="button"
                   className="queue-send-now"
                   title={t("지금 바로 보내기", "Send now")}
-                  onClick={() => {
-                    const canSteer =
-                      (thread.primary_provider === "claude" || thread.primary_provider === "agy") &&
-                      qItem.target === "primary";
-                    setQueuedItems((prev) => prev.filter((x) => x.id !== qItem.id));
-                    void Promise.resolve(
-                      onSend(
-                        qItem.prompt,
-                        qItem.target,
-                        qItem.attachments,
-                        canSteer && busySendMode !== "interrupt" ? { steer: true } : { interrupt: true }
-                      )
-                    ).then((ok) => {
-                      if (ok === false) {
-                        setQueuedItems((prev) => [qItem, ...prev]);
-                      }
-                    });
-                  }}
+                  onClick={() =>
+                    onSendQueuedNow(
+                      qItem.id,
+                      running ? (canSteer && busySendMode !== "interrupt" ? "steer" : "interrupt") : undefined
+                    )
+                  }
                 >
-                  {t("바로 보내기", "Send now")}
+                  {running ? t("바로 보내기", "Send now") : t("보내기", "Send")}
                 </button>
-              )}
-              <button
-                type="button"
-                className="attach-remove"
-                title={t("대기 취소", "Remove from queue")}
-                onClick={() => setQueuedItems((prev) => prev.filter((x) => x.id !== qItem.id))}
-              >
-                <X size={11} />
-              </button>
-            </div>
-          ))}
+                <button
+                  type="button"
+                  className="attach-remove"
+                  title={t("대기 취소", "Remove from queue")}
+                  onClick={() => onCancelQueued(qItem.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -1874,16 +1824,34 @@ export function Composer({
           }}
         />
 
+        {previewIndex !== null && previewIndex >= 0 && (
+          <ImageLightbox
+            images={attachments.filter((a) => a.isImage)}
+            index={previewIndex}
+            onIndexChange={setPreviewIndex}
+            onClose={() => setPreviewIndex(null)}
+          />
+        )}
         {(attachments.length > 0 || uploadErr) && (
           <div className="attach-strip">
             {attachments.map((att) => (
-              <div key={att.filename} className="attach-item">
+              <div key={att.filename} className={`attach-item${att.isImage ? " is-image" : ""}`} title={att.name}>
                 {att.isImage ? (
-                  <img src={att.url} alt={att.name} className="attach-thumb" />
+                  <img
+                    src={att.url}
+                    alt={att.name}
+                    className="attach-thumb"
+                    decoding="async"
+                    onClick={() =>
+                      setPreviewIndex(attachments.filter((a) => a.isImage).findIndex((a) => a.filename === att.filename))
+                    }
+                  />
                 ) : (
-                  <Paperclip size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <>
+                    <Paperclip size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                    <span className="attach-name">{att.name}</span>
+                  </>
                 )}
-                <span className="attach-name">{att.name}</span>
                 <button
                   type="button"
                   className="attach-remove"
@@ -2019,10 +1987,7 @@ export function Composer({
                 <button
                   type="button"
                   className="stop-btn"
-                  onClick={() => {
-                    suppressNextAutoDispatchRef.current = true;
-                    onAbort();
-                  }}
+                  onClick={() => onAbort()}
                   title={t("실행 중단", "Stop run")}
                 >
                   <Square size={12} fill="currentColor" />

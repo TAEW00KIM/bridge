@@ -4,6 +4,7 @@ import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   Folder,
   FolderPlus,
   GitBranch,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { tr, useI18n, type Lang } from "../i18n";
+import { UsageLimits } from "./UsageLimits";
 import type {
   DirectoryListing,
   EffortLevel,
@@ -967,6 +969,11 @@ export function Sidebar({
                             dropTarget?.kind === "thread" && dropTarget.id === t.id ? dropTarget.pos : null;
                           const canDragThread = !q && editingId !== t.id && siblingList.length > 1;
                           const childThreads = childrenByParent.get(t.id) ?? [];
+                          // Child of a session in another project: no indentation possible here, so mark it.
+                          const remoteParent =
+                            !isChild && t.parent_thread_id
+                              ? threads.find((p) => p.id === t.parent_thread_id && p.project_id !== t.project_id)
+                              : undefined;
 
                           return (
                             <div
@@ -1034,6 +1041,14 @@ export function Sidebar({
                                 {(t.waitingApproval || t.running) && (
                                   <span className={t.waitingApproval ? "dot waiting" : "dot running"} />
                                 )}
+                                {remoteParent && (
+                                  <span
+                                    className="thread-item-parent"
+                                    title={trText(`상위 세션: ${remoteParent.title}`, `Parent session: ${remoteParent.title}`)}
+                                  >
+                                    <CornerDownRight size={11} />
+                                  </span>
+                                )}
                                 {editingId === t.id ? (
                                   <input
                                     className="rename-input"
@@ -1078,6 +1093,14 @@ export function Sidebar({
                                 >
                                   <Pin size={10} />
                                 </button>
+                                {(t.queued?.length ?? 0) > 0 && (
+                                  <span
+                                    className="thread-item-sub queued"
+                                    title={trText("턴이 끝나면 순서대로 보낼 메시지", "Messages sent in order when the turn ends")}
+                                  >
+                                    {trText(`대기 ${t.queued!.length}`, `${t.queued!.length} queued`)}
+                                  </span>
+                                )}
                                 {t.waitingApproval ? (
                                   <span className="thread-item-sub waiting">{trText("승인", "Approve")}</span>
                                 ) : (
@@ -1266,6 +1289,8 @@ export function Sidebar({
           </div>
         )}
       </div>
+
+      <UsageLimits />
 
       <div className="sidebar-footer">
         <span>

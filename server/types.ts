@@ -19,6 +19,20 @@ export interface ProjectRecord {
   created_at: string;
 }
 
+/** A message waiting for a busy session. source "session" means another Bridge session sent it (MCP). */
+export interface QueuedMessageRow {
+  id: string;
+  thread_id: string;
+  seq?: number;
+  prompt: string;
+  target: "primary" | "verifier";
+  attachments_json: string;
+  auto_verify: number | null;
+  source: "user" | "session";
+  source_thread_id: string | null;
+  created_at: string;
+}
+
 export interface ThreadRecord {
   id: string;
   project_id: string;
@@ -88,6 +102,23 @@ export interface TurnRecord {
   status: TurnStatus;
   round: number;
   created_at: string;
+  /** User turns sent by another Bridge session: the sender's thread id (for a child report, the first child). */
+  source_thread_id?: string | null;
+  /** "session" = sent over bridge MCP (spawn/send), "child_report" = automatic child completion report. */
+  source_kind?: "session" | "child_report" | null;
+}
+
+/** One bridge MCP action (spawn/send/close) taken by a session, shown as a line in that session's transcript. */
+export interface SessionLinkRecord {
+  id: string;
+  thread_id: string;
+  turn_id: string | null;
+  action: "spawn" | "send" | "close";
+  target_thread_id: string;
+  target_title: string;
+  queued: number;
+  position: number | null;
+  created_at: string;
 }
 
 export interface HandoffRecord {
@@ -116,7 +147,10 @@ export interface ScheduleRecord {
 export interface IdleCompactSettings {
   enabled: boolean;
   idleMinutes: number;
+  /** Claude idle-compaction minimum context (default 200k). */
   minTokens: number;
+  /** AGY idle-compaction minimum context (default 524288, 512k). */
+  agyMinTokens: number;
 }
 
 export interface RuntimeInitMeta {
@@ -175,7 +209,8 @@ export type StreamEvent =
   | { type: "turn_done"; threadId: string; turn: TurnRecord }
   | { type: "handoff"; threadId: string; handoff: HandoffRecord }
   | { type: "thread_updated"; thread: ThreadRecord }
-  | { type: "run_state"; threadId: string; running: boolean; round?: number; stage?: string };
+  | { type: "run_state"; threadId: string; running: boolean; round?: number; stage?: string }
+  | { type: "session_link"; threadId: string; link: SessionLinkRecord };
 
 export interface AsyncTurnSink {
   signal: AbortSignal;

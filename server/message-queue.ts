@@ -1,0 +1,200 @@
+// Per-session message queue, persisted in the DB (queued_messages).
+// A message sent to a busy session (by the user from any device, or by another session over MCP) waits here and the
+// server sends it when the session's turn ends, one message per turn, in arrival order. The server is the only
+// dispatcher, so the list survives session switches, reloads and devices, and two clients never both send.
+
+import crypto from "node:crypto";
+import type { QueuedMessageRow } from "./types.js";
+
+export interface QueuedMessage {
+  id: string;
+  threadId: string;
+  prompt: string;
+  target: "primary" | "verifier";
+  attachments: string[];
+  autoVerify: boolean | null;
+  source: "user" | "session";
+  sourceThreadId: string | null;
+  createdAt: string;
+}
+
+export interface EnqueueInput {
+  prompt: string;
+  target?: "primary" | "verifier";
+  attachments?: string[];
+  autoVerify?: boolean | null;
+  source?: "user" | "session";
+  sourceThreadId?: string | null;
+}
+
+export interface MessageQueueStore {
+  insert: (row: QueuedMessageRow) => QueuedMessageRow;
+  list: (threadId?: string) => QueuedMessageRow[];
+  remove: (id: string) => boolean;
+  minSeq: () => number;
+}
+
+export interface MessageQueueDeps {
+  store: MessageQueueStore;
+  /** True while the session runs a turn or is otherwise busy (compaction). */
+  isBusy: (threadId: string) => boolean;
+  /** Session exists and is not archived. */
+  canReceive: (threadId: string) => boolean;
+  /** Start a turn for the message. Returns true once the run is registered (synchronously), false if it could not start. */
+  send: (threadId: string, msg: QueuedMessage) => boolean;
+  onChange?: (threadId: string) => void;
+  log?: (msg: string) => void;
+  /** Wait after an aborted run so an interrupting message or close goes first. */
+  abortedDrainDelayMs?: number;
+}
+
+function fromRow(r: QueuedMessageRow): QueuedMessage {
+  let attachments: string[] = [];
+  try {
+    const parsed = JSON.parse(r.attachments_json || "[]");
+    if (Array.isArray(parsed)) attachments = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    attachments = [];
+  }
+  return {
+    id: r.id,
+    threadId: r.thread_id,
+    prompt: r.prompt,
+    target: r.target === "verifier" ? "verifier" : "primary",
+    attachments,
+    autoVerify: r.auto_verify === null || r.auto_verify === undefined ? null : Boolean(r.auto_verify),
+    source: r.source === "session" ? "session" : "user",
+    sourceThreadId: r.source_thread_id ?? null,
+    createdAt: r.created_at,
+  };
+}
+
+export class MessageQueue {
+  /** The user pressed stop: skip the auto-dispatch for that run's end (the list stays). */
+  private suppressed = new Set<string>();
+  /** Restored from the DB at startup: wait for the session's next turn end or an explicit send, never auto-send cold. */
+  private held = new Set<string>();
+
+  constructor(private deps: MessageQueueDeps) {
+    for (const r of deps.store.list()) this.held.add(r.thread_id);
+  }
+
+  list(threadId: string): QueuedMessage[] {
+    return this.deps.store.list(threadId).map(fromRow);
+  }
+
+  /** All queued messages grouped by thread (for the thread list). */
+  byThread(): Map<string, QueuedMessage[]> {
+    const out = new Map<string, QueuedMessage[]>();
+    for (const r of this.deps.store.list()) {
+      const m = fromRow(r);
+      const arr = out.get(m.threadId) ?? [];
+      arr.push(m);
+      out.set(m.threadId, arr);
+    }
+    return out;
+  }
+
+  isHeld(threadId: string): boolean {
+    return this.held.has(threadId);
+  }
+
+  /** Adds a message at the end. position is 1-based within the session's queue. */
+  enqueue(threadId: string, input: EnqueueInput): { message: QueuedMessage; position: number; dispatched: boolean } {
+    const row = this.deps.store.insert({
+      id: crypto.randomUUID(),
+      thread_id: threadId,
+      prompt: input.prompt,
+      target: input.target === "verifier" ? "verifier" : "primary",
+      attachments_json: JSON.stringify(input.attachments ?? []),
+      auto_verify: input.autoVerify === null || input.autoVerify === undefined ? null : input.autoVerify ? 1 : 0,
+      source: input.source === "session" ? "session" : "user",
+      source_thread_id: input.sourceThreadId ?? null,
+      created_at: new Date().toISOString(),
+    });
+    const message = fromRow(row);
+    // Someone is using the session again: restored messages are live too (they keep their place in front).
+    this.held.delete(threadId);
+    const position = this.list(threadId).findIndex((m) => m.id === message.id) + 1;
+    this.deps.onChange?.(threadId);
+    // The session may have gone idle between the caller's busy check and now.
+    const dispatched = this.drain(threadId) === message.id;
+    return { message, position, dispatched };
+  }
+
+  remove(threadId: string, id: string): boolean {
+    const found = this.list(threadId).some((m) => m.id === id);
+    if (!found) return false;
+    const ok = this.deps.store.remove(id);
+    if (ok) this.deps.onChange?.(threadId);
+    return ok;
+  }
+
+  /** Removes and returns a message (for "send now"). */
+  take(threadId: string, id: string): QueuedMessage | null {
+    const msg = this.list(threadId).find((m) => m.id === id) ?? null;
+    if (!msg || !this.deps.store.remove(id)) return null;
+    this.deps.onChange?.(threadId);
+    return msg;
+  }
+
+  /** Puts a message back at the front (a send that could not start). */
+  restoreFront(msg: QueuedMessage) {
+    this.deps.store.insert({
+      id: msg.id,
+      thread_id: msg.threadId,
+      seq: this.deps.store.minSeq() - 1,
+      prompt: msg.prompt,
+      target: msg.target,
+      attachments_json: JSON.stringify(msg.attachments),
+      auto_verify: msg.autoVerify === null ? null : msg.autoVerify ? 1 : 0,
+      source: msg.source,
+      source_thread_id: msg.sourceThreadId,
+      created_at: msg.createdAt,
+    });
+    this.deps.onChange?.(msg.threadId);
+  }
+
+  clearHold(threadId: string) {
+    this.held.delete(threadId);
+  }
+
+  /** Called from the user stop button path (/abort), not from interrupts or timeouts. */
+  noteUserAbort(threadId: string) {
+    this.suppressed.add(threadId);
+  }
+
+  /** Call once per finished run. Sends the next message unless the user just stopped the run. */
+  onRunFinished(threadId: string, aborted: boolean): void {
+    if (this.suppressed.delete(threadId)) return;
+    this.held.delete(threadId);
+    if (aborted) {
+      const timer = setTimeout(() => void this.drain(threadId), this.deps.abortedDrainDelayMs ?? 300);
+      timer.unref?.();
+      return;
+    }
+    this.drain(threadId);
+  }
+
+  /** Sends the first queued message if the session is idle. Returns the sent message id, or null. */
+  drain(threadId: string): string | null {
+    if (this.held.has(threadId)) return null;
+    if (!this.deps.canReceive(threadId) || this.deps.isBusy(threadId)) return null;
+    const [first] = this.list(threadId);
+    if (!first) return null;
+    if (!this.deps.store.remove(first.id)) return null;
+    let started = false;
+    try {
+      started = this.deps.send(threadId, first);
+    } catch (err) {
+      this.deps.log?.(`[message-queue] send failed (${threadId}): ${err instanceof Error ? err.message : String(err)}`);
+      started = false;
+    }
+    if (!started) {
+      this.restoreFront(first);
+      return null;
+    }
+    this.deps.onChange?.(threadId);
+    return first.id;
+  }
+}

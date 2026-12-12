@@ -13,11 +13,13 @@ import xml from "highlight.js/lib/languages/xml";
 import sql from "highlight.js/lib/languages/sql";
 import diff from "highlight.js/lib/languages/diff";
 import markdown from "highlight.js/lib/languages/markdown";
-import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw } from "lucide-react";
-import type { HandoffRecord, Provider, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
+import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw } from "lucide-react";
+import type { HandoffRecord, Provider, SessionLink, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
 import type { InlineArtifactPayload } from "./DocumentPreview";
 import { openFileContextMenu } from "./FileContextMenu";
+import { ImageLightbox } from "./ImageLightbox";
 import { tr, useI18n, type Lang } from "../i18n";
+import { parseChildReport, type ChildReportDisplayStatus, type ParsedChildReport } from "../utils/childReport";
 
 hljs.registerLanguage("ts", typescript);
 hljs.registerLanguage("tsx", typescript);
@@ -57,6 +59,146 @@ interface ThreadViewProps {
   onPreviewFile?: (filePath: string, lineHint?: string) => void;
   onPreviewUrl?: (url: string) => void;
   onPreviewArtifact?: (artifact: Omit<InlineArtifactPayload, "nonce">) => void;
+  sessionLinks?: SessionLink[];
+  threads?: ThreadRecord[];
+  onSelectThread?: (threadId: string) => void;
+}
+
+/** Cross-session messaging: links this session sent (per turn) and lookup/navigation for sender names. */
+const SessionNavContext = React.createContext<{
+  linksByTurn: Map<string, SessionLink[]>;
+  titleOf: (threadId: string) => string | null;
+  onSelectThread?: (threadId: string) => void;
+}>({ linksByTurn: new Map(), titleOf: () => null });
+
+function SessionLinkLines({ turnId }: { turnId: string }) {
+  const { t } = useI18n();
+  const { linksByTurn, titleOf, onSelectThread } = React.useContext(SessionNavContext);
+  const links = linksByTurn.get(turnId);
+  if (!links || links.length === 0) return null;
+  return (
+    <div className="session-links">
+      {links.map((link) => {
+        const name = titleOf(link.target_thread_id) ?? link.target_title ?? t("삭제된 세션", "Deleted session");
+        const exists = titleOf(link.target_thread_id) !== null;
+        const text =
+          link.action === "spawn"
+            ? t(`새 세션 ${name} 띄움`, `Started new session ${name}`)
+            : link.action === "close"
+              ? t(`${name} 닫음`, `Closed ${name}`)
+              : t(`${name}에 보냄`, `Sent to ${name}`);
+        const queuedText =
+          link.action === "send" && link.queued
+            ? t(
+                link.position ? `대기 ${link.position}번으로 들어감` : "대기로 들어감",
+                link.position ? `queued as #${link.position}` : "queued"
+              )
+            : "";
+        return (
+          <button
+            key={link.id}
+            type="button"
+            className={`session-link-line ${link.action}`}
+            disabled={!exists || !onSelectThread}
+            title={exists ? t("이 세션으로 이동", "Go to this session") : undefined}
+            onClick={() => onSelectThread?.(link.target_thread_id)}
+          >
+            <ArrowRight size={13} className="session-link-icon" />
+            <span className="session-link-text">{text}</span>
+            {queuedText && <span className="session-link-queued">{queuedText}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function useReportStatusLabel() {
+  const { t } = useI18n();
+  return (status: ChildReportDisplayStatus | null) =>
+    status === "done"
+      ? t("완료", "Done")
+      : status === "failed"
+        ? t("실패", "Failed")
+        : status === "waiting"
+          ? t("확인 대기", "Needs your input")
+          : "";
+}
+
+/** "Main - Claude에서 보냄" / "하위 세션 X 보고" line on a user turn that another session sent. */
+function MessageSourceLine({ turn, report }: { turn: TurnRecord; report: ParsedChildReport | null }) {
+  const { t } = useI18n();
+  const statusLabel = useReportStatusLabel();
+  const { titleOf, onSelectThread } = React.useContext(SessionNavContext);
+  if (!turn.source_kind) return null;
+  let targetId = turn.source_thread_id ?? null;
+  let label: string;
+  // One child: its status goes on this line. Several: each item in the body carries its own.
+  const status = report && report.items.length === 1 ? report.items[0].status : null;
+  if (turn.source_kind === "child_report") {
+    const children = (report?.items ?? []).map((item) => ({ title: item.title, id: item.threadId }));
+    targetId = targetId ?? children[0]?.id ?? null;
+    const first = (targetId && titleOf(targetId)) || children[0]?.title || t("하위 세션", "child session");
+    label =
+      children.length > 1
+        ? t(`하위 세션 ${first} 외 ${children.length - 1}건 보고`, `Report from ${first} and ${children.length - 1} more`)
+        : t(`하위 세션 ${first} 보고`, `Report from child session ${first}`);
+  } else {
+    const name = targetId ? titleOf(targetId) : null;
+    label = name ? t(`${name}에서 보냄`, `Sent from ${name}`) : t("다른 세션에서 보냄", "Sent from another session");
+  }
+  const canGo = Boolean(targetId && titleOf(targetId) !== null && onSelectThread);
+  return (
+    <button
+      type="button"
+      className="msg-source"
+      disabled={!canGo}
+      title={canGo ? t("보낸 세션으로 이동", "Go to the sending session") : undefined}
+      onClick={() => targetId && onSelectThread?.(targetId)}
+    >
+      <CornerDownRight size={12} className="msg-source-icon" />
+      <span className="msg-source-label">{label}</span>
+      {status && <span className={`msg-source-status ${status}`}>{statusLabel(status)}</span>}
+    </button>
+  );
+}
+
+/** Child report body: only what the child said, without the model-facing header lines. */
+function ChildReportBody({ report }: { report: ParsedChildReport }) {
+  const { t } = useI18n();
+  const statusLabel = useReportStatusLabel();
+  const { titleOf, onSelectThread } = React.useContext(SessionNavContext);
+  const multi = report.items.length > 1;
+  return (
+    <div className="report-body">
+      {report.items.map((item) => (
+        <div key={item.threadId} className="report-item">
+          {multi && (
+            <button
+              type="button"
+              className="report-item-head"
+              disabled={titleOf(item.threadId) === null || !onSelectThread}
+              onClick={() => onSelectThread?.(item.threadId)}
+            >
+              <span className="report-item-title">{titleOf(item.threadId) ?? item.title}</span>
+              {item.status && <span className={`msg-source-status ${item.status}`}>{statusLabel(item.status)}</span>}
+            </button>
+          )}
+          {item.body ? (
+            <div className="user-bubble-text">{item.body}</div>
+          ) : (
+            <div className="report-note">{t("응답 본문 없음", "No response text")}</div>
+          )}
+          {item.truncated && <div className="report-note">{t("(이하 생략)", "(truncated)")}</div>}
+        </div>
+      ))}
+      {report.omitted > 0 && (
+        <div className="report-note">
+          {t(`외 ${report.omitted}건은 길이 제한으로 생략됨`, `${report.omitted} more not shown (length limit)`)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 const PreviewLinkContext = React.createContext<{
@@ -738,6 +880,8 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
 
       <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} />
 
+      <SessionLinkLines turnId={turn.id} />
+
       <div className="md-body">
         {turn.response ? (
           <TurnStreamingContext.Provider value={isThisTurnRunning}>
@@ -881,21 +1025,43 @@ function UserMessageBubble({
   turn: TurnRecord;
   onOpenFile?: (filePath: string) => void;
 }) {
-  const { text, attachments } = useMemo(() => parseUserMessageContent(turn), [turn.prompt, turn.tool_events_json]);
+  const { text: rawText, attachments } = useMemo(
+    () => parseUserMessageContent(turn),
+    [turn.prompt, turn.tool_events_json]
+  );
+  // Child reports are written for the model (header, threadId, status lines); show only the parsed body.
+  const report = useMemo(
+    () => (turn.source_kind === "child_report" ? parseChildReport(turn.prompt) : null),
+    [turn.source_kind, turn.prompt]
+  );
+  const text =
+    turn.source_kind === "child_report" && !report && rawText.includes("\n\n")
+      ? rawText.slice(rawText.indexOf("\n\n") + 2)
+      : rawText;
   const images = attachments.filter((a) => a.isImage);
   const files = attachments.filter((a) => !a.isImage);
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
 
   return (
-    <div className="user-bubble">
+    <div className={`user-bubble${turn.source_kind ? " from-session" : ""}`}>
+      <MessageSourceLine turn={turn} report={report} />
+      {viewerIndex !== null && (
+        <ImageLightbox
+          images={images}
+          index={viewerIndex}
+          onIndexChange={setViewerIndex}
+          onClose={() => setViewerIndex(null)}
+        />
+      )}
       {images.length > 0 && (
         <div className={`user-attachments-grid ${images.length === 1 ? "single" : ""}`}>
-          {images.map((img) => (
+          {images.map((img, idx) => (
             <button
               key={img.path}
               type="button"
               className="user-attach-img-btn"
               title={img.name}
-              onClick={() => onOpenFile?.(img.path)}
+              onClick={() => setViewerIndex(idx)}
               onContextMenu={(e) =>
                 openFileContextMenu(e, {
                   absPath: img.path,
@@ -904,7 +1070,7 @@ function UserMessageBubble({
                 })
               }
             >
-              <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" />
+              <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" decoding="async" />
             </button>
           ))}
         </div>
@@ -932,7 +1098,7 @@ function UserMessageBubble({
           ))}
         </div>
       )}
-      {text && <div className="user-bubble-text">{text}</div>}
+      {report ? <ChildReportBody report={report} /> : text && <div className="user-bubble-text">{text}</div>}
     </div>
   );
 }
@@ -953,12 +1119,33 @@ export function ThreadView({
   onPreviewFile,
   onPreviewUrl,
   onPreviewArtifact,
+  sessionLinks,
+  threads,
+  onSelectThread,
 }: ThreadViewProps) {
   const { t } = useI18n();
   const linkCtx = useMemo(
     () => ({ projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
     [projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
   );
+  const sessionNav = useMemo(() => {
+    const titles = new Map((threads ?? []).map((th) => [th.id, th.title]));
+    const assistantIds = turns.filter((tr) => tr.role !== "user").map((tr) => tr.id);
+    const known = new Set(assistantIds);
+    const fallback = assistantIds[assistantIds.length - 1];
+    const linksByTurn = new Map<string, SessionLink[]>();
+    for (const link of sessionLinks ?? []) {
+      if (link.thread_id !== thread.id) continue;
+      // A link recorded with no turn shows under the latest reply; one whose turn was rewound away stays hidden
+      // (it comes back with the turn on rewind undo).
+      const key = link.turn_id ? (known.has(link.turn_id) ? link.turn_id : undefined) : fallback;
+      if (!key) continue;
+      const arr = linksByTurn.get(key) ?? [];
+      arr.push(link);
+      linksByTurn.set(key, arr);
+    }
+    return { linksByTurn, titleOf: (id: string) => titles.get(id) ?? null, onSelectThread };
+  }, [threads, turns, sessionLinks, thread.id, onSelectThread]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const touchDismissRef = useRef<{ y: number; dismissed: boolean } | null>(null);
@@ -1084,6 +1271,8 @@ export function ThreadView({
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // The transcript never scrolls sideways; undo any horizontal offset iOS applies (focus, selection, scrollIntoView).
+    if (el.scrollLeft !== 0) el.scrollLeft = 0;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = dist < 90;
     stickRef.current = nearBottom;
@@ -1117,6 +1306,7 @@ export function ThreadView({
 
     return (
       <PreviewLinkContext.Provider value={linkCtx}>
+      <SessionNavContext.Provider value={sessionNav}>
         <div className="split-grid" ref={rootRef}>
         <div className="split-pane">
           <div className="split-pane-header">
@@ -1194,7 +1384,8 @@ export function ThreadView({
           </div>
         </div>
       </div>
-      </PreviewLinkContext.Provider>
+            </SessionNavContext.Provider>
+    </PreviewLinkContext.Provider>
     );
   }
 
@@ -1260,24 +1451,29 @@ export function ThreadView({
     touchDismissRef.current = { y: e.touches[0].clientY, dismissed: false };
   };
 
+  // Scrolling keeps the keyboard open; a plain tap on the message area closes it.
   const handleMessagesTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const t = touchDismissRef.current;
     if (!t || t.dismissed || e.touches.length !== 1) return;
-    if (Math.abs(e.touches[0].clientY - t.y) > 24) {
-      t.dismissed = true;
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT")) {
-        activeEl.blur();
-      }
-    }
+    if (Math.abs(e.touches[0].clientY - t.y) > 10) t.dismissed = true;
   };
 
-  const handleMessagesTouchEnd = () => {
+  const handleMessagesTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const t = touchDismissRef.current;
     touchDismissRef.current = null;
+    if (!t || t.dismissed || e.type === "touchcancel") return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("a, button, input, textarea, select, summary, [role='button'], img")) return;
+    if (window.getSelection()?.toString()) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT")) {
+      activeEl.blur();
+    }
   };
 
   return (
     <PreviewLinkContext.Provider value={linkCtx}>
+      <SessionNavContext.Provider value={sessionNav}>
       <div className="messages-wrap" ref={rootRef}>
       <div
         key={thread.id}
@@ -1388,6 +1584,7 @@ export function ThreadView({
         <span>{t("최신으로", "Latest")}</span>
       </button>
       </div>
+          </SessionNavContext.Provider>
     </PreviewLinkContext.Provider>
   );
 }

@@ -10,7 +10,9 @@ import type {
   ProjectGroup,
   ProjectRecord,
   Provider,
+  QueuedMessageRow,
   ScheduleRecord,
+  SessionLinkRecord,
   ThreadMode,
   ThreadRecord,
   TurnRecord,
@@ -154,6 +156,36 @@ export class BridgeDB {
       CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_handoffs_thread ON handoffs(thread_id, created_at ASC);
+
+      -- Messages waiting for a busy session (sent by the user or by another session). Sent in seq order when the
+      -- session's turn ends. See server/message-queue.ts.
+      CREATE TABLE IF NOT EXISTS queued_messages (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        prompt TEXT NOT NULL,
+        target TEXT NOT NULL DEFAULT 'primary',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        auto_verify INTEGER,
+        source TEXT NOT NULL DEFAULT 'user',
+        source_thread_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_queued_messages_thread ON queued_messages(thread_id, seq ASC);
+
+      -- Bridge MCP actions a session took toward other sessions (spawn/send/close), for its own transcript.
+      CREATE TABLE IF NOT EXISTS session_links (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT,
+        action TEXT NOT NULL,
+        target_thread_id TEXT NOT NULL,
+        target_title TEXT NOT NULL DEFAULT '',
+        queued INTEGER NOT NULL DEFAULT 0,
+        position INTEGER,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(thread_id, created_at ASC);
     `);
 
     const addedGroupCol = this.ensureColumn("projects", "group_name", "TEXT NOT NULL DEFAULT '개발'");
@@ -170,6 +202,8 @@ export class BridgeDB {
     this.ensureColumn("threads", "parent_thread_id", "TEXT");
     this.ensureColumn("threads", "verify_recipient", "TEXT NOT NULL DEFAULT 'agent'");
     this.ensureColumn("turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("turns", "source_thread_id", "TEXT");
+    this.ensureColumn("turns", "source_kind", "TEXT");
 
     if (addedGroupCol) {
       const existingProjects = this.db.prepare("SELECT id, name, cwd FROM projects").all() as Array<{
@@ -486,6 +520,78 @@ export class BridgeDB {
     return next;
   }
 
+  insertSessionLink(input: Omit<SessionLinkRecord, "id" | "created_at">): SessionLinkRecord {
+    const rec: SessionLinkRecord = { ...input, id: crypto.randomUUID(), created_at: new Date().toISOString() };
+    this.db
+      .prepare(
+        "INSERT INTO session_links (id, thread_id, turn_id, action, target_thread_id, target_title, queued, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        rec.id,
+        rec.thread_id,
+        rec.turn_id,
+        rec.action,
+        rec.target_thread_id,
+        rec.target_title,
+        rec.queued,
+        rec.position,
+        rec.created_at
+      );
+    return rec;
+  }
+
+  listSessionLinks(threadId: string): SessionLinkRecord[] {
+    return this.db
+      .prepare("SELECT * FROM session_links WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC")
+      .all(threadId) as unknown as SessionLinkRecord[];
+  }
+
+  insertQueuedMessage(row: QueuedMessageRow): QueuedMessageRow {
+    const seq =
+      row.seq ??
+      Number(
+        (this.db.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM queued_messages").get() as { n: number } | undefined)
+          ?.n ?? 1
+      );
+    this.db
+      .prepare(
+        "INSERT INTO queued_messages (id, thread_id, seq, prompt, target, attachments_json, auto_verify, source, source_thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        row.id,
+        row.thread_id,
+        seq,
+        row.prompt,
+        row.target,
+        row.attachments_json,
+        row.auto_verify,
+        row.source,
+        row.source_thread_id,
+        row.created_at
+      );
+    return { ...row, seq };
+  }
+
+  listQueuedMessages(threadId?: string): QueuedMessageRow[] {
+    if (threadId) {
+      return this.db
+        .prepare("SELECT * FROM queued_messages WHERE thread_id = ? ORDER BY seq ASC")
+        .all(threadId) as unknown as QueuedMessageRow[];
+    }
+    return this.db.prepare("SELECT * FROM queued_messages ORDER BY seq ASC").all() as unknown as QueuedMessageRow[];
+  }
+
+  /** Lowest seq currently stored (for putting a failed send back at the front). */
+  minQueuedSeq(): number {
+    const r = this.db.prepare("SELECT MIN(seq) AS n FROM queued_messages").get() as { n: number | null } | undefined;
+    return Number(r?.n ?? 1);
+  }
+
+  deleteQueuedMessage(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM queued_messages WHERE id = ?").run(id);
+    return Number(res.changes) > 0;
+  }
+
   deleteThread(id: string) {
     this.db.prepare("UPDATE threads SET parent_thread_id = NULL WHERE parent_thread_id = ?").run(id);
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(id);
@@ -513,6 +619,8 @@ export class BridgeDB {
     thinking_text?: string;
     status?: TurnStatus;
     round?: number;
+    source_thread_id?: string | null;
+    source_kind?: "session" | "child_report" | null;
   }): TurnRecord {
     const rec: TurnRecord = {
       id: crypto.randomUUID(),
@@ -528,13 +636,15 @@ export class BridgeDB {
       status: input.status ?? "running",
       round: input.round ?? 0,
       created_at: new Date().toISOString(),
+      source_thread_id: input.source_thread_id ?? null,
+      source_kind: input.source_kind ?? null,
     };
     this.db
       .prepare(
         `INSERT INTO turns (
           id, thread_id, role, provider, model, prompt, response, thinking_text,
-          tool_events_json, usage_json, status, round, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -549,7 +659,9 @@ export class BridgeDB {
         rec.usage_json,
         rec.status,
         rec.round,
-        rec.created_at
+        rec.created_at,
+        rec.source_thread_id ?? null,
+        rec.source_kind ?? null
       );
     this.db
       .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
@@ -719,8 +831,8 @@ export class BridgeDB {
     const insTurn = this.db.prepare(
       `INSERT OR IGNORE INTO turns (
         id, thread_id, role, provider, model, prompt, response, thinking_text,
-        tool_events_json, usage_json, status, round, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insHandoff = this.db.prepare(
       `INSERT OR IGNORE INTO handoffs (
@@ -743,7 +855,9 @@ export class BridgeDB {
           t.usage_json ?? null,
           t.status,
           t.round,
-          t.created_at
+          t.created_at,
+          t.source_thread_id ?? null,
+          t.source_kind ?? null
         );
       }
       for (const h of snapshot.removedHandoffs) {
@@ -863,47 +977,68 @@ export class BridgeDB {
     const envEnabled = process.env.BRIDGE_IDLE_COMPACT !== "0";
     const envMinutes = Number(process.env.BRIDGE_IDLE_COMPACT_MINUTES);
     const envMinTokens = Number(process.env.BRIDGE_IDLE_COMPACT_MIN_TOKENS);
+    const envAgyMinTokens = Number(process.env.BRIDGE_IDLE_COMPACT_AGY_MIN_TOKENS);
+    const clampMinutes = (v: number) => Math.max(15, Math.min(480, Math.round(v)));
+    const clampTokens = (v: number) => Math.max(50_000, Math.min(1_000_000, Math.round(v)));
     const fallback: IdleCompactSettings = {
       enabled: envEnabled,
-      idleMinutes: Number.isFinite(envMinutes) ? Math.max(15, Math.min(480, Math.round(envMinutes))) : 54,
-      minTokens: Number.isFinite(envMinTokens)
-        ? Math.max(50_000, Math.min(1_000_000, Math.round(envMinTokens)))
-        : 200_000,
+      idleMinutes: Number.isFinite(envMinutes) && envMinutes > 0 ? clampMinutes(envMinutes) : 54,
+      minTokens: Number.isFinite(envMinTokens) && envMinTokens > 0 ? clampTokens(envMinTokens) : 200_000,
+      agyMinTokens: Number.isFinite(envAgyMinTokens) && envAgyMinTokens > 0 ? clampTokens(envAgyMinTokens) : 524_288,
     };
     const raw = this.getSetting("idle_compact");
     if (!raw) return fallback;
     try {
       const parsed = JSON.parse(raw) as Partial<IdleCompactSettings>;
+      const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
       return {
         enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : fallback.enabled,
-        idleMinutes:
-          typeof parsed.idleMinutes === "number" && Number.isFinite(parsed.idleMinutes)
-            ? Math.max(15, Math.min(480, Math.round(parsed.idleMinutes)))
-            : fallback.idleMinutes,
-        minTokens:
-          typeof parsed.minTokens === "number" && Number.isFinite(parsed.minTokens)
-            ? Math.max(50_000, Math.min(1_000_000, Math.round(parsed.minTokens)))
-            : fallback.minTokens,
+        idleMinutes: num(parsed.idleMinutes) ? clampMinutes(parsed.idleMinutes) : fallback.idleMinutes,
+        minTokens: num(parsed.minTokens) ? clampTokens(parsed.minTokens) : fallback.minTokens,
+        // Stored settings from before the per-provider split have no agyMinTokens: use the 512k default
+        agyMinTokens: num(parsed.agyMinTokens) ? clampTokens(parsed.agyMinTokens) : fallback.agyMinTokens,
       };
     } catch {
       return fallback;
     }
   }
 
+  /**
+   * AGY auto-compaction threshold passed to the ACP daemon as AGY_CLI_AUTO_COMPACT_OVERRIDE.
+   * threshold null = leave AGY's own default. Default 524288 (512k).
+   */
+  getAgyCompactSettings(normalize: (v: unknown) => string | null): { threshold: string | null } {
+    const envRaw = process.env.BRIDGE_AGY_AUTO_COMPACT?.trim();
+    const fallback =
+      envRaw === "off" || envRaw === "0" ? null : (envRaw ? normalize(envRaw) : null) ?? "524288";
+    const raw = this.getSetting("agy_compact");
+    if (!raw) return { threshold: fallback };
+    try {
+      const parsed = JSON.parse(raw) as { threshold?: unknown };
+      if (parsed.threshold === null) return { threshold: null };
+      return { threshold: normalize(parsed.threshold) ?? fallback };
+    } catch {
+      return { threshold: fallback };
+    }
+  }
+
+  setAgyCompactSettings(threshold: string | null): { threshold: string | null } {
+    this.setSetting("agy_compact", JSON.stringify({ threshold }));
+    return { threshold };
+  }
+
   updateIdleCompactSettings(patch: Partial<IdleCompactSettings>): IdleCompactSettings {
     const cur = this.getIdleCompactSettings();
+    const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+    const clampTokens = (v: number) => Math.max(50_000, Math.min(1_000_000, Math.round(v)));
     const next: IdleCompactSettings = {
       enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
-      idleMinutes:
-        typeof patch.idleMinutes === "number" && Number.isFinite(patch.idleMinutes)
-          ? Math.max(15, Math.min(480, Math.round(patch.idleMinutes)))
-          : cur.idleMinutes,
-      minTokens:
-        typeof patch.minTokens === "number" && Number.isFinite(patch.minTokens)
-          ? Math.max(50_000, Math.min(1_000_000, Math.round(patch.minTokens)))
-          : cur.minTokens,
+      idleMinutes: num(patch.idleMinutes) ? Math.max(15, Math.min(480, Math.round(patch.idleMinutes))) : cur.idleMinutes,
+      minTokens: num(patch.minTokens) ? clampTokens(patch.minTokens) : cur.minTokens,
+      agyMinTokens: num(patch.agyMinTokens) ? clampTokens(patch.agyMinTokens) : cur.agyMinTokens,
     };
     this.setSetting("idle_compact", JSON.stringify(next));
     return next;
   }
+
 }

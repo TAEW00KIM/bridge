@@ -8,11 +8,13 @@
 
 **A Chat-first macOS desktop app and mobile PWA for orchestrating Claude Code (`claude`), Antigravity (`agy`), and Codex (`codex`) CLIs in one workspace.**
 
-Most multi-agent orchestrators wrap terminal multiplexers (`tmux`), split TTY grids, or Kanban boards. Bridge takes a **Chat-first UI** approach instead: clean multi-step streaming threads, collapsible tool timelines, inline cross-verification (`PASS / REVISE`), one-click permission approvals, and an on-demand right drawer for Git diffs, files, browser preview, and PTY terminal.
+Most multi-agent orchestrators wrap terminal multiplexers (`tmux`), split TTY grids, or Kanban boards. Bridge takes a **Chat-first UI** approach instead: clean multi-step streaming threads, collapsible tool timelines, inline cross-verification (`PASS / REVISE`), sessions that start, message, and report back to each other, one-click permission approvals, and an on-demand right drawer for Git diffs, files, browser preview, and PTY terminal.
 
 Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook while keeping your existing local CLIs, subscriptions, rules, skills, and MCP servers intact.
 
 ![Bridge Chat-first Desktop UI](docs/screenshots/desktop-chat.png)
+
+*A lead Claude session starts two child sessions, reads the Codex audit report that comes back, and queues a follow-up for the Gemini session that is still running. The sidebar shows the child under its parent and the plan usage for Claude and Gemini.*
 
 ## Why Chat-first UI?
 
@@ -21,19 +23,24 @@ Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook wh
 | **Primary surface** | Raw ANSI panes or ticket boards | Clean messaging threads with structured tool cards and diffs |
 | **Multi-CLI workflow** | Separate windows or manual copy-paste | Switch or pair `claude`, `agy`, and `codex` inside the same thread |
 | **Cross-verification** | Manual review across tabs | Built-in pair mode with automatic `VERDICT: PASS / REVISE` handoffs |
+| **Multi-session work** | Separate terminals you check one by one | Sessions start child sessions, queue messages for busy ones, and get completion reports back in the parent thread |
 | **Mobile control** | Hard to read raw terminal output on a phone | Native-feeling Tailscale PWA with swipe drawers and tap approvals |
 | **Language** | English only | Instant **KO / EN** UI toggle in the top bar (auto-detects browser language) |
 
 ## Screenshots
 
 <details open>
-<summary><strong>Desktop + Live Git Diff Drawer &amp; Mobile PWA</strong></summary>
+<summary><strong>Pair Mode with Live Git Diff Drawer &amp; Mobile PWA</strong></summary>
 
 ![Bridge Desktop with Live Git Diff Drawer](docs/screenshots/desktop-drawer.png)
+
+*Pair mode: Claude edits, Codex verifies the diff and returns `PASS`, and the right drawer shows the working tree diff.*
 
 <p align="center">
   <img src="docs/screenshots/mobile-pwa.png" alt="Bridge Mobile PWA" width="320" />
 </p>
+
+<p align="center"><em>The lead session on a phone: the sessions it started, and a child report with its status on top.</em></p>
 
 </details>
 
@@ -42,9 +49,11 @@ Built to replace running multiple heavy desktop agent apps on a 16 GB MacBook wh
 - **Chat-first Multi-CLI Workspace**: Drive `claude`, `agy` (persistent ACP daemon), and `codex` from one React + Electron app, with automatic detection of installed CLIs, user-selectable default provider, subagent stream isolation, and automatic recovery for interrupted sessions.
 - **Pair Mode and Cross-Verification**: Pair a primary agent with an independent verifier agent (manual `/verify` or automatic handoff on code changes) with explicit `VERDICT: PASS / REVISE` badges, `Auto-revise` vs `Show only` REVISE handling, and per-session test execution toggle.
 - **Built-in Bridge MCP Server (`server/mcp-bridge.ts`)**: Exposes full session lifecycle tools (`bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session`) so agents can spawn, monitor, message, and cleanly close/archive child sessions on their own, plus optional macOS Computer Use tools (`computer_*`).
+- **Sessions That Work Together**: When a child session finishes, fails, or stops to ask you something, its parent receives a short report as a new message. Messages sent to a busy session wait in a server-side queue (`queued as #N`) that you can cancel, send right away, or steer into the running turn. Every transcript shows which sessions it started, messaged, or closed, and each line jumps to that session.
 - **On-Demand Right Drawer & Skill Launcher**: Keep the chat focused, and open Git Diff, file preview with zoom, embedded browser pane, integrated PTY terminal (`xterm.js`), categorized Skill Launcher (custom / plugin / project with one-click run), and right-click file actions (Reveal in Finder, Open in Editor, Copy File, Copy Path) only when needed.
-- **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor runs, approve prompts, and steer agents from your phone without installing a separate mobile app.
-- **KO / EN Bilingual UI & Smart Composer**: Switch languages anytime from the top bar (`KO / EN`), enjoy smart chat auto-formatting (`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace revert), drop Finder files or screenshots anywhere in the window to attach with inline chat thumbnails, jump across sessions with `Cmd+K`, rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
+- **Tailscale-Guarded Mobile PWA**: Automatically detects local Tailscale identity (`whois`-guarded to the Tailscale owner) so you can monitor runs, approve prompts, and steer agents from your phone without installing a separate mobile app. Swipe from the left half of the screen to open the session list; the composer stays above the iOS keyboard.
+- **Usage and Upkeep**: The sidebar shows how much of the 5-hour and weekly plan limits Claude and Gemini (`agy`) have used. Bridge runs `claude update` every 6 hours and swaps idle workers onto the new binary, and `/compact` really shrinks the context of long sessions.
+- **KO / EN Bilingual UI & Smart Composer**: Switch languages anytime from the top bar (`KO / EN`), enjoy smart chat auto-formatting (`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace revert), drop Finder files or screenshots anywhere in the window to attach with inline chat thumbnails (tap one for a full-screen viewer), answer agent questions (`AskUserQuestion`, AGY elicitation) from multiple-choice cards, jump across sessions with `Cmd+K`, rewind messages, and use slash commands (`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`).
 
 ## Architecture
 
@@ -157,6 +166,8 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+The README screenshots come from fictional demo data. `node scripts/demo-screenshots.mjs` seeds a throwaway database, starts a sandboxed server on its own port with stub CLIs, and rewrites `docs/screenshots/` (needs `npm run build:web` and `npm i --no-save playwright-core` first).
 
 ## License
 
