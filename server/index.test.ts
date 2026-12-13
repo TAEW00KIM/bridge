@@ -492,17 +492,22 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     });
     assert.equal(inRes.status, 200);
 
-    let captured = "";
-    for (let i = 0; i < 20; i++) {
-      captured = terminals.getScrollback(session.id);
-      if (captured.includes("BRIDGE_PTY_TEST_OK")) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    assert.ok(captured.includes("BRIDGE_PTY_TEST_OK"), `expected PTY output, got: ${captured.slice(0, 200)}`);
+    // A cold login shell on CI can take several seconds to print, and a live PTY keeps the test process
+    // running, so wait up to 10 s and always dispose the terminals even when the assertion fails.
+    try {
+      let captured = "";
+      for (let i = 0; i < 100; i++) {
+        captured = terminals.getScrollback(session.id);
+        if (captured.includes("BRIDGE_PTY_TEST_OK")) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(captured.includes("BRIDGE_PTY_TEST_OK"), `expected PTY output, got: ${captured.slice(0, 200)}`);
 
-    const delRes = await app.request(`/api/terminals/${session.id}`, { method: "DELETE" });
-    assert.equal(delRes.status, 200);
-    terminals.disposeAll();
+      const delRes = await app.request(`/api/terminals/${session.id}`, { method: "DELETE" });
+      assert.equal(delRes.status, 200);
+    } finally {
+      terminals.disposeAll();
+    }
 
     // 4. Health endpoint exposes activeBackgroundTasks counter for safe --wait deploys
     const healthRes = await app.request("/api/health");

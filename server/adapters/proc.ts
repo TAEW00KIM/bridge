@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { getSettings } from "../settings.js";
 import fs from "node:fs";
 
 /**
@@ -66,5 +67,7 @@ export function killAllTrackedChildren() {
 }
 
 export const MAX_STREAM_BUFFER_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_TURN_TIMEOUT_MS =
-  Math.max(10, Number(process.env.BRIDGE_TURN_TIMEOUT_MINUTES || 180)) * 60 * 1000;
+/** Run time limit from settings (BRIDGE_TURN_TIMEOUT_MINUTES is only the first default). Read at each run start. */
+export function turnTimeoutMs(): number {
+  return getSettings().runs.turnTimeoutMinutes * 60_000;
+}

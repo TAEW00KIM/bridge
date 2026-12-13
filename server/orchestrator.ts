@@ -6,9 +6,9 @@ import { getGitSnapshot, restoreThreadWorktree } from "./git.js";
 import { canSteerClaudeSession, disposeIdleClaudeWorkersForThread, runClaudeAdapter } from "./adapters/claude.js";
 import { canSteerAgySession, isAgyInvalidArgumentError, runAgyAdapter } from "./adapters/agy.js";
 import { runCodexAdapter } from "./adapters/codex.js";
-import { sendPushNotification } from "./notify.js";
+import { emitLocalNotification, notify, sendPushNotification } from "./notify.js";
 import { buildFallbackTitle, generateSmartSessionTitle } from "./title-gen.js";
-import { ParentReportQueue, type ChildReportStatus } from "./parent-report.js";
+import { ParentReportQueue, STATUS_LABEL, type ChildReportStatus } from "./parent-report.js";
 import type {
   AdapterRunOptions,
   AdapterRunResult,
@@ -113,9 +113,17 @@ export function keepStreamedText(adapterText: string, liveText: string): string 
   return live.length > a.length && live.includes(a) ? liveText : adapterText;
 }
 
+export interface GlobalEvent {
+  type: string;
+  threadId?: string;
+  projectId?: string;
+  /** For type "notify": what the browser may show as a desktop notification */
+  notification?: { event: string; title: string; body: string; level?: string; at: number };
+}
+
 export class Orchestrator {
   private listeners = new Map<string, Set<Listener>>();
-  private globalListeners = new Set<(event: { type: string; threadId?: string; projectId?: string }) => void>();
+  private globalListeners = new Set<(event: GlobalEvent) => void>();
   private activeControllers = new Map<string, AbortController>();
   private activeRuns = new Map<string, Promise<void>>();
   private liveTurnStates = new Map<
@@ -155,6 +163,17 @@ export class Orchestrator {
           origin: "child_report",
           sourceThreadId: batch?.[0]?.childThreadId ?? null,
         });
+        const parent = this.db.getThread(tid);
+        if (parent && batch && batch.length > 0) {
+          notify({
+            event: "childReport",
+            threadId: tid,
+            dedupeKey: `child-report:${tid}`,
+            title: `Bridge 하위 세션 보고 (${parent.title})`,
+            body: batch.map((b) => `${b.childTitle}: ${STATUS_LABEL[b.status]}`).join("\n").slice(0, 260),
+            level: "ok",
+          });
+        }
         run.catch((err) => {
           console.warn(`[parent-report] parent run failed (${tid}): ${err instanceof Error ? err.message : String(err)}`);
         });
@@ -443,14 +462,14 @@ export class Orchestrator {
     };
   }
 
-  subscribeGlobal(listener: (event: { type: string; threadId?: string; projectId?: string }) => void): () => void {
+  subscribeGlobal(listener: (event: GlobalEvent) => void): () => void {
     this.globalListeners.add(listener);
     return () => {
       this.globalListeners.delete(listener);
     };
   }
 
-  emitGlobal(event: { type: string; threadId?: string; projectId?: string }) {
+  emitGlobal(event: GlobalEvent) {
     for (const fn of this.globalListeners) {
       try {
         fn(event);
@@ -596,6 +615,15 @@ export class Orchestrator {
           }
         }, 5 * 60_000);
         timer.unref?.();
+        const permNotice = {
+          event: isQuestion ? ("question" as const) : ("permission" as const),
+          dedupeKey: `perm:${thread.id}`,
+          title: isQuestion ? `Bridge 선택 필요 (${thread.title})` : `Bridge 승인 필요 (${thread.title})`,
+          body: `${thread.title}: ${item.title}`,
+          level: "warn" as const,
+          threadId: thread.id,
+        };
+        emitLocalNotification(permNotice);
         const notifyTimer = setTimeout(() => {
           if (!this.pendingPermissions.has(id)) return;
           if (!this.isReportOriginRun(thread.id)) {
@@ -606,14 +634,7 @@ export class Orchestrator {
               [item.title, item.detail].filter(Boolean).join("\n")
             );
           }
-          sendPushNotification({
-            dedupeKey: `perm:${thread.id}`,
-            title: isQuestion
-              ? `Bridge 선택 필요 (${thread.title})`
-              : `Bridge 승인 필요 (${thread.title})`,
-            body: `${thread.title}: ${item.title}`,
-            level: "warn",
-          });
+          sendPushNotification(permNotice);
         }, 12_000);
         notifyTimer.unref?.();
         this.pendingPermissions.set(id, { request: item, resolve: finish, timer, notifyTimer });
@@ -751,7 +772,9 @@ export class Orchestrator {
             this.emitGlobal({ type: "threads_changed", threadId: thread.id });
 
             if (finalStatus === "error") {
-              sendPushNotification({
+              notify({
+                event: "error",
+                threadId: thread.id,
                 dedupeKey: `bg-done:${thread.id}`,
                 title: `Bridge 백그라운드 오류 (${thread.title})`,
                 body: `${thread.title}: ${(result.errorMessage || "백그라운드 후속 처리 중 오류가 발생했습니다.").slice(0, 140)}`,
@@ -762,7 +785,10 @@ export class Orchestrator {
                 .replace(/\s+/g, " ")
                 .trim()
                 .slice(0, 140);
-              sendPushNotification({
+              notify({
+                event: "done",
+                threadId: thread.id,
+                elapsedMs: Date.now() - Date.parse(turn.created_at),
                 dedupeKey: `bg-done:${thread.id}`,
                 title: `Bridge 백그라운드 완료 (${thread.title})`,
                 body: `${thread.title}: ${preview}`,
@@ -1098,16 +1124,23 @@ export class Orchestrator {
     }
     const elapsedMs = result.usage?.duration_ms ?? 0;
     if (finalStatus === "error") {
-      sendPushNotification({
+      notify({
+        event: "error",
+        threadId: thread.id,
         dedupeKey: `done:${thread.id}`,
         title: `Bridge 실행 오류 (${thread.title})`,
         body: `${thread.title}: ${(result.errorMessage || "작업 중 오류가 발생했습니다.").slice(0, 140)}`,
         level: "fail",
       });
-    } else if (finalStatus === "done" && role === "primary" && elapsedMs >= 90_000) {
+    } else if (finalStatus === "done" && role === "primary") {
+      // Push per answer past the "done" threshold (default 90s). The desktop notification waits for the whole
+      // run (pair review included) and is sent from the run-finished listener in index.ts.
       const sec = Math.round(elapsedMs / 1000);
       const dur = sec >= 60 ? `${Math.floor(sec / 60)}분 ${sec % 60}초` : `${sec}초`;
       sendPushNotification({
+        event: "done",
+        threadId: thread.id,
+        elapsedMs,
         dedupeKey: `done:${thread.id}`,
         title: `Bridge 작업 완료 (${thread.title})`,
         body: `${thread.title}: ${dur} 만에 응답이 완료되었습니다.`,

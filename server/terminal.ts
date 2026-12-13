@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { getSettings } from "./settings.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 const PYTHON_PTY_BRIDGE = `
@@ -38,6 +40,12 @@ if pid == 0:
     env["COLORTERM"] = "truecolor"
     env.setdefault("LANG", "en_US.UTF-8")
     env.setdefault("LC_CTYPE", "UTF-8")
+    shim = env.pop("BRIDGE_ZDOTDIR_SHIM", "")
+    if shim and os.path.basename(shell) == "zsh" and os.path.isdir(shim):
+        env["BRIDGE_USER_ZDOTDIR"] = env.get("ZDOTDIR") or os.path.expanduser("~")
+        env["ZDOTDIR"] = shim
+    else:
+        env.pop("BRIDGE_ZLE_PASTE", None)
     os.execvpe(shell, [shell, "-l"], env)
 
 os.close(slave)
@@ -148,9 +156,55 @@ interface TerminalSession {
 }
 
 const MAX_BUFFER_CHARS = 65_536;
-const MAX_SESSIONS = 8;
-const IDLE_TTL_MS = 30 * 60_000;
+// Limits come from settings (Settings, Terminal) and are read each time they are checked
+const maxSessions = () => getSettings().terminal.maxSessions;
+const idleTtlMs = () => getSettings().terminal.idleMinutes * 60_000;
 const DEAD_RETAIN_MS = 60_000;
+
+// zsh startup shim: loads the user's own startup files unchanged, then only adds a paste highlight
+// (zle_highlight is an array, so it cannot be passed through the environment directly).
+const ZSH_SHIM_FILES: Record<string, string> = {
+  ".zshenv": `_bridge_shim_dir=$ZDOTDIR
+ZDOTDIR=\${BRIDGE_USER_ZDOTDIR:-$HOME}
+[[ -f $ZDOTDIR/.zshenv ]] && source $ZDOTDIR/.zshenv
+BRIDGE_USER_ZDOTDIR=$ZDOTDIR
+ZDOTDIR=$_bridge_shim_dir
+`,
+  ".zprofile": `ZDOTDIR=$BRIDGE_USER_ZDOTDIR
+[[ -f $ZDOTDIR/.zprofile ]] && source $ZDOTDIR/.zprofile
+ZDOTDIR=$_bridge_shim_dir
+`,
+  ".zshrc": `ZDOTDIR=$BRIDGE_USER_ZDOTDIR
+# /etc/zshrc derived HISTFILE from the shim dir before this file ran
+[[ $HISTFILE == $_bridge_shim_dir/.zsh_history ]] && HISTFILE=$ZDOTDIR/.zsh_history
+[[ -f $ZDOTDIR/.zshrc ]] && source $ZDOTDIR/.zshrc
+if [[ -n $BRIDGE_ZLE_PASTE && -z \${(M)zle_highlight:#paste:*} ]]; then
+  zle_highlight+=("paste:$BRIDGE_ZLE_PASTE")
+fi
+unset _bridge_shim_dir BRIDGE_USER_ZDOTDIR BRIDGE_ZLE_PASTE
+`,
+};
+
+const ZLE_PASTE_ATTR = String.raw`(?:(?:fg|bg)=(?:#[0-9a-fA-F]{6}|\d{1,3})|underline|bold|standout|none)`;
+const ZLE_PASTE_PATTERN = new RegExp(`^${ZLE_PASTE_ATTR}(?:,${ZLE_PASTE_ATTR})*$`);
+
+export function normalizeZlePaste(value: unknown): string | null {
+  return typeof value === "string" && ZLE_PASTE_PATTERN.test(value) ? value : null;
+}
+
+function ensureZshShim(): string | null {
+  try {
+    const dir = path.join(os.tmpdir(), `bridge-zsh-shim-${process.getuid?.() ?? "u"}`);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const [name, body] of Object.entries(ZSH_SHIM_FILES)) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== body) fs.writeFileSync(file, body, { mode: 0o600 });
+    }
+    return dir;
+  } catch {
+    return null;
+  }
+}
 
 function resolvePythonBin(): string {
   for (const candidate of ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]) {
@@ -179,13 +233,13 @@ export class TerminalManager {
         }
         continue;
       }
-      if (s.listeners.size === 0 && now - s.lastActiveAt > IDLE_TTL_MS) {
+      if (s.listeners.size === 0 && now - s.lastActiveAt > idleTtlMs()) {
         this.kill(id);
       }
     }
   }
 
-  createOrGet(cwd: string, cols = 80, rows = 24, forceNew = false): TerminalSessionInfo {
+  createOrGet(cwd: string, cols = 80, rows = 24, forceNew = false, zlePaste: string | null = null): TerminalSessionInfo {
     const safeCwd = fs.existsSync(cwd) ? cwd : os.homedir();
     const safeCols = Number.isFinite(cols) ? Math.max(20, Math.min(400, Math.round(cols))) : 80;
     const safeRows = Number.isFinite(rows) ? Math.max(5, Math.min(200, Math.round(rows))) : 24;
@@ -204,7 +258,7 @@ export class TerminalManager {
     for (const [id, s] of this.sessions.entries()) {
       if (!s.alive) this.sessions.delete(id);
     }
-    if (this.sessions.size >= MAX_SESSIONS) {
+    if (this.sessions.size >= maxSessions()) {
       let oldest: TerminalSession | null = null;
       for (const s of this.sessions.values()) {
         if (!oldest || s.lastActiveAt < oldest.lastActiveAt) oldest = s;
@@ -216,6 +270,14 @@ export class TerminalManager {
     const pythonBin = resolvePythonBin();
     const cleanEnv = { ...process.env };
     delete cleanEnv.ANTHROPIC_API_KEY;
+    delete cleanEnv.BRIDGE_ZDOTDIR_SHIM;
+    delete cleanEnv.BRIDGE_ZLE_PASTE;
+    const paste = normalizeZlePaste(zlePaste);
+    const shimDir = paste ? ensureZshShim() : null;
+    if (paste && shimDir) {
+      cleanEnv.BRIDGE_ZDOTDIR_SHIM = shimDir;
+      cleanEnv.BRIDGE_ZLE_PASTE = paste;
+    }
 
     const proc = spawn(pythonBin, ["-u", "-c", PYTHON_PTY_BRIDGE, safeCwd, String(safeCols), String(safeRows)], {
       cwd: safeCwd,

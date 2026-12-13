@@ -28,6 +28,22 @@ import {
   setAgyAutoCompactOverride,
 } from "./adapters/agy.js";
 import type { AdapterRunOptions, AdapterRunResult } from "./types.js";
+import {
+  FALLBACK_CODEX_MODELS,
+  defaultModelForProvider,
+  getCodexDefaultModel,
+  getProvidersCatalog,
+  parseCodexModelCatalog,
+  pickDefaultCodexModel,
+} from "./providers.js";
+import {
+  MAX_NOTE_CHARS,
+  fetchCliReleaseNotes,
+  notesBetween,
+  parseCodexReleaseBody,
+  splitAgyChangelog,
+  splitClaudeChangelog,
+} from "./cli-changelog.js";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-cli-usage-"));
 after(() => {
@@ -348,5 +364,234 @@ rl.on("line", (line) => {
       killAllTrackedChildren();
       delete process.env.CLAUDE_BIN;
     }
+  });
+});
+
+const CODEX_CATALOG_SAMPLE = JSON.stringify({
+  models: [
+    { slug: "gpt-6.2-astra", display_name: "GPT-6.2-Astra", description: "Previous astra", visibility: "list", priority: 3 },
+    { slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", description: "Most capable", visibility: "list", priority: 1 },
+    { slug: "gpt-reserve", display_name: "GPT-Reserve", description: "Hidden", visibility: "hide", priority: 4 },
+    { slug: "gpt-6-sol", display_name: "GPT-6-Sol", description: "Legacy sol", visibility: "list", priority: 8 },
+    { slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol", description: "Go-to sol", visibility: "list", priority: 2 },
+    { slug: "gpt-6.1-sol", display_name: "GPT-6.1-Sol", description: "Previous sol", visibility: "list", priority: 6 },
+    { slug: "gpt-6.10-sol", display_name: "GPT-6.10-Sol", description: "Hidden newer sol", visibility: "hide", priority: 10 },
+    { display_name: "No slug", visibility: "list", priority: 0 },
+  ],
+});
+
+describe("Codex model catalog", () => {
+  it("keeps visible models in priority order", () => {
+    const models = parseCodexModelCatalog(CODEX_CATALOG_SAMPLE);
+    assert.deepEqual(
+      models.map((m) => m.id),
+      ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol"]
+    );
+    assert.deepEqual(models[1], { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", desc: "Go-to sol" });
+  });
+
+  it("returns nothing for output it cannot read", () => {
+    assert.deepEqual(parseCodexModelCatalog("not json"), []);
+    assert.deepEqual(parseCodexModelCatalog('{"models": "x"}'), []);
+    assert.deepEqual(parseCodexModelCatalog("[]"), []);
+  });
+
+  it("picks the newest visible sol model, comparing version parts as numbers", () => {
+    assert.equal(pickDefaultCodexModel(parseCodexModelCatalog(CODEX_CATALOG_SAMPLE)), "gpt-6.2-sol");
+    const ids = (...xs: string[]) => xs.map((id) => ({ id, label: id, desc: "" }));
+    assert.equal(pickDefaultCodexModel(ids("gpt-6.9-sol", "gpt-6.10-sol", "gpt-7-astra")), "gpt-6.10-sol");
+    assert.equal(pickDefaultCodexModel(ids("gpt-6-sol", "gpt-6.1-sol")), "gpt-6.1-sol");
+    assert.equal(pickDefaultCodexModel(ids("gpt-6.3-astra", "gpt-6-luna")), "gpt-6.3-astra", "no sol: first model");
+    assert.equal(pickDefaultCodexModel([]), FALLBACK_CODEX_MODELS[0].id);
+    assert.equal(pickDefaultCodexModel(FALLBACK_CODEX_MODELS), "gpt-6.1-sol");
+  });
+
+  it("loads the catalog from the codex binary and falls back to the fixed list", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "codex-"));
+    const catalogFile = path.join(dir, "catalog.json");
+    fs.writeFileSync(catalogFile, CODEX_CATALOG_SAMPLE);
+    const good = path.join(dir, "codex-good");
+    fs.writeFileSync(good, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; else cat "${catalogFile}"; fi\n`, { mode: 0o755 });
+    const broken = path.join(dir, "codex-broken");
+    fs.writeFileSync(broken, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; else echo "boom" >&2; exit 2; fi\n`, { mode: 0o755 });
+    const prev = process.env.CODEX_BIN;
+    try {
+      process.env.CODEX_BIN = good;
+      let codex = (await getProvidersCatalog(true)).find((p) => p.id === "codex")!;
+      assert.equal(codex.models[0].id, "gpt-6.3-astra");
+      assert.equal(codex.defaultModel, "gpt-6.2-sol");
+      assert.equal(getCodexDefaultModel(), "gpt-6.2-sol");
+      assert.equal(defaultModelForProvider("codex"), "gpt-6.2-sol");
+
+      process.env.CODEX_BIN = broken;
+      codex = (await getProvidersCatalog(true)).find((p) => p.id === "codex")!;
+      assert.deepEqual(codex.models, FALLBACK_CODEX_MODELS);
+      assert.equal(codex.defaultModel, "gpt-6.1-sol");
+      assert.equal(defaultModelForProvider("codex"), "gpt-6.1-sol");
+    } finally {
+      if (prev === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prev;
+    }
+  });
+});
+
+describe("CLI release notes", () => {
+  const claudeMd = [
+    "# Changelog",
+    "",
+    "## 2.1.346",
+    "",
+    "- Added sandbox option",
+    `- Fixed ${"a very long line ".repeat(20)}`,
+    "",
+    "## 2.1.345",
+    "",
+    "- Fixed older thing",
+    "- Fixed another older thing",
+    "",
+    "## 2.1.344",
+    "",
+    "- Should not appear",
+  ].join("\n");
+
+  it("takes the new version's items, then older ones down to the previous version", () => {
+    const sections = splitClaudeChangelog(claudeMd);
+    assert.deepEqual(
+      sections.map((s) => s.version),
+      ["2.1.346", "2.1.345", "2.1.344"]
+    );
+    const items = notesBetween(sections, "2.1.344", "2.1.346");
+    assert.equal(items.length, 4);
+    assert.equal(items[0], "Added sandbox option");
+    assert.ok(items[1].length <= MAX_NOTE_CHARS && items[1].endsWith("…"), "long lines are cut");
+    assert.equal(items[3], "Fixed another older thing");
+    assert.deepEqual(notesBetween(sections, "2.1.345", "2.1.346").length, 2);
+    assert.deepEqual(notesBetween(sections, "2.1.346", "2.1.347"), [], "unknown version: no items");
+  });
+
+  it("caps at five items", () => {
+    const md = ["## 1.0.1", ...Array.from({ length: 9 }, (_, i) => `- item ${i}`)].join("\n");
+    assert.deepEqual(notesBetween(splitClaudeChangelog(md), null, "1.0.1"), ["item 0", "item 1", "item 2", "item 3", "item 4"]);
+  });
+
+  it("reads the agy changelog format", () => {
+    const text = "1.5.30:\n· Added fallback\n· Fixed hooks\n\n1.5.29:\n· Older\n";
+    assert.deepEqual(notesBetween(splitAgyChangelog(text), "1.5.29", "1.5.30"), ["Added fallback", "Fixed hooks"]);
+  });
+
+  it("reads codex release bodies and skips the changelog footer", () => {
+    const body =
+      "## New Features\n\n- GPT-6.3 Astra is now the default model. (#67276)\n\n## Bug Fixes\n\n- Hide unsupported options. (#67276)\n\n## Changelog\n\nFull Changelog: https://github.com/openai/codex/compare/a...b\n- not an item\n";
+    assert.deepEqual(parseCodexReleaseBody(body), ["GPT-6.3 Astra is now the default model. (#67276)", "Hide unsupported options. (#67276)"]);
+    assert.deepEqual(parseCodexReleaseBody("\n\n## Changelog\n\nFull Changelog: https://x\n"), []);
+  });
+
+  it("fetches from each source with links, and lets fetch failures through to the caller", async () => {
+    const urls: string[] = [];
+    const deps = {
+      fetchText: async (url: string) => {
+        urls.push(url);
+        if (url.includes("api.github.com")) return JSON.stringify({ body: "- Codex item\n## Changelog\n" });
+        return claudeMd;
+      },
+      agyChangelog: async () => "1.5.30:\n· Agy item\n",
+    };
+    const claude = await fetchCliReleaseNotes("claude", "2.1.345", "2.1.346", deps);
+    assert.equal(claude.items.length, 2);
+    assert.equal(claude.url, "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21346");
+    const codex = await fetchCliReleaseNotes("codex", "0.177.3", "0.177.4", deps);
+    assert.deepEqual(codex, { items: ["Codex item"], url: "https://github.com/openai/codex/releases/tag/rust-v0.177.4" });
+    assert.ok(urls.includes("https://api.github.com/repos/openai/codex/releases/tags/rust-v0.177.4"));
+    const agy = await fetchCliReleaseNotes("agy", "1.5.29", "1.5.30", deps);
+    assert.deepEqual(agy, { items: ["Agy item"], url: null });
+    await assert.rejects(
+      fetchCliReleaseNotes("claude", null, "2.1.346", {
+        ...deps,
+        fetchText: async () => {
+          throw new Error("offline");
+        },
+      })
+    );
+  });
+});
+
+describe("Codex update tracking", () => {
+  it("runs codex update, records the change with notes, and keeps the event when notes fail", async () => {
+    let codexVersion = "0.177.3";
+    const calls: string[] = [];
+    let saved = parseCliVersionState(JSON.stringify({ claude: { version: "2.1.346" }, agy: { version: "1.5.30" } }));
+    assert.equal(saved.codex.version, null, "old saved state without codex still loads");
+    const notesCalls: string[] = [];
+    const deps = {
+      exec: async (bin: string, args: string[]) => {
+        calls.push(`${bin} ${args.join(" ")}`);
+        if (bin === "codex" && args[0] === "update") {
+          codexVersion = "0.177.4";
+          return { stdout: "Update ran successfully", stderr: "" };
+        }
+        if (bin === "codex") return { stdout: `codex-cli ${codexVersion}`, stderr: "" };
+        if (bin === "claude") return { stdout: "2.1.346 (Claude Code)", stderr: "" };
+        return { stdout: "1.5.30\n", stderr: "" };
+      },
+      claudeBin: "claude",
+      agyBin: "agy",
+      codexBin: "codex",
+      runClaudeUpdate: false,
+      runCodexUpdate: true,
+      load: () => saved,
+      save: (s: CliVersionState) => {
+        saved = s;
+      },
+      onClaudeChanged: () => "",
+      onAgyChanged: () => "",
+      fetchNotes: async (tool: string, from: string | null, to: string) => {
+        notesCalls.push(`${tool} ${from}->${to}`);
+        return { items: ["Codex item"], url: "https://example.test/codex" };
+      },
+    };
+    const out = await runCliUpdateCheck(deps);
+    assert.ok(calls.includes("codex update"));
+    assert.ok(!calls.includes("claude update"), "claude update is separate");
+    assert.equal(out.state.codex.version, "0.177.4");
+    assert.deepEqual(notesCalls, ["codex 0.177.3->0.177.4"]);
+    assert.equal(out.changed.length, 1);
+    assert.deepEqual(out.changed[0].notes, { items: ["Codex item"], url: "https://example.test/codex" });
+    assert.equal(out.changed[0].workers, "다음 턴부터 새 버전");
+
+    codexVersion = "0.178.0";
+    const failing = await runCliUpdateCheck({
+      ...deps,
+      runCodexUpdate: false,
+      fetchNotes: async () => {
+        throw new Error("offline");
+      },
+    });
+    assert.equal(failing.changed.length, 1, "version change is recorded without notes");
+    assert.equal(failing.changed[0].notes, undefined);
+    assert.equal(failing.state.codex.version, "0.178.0");
+    assert.equal(failing.state.lastError, null);
+  });
+
+  it("skips codex when it is not installed", async () => {
+    let saved = emptyCliVersionState();
+    const out = await runCliUpdateCheck({
+      exec: async (bin) => {
+        if (bin === "codex") throw new Error("ENOENT");
+        return { stdout: "2.1.346", stderr: "" };
+      },
+      claudeBin: "claude",
+      agyBin: "agy",
+      codexBin: "codex",
+      runClaudeUpdate: false,
+      runCodexUpdate: true,
+      load: () => saved,
+      save: (s) => {
+        saved = s;
+      },
+      onClaudeChanged: () => "",
+      onAgyChanged: () => "",
+    });
+    assert.equal(out.state.codex.version, null);
+    assert.equal(out.state.lastError, null);
   });
 });

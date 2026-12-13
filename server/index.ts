@@ -1,4 +1,9 @@
 import { serve } from "@hono/node-server";
+import https from "node:https";
+import { ensureTailscaleCert, httpsPortFor, lastCertError, readTlsMaterial } from "./tls.js";
+import { addSubscription, initWebPush, isValidSubscription, listSubscriptions, removeSubscription, vapidPublicKey } from "./webpush.js";
+import { deliverPush, emitLocalNotification, setLocalNotificationSink } from "./notify.js";
+import { getSettings, initSettings, onSettingsChange, publicSettings, updateSettings } from "./settings.js";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { compress } from "hono/compress";
@@ -44,9 +49,11 @@ import {
   parseCliVersionState,
   resolveAgyBin,
   resolveClaudeBin,
+  resolveCodexBin,
   runCliUpdateCheck,
   type CliVersionState,
 } from "./cli-updates.js";
+import { fetchCliReleaseNotes } from "./cli-changelog.js";
 import {
   UsageLimitsCache,
   fetchAgyLimits,
@@ -329,14 +336,30 @@ function resolveDefaultWorkspaceCwd(): string {
   return home;
 }
 
+/** Remote listener state (set by the main entry, read by /api/health). */
+export const remoteListenerState: { listening: boolean; httpsUrl: string | null; certValidTo: string | null } = {
+  listening: false,
+  httpsUrl: null,
+  certValidTo: null,
+};
+
 export function createApp(
   dbPath?: string,
   remoteInfo?: TailscaleHostInfo | null,
   listenPort = Number(process.env.PORT || 4173)
 ) {
   const db = new BridgeDB(dbPath);
+  initSettings(db);
+  initWebPush(db);
   db.ensureDefaultProject(resolveDefaultWorkspaceCwd());
   const orchestrator = new Orchestrator(db);
+  setLocalNotificationSink((n) =>
+    orchestrator.emitGlobal({
+      type: "notify",
+      threadId: n.threadId,
+      notification: { event: n.event, title: n.title, body: n.body, level: n.level, at: n.at },
+    })
+  );
   const terminals = new TerminalManager();
   try {
     setAgyAutoCompactOverride(db.getAgyCompactSettings(normalizeAgyAutoCompactValue).threshold);
@@ -388,7 +411,7 @@ export function createApp(
     return compressMw(c, next);
   });
 
-  const allowedPorts = new Set<number>([listenPort, 5173]);
+  const allowedPorts = new Set<number>([listenPort, httpsPortFor(listenPort), 5173]);
 
   // Tailscale 원격 접속 시 본인 Tailnet 기기(whois)만 허용 (fail-closed)
   app.use("*", async (c, next) => {
@@ -399,7 +422,7 @@ export function createApp(
         return c.text("클라이언트 주소를 확인할 수 없습니다.", 403);
       }
     } else if (!isLoopbackIp(remoteIp)) {
-      if (!remoteInfo?.ownerLogin) {
+      if (!remoteInfo?.ownerLogin || !getSettings().advanced.remoteAccess) {
         return c.text("원격 접속이 비활성화되어 있습니다.", 403);
       }
       const verified = await verifyTailscalePeer(remoteIp, remoteInfo.ownerLogin);
@@ -449,6 +472,10 @@ export function createApp(
       remoteUrl: remoteInfo?.ip ? `http://${remoteInfo.ip}:${listenPort}` : null,
       remoteDnsUrl: remoteInfo?.dnsName ? `http://${remoteInfo.dnsName}:${listenPort}` : null,
       tailscaleOwner: remoteInfo?.ownerLogin ?? null,
+      remoteListening: remoteListenerState.listening,
+      remoteHttpsUrl: remoteListenerState.httpsUrl,
+      certValidTo: remoteListenerState.certValidTo,
+      certError: lastCertError,
     });
   });
 
@@ -456,7 +483,7 @@ export function createApp(
     const force = c.req.query("refresh") === "1";
     const providers = await getProvidersCatalog(force);
     const installed = providers.filter((p) => p.installed).map((p) => p.id);
-    const envPref = process.env.BRIDGE_DEFAULT_PROVIDER?.trim().toLowerCase();
+    const envPref = getSettings().general.defaultProvider;
     const defaultProvider =
       envPref === "claude" || envPref === "agy" || envPref === "codex"
         ? envPref
@@ -529,7 +556,9 @@ export function createApp(
       },
       claudeBin: resolveClaudeBin(),
       agyBin: resolveAgyBin(),
+      codexBin: resolveCodexBin(),
       runClaudeUpdate,
+      runCodexUpdate: runClaudeUpdate,
       load: () => parseCliVersionState(db.getSetting(CLI_VERSIONS_KEY)),
       save: (state) => db.setSetting(CLI_VERSIONS_KEY, JSON.stringify(state)),
       onClaudeChanged: (from, to) => {
@@ -548,6 +577,30 @@ export function createApp(
             ? "실행 중인 턴이 끝난 뒤 ACP 데몬 재기동"
             : "다음 턴부터 새 버전";
       },
+      onCodexChanged: (from, to) => {
+        console.log(`[bridge-server] codex ${from} -> ${to}: next turn uses the new binary`);
+        // A new codex can ship a new model catalog: refresh the list and the default now.
+        void getProvidersCatalog(true).catch(() => {});
+        return "다음 턴부터 새 버전";
+      },
+      fetchNotes: (tool, from, to) =>
+        fetchCliReleaseNotes(tool, from, to, {
+          fetchText: async (url, headers) => {
+            const res = await fetch(url, {
+              headers: { "User-Agent": "bridge-cli-notes", ...headers },
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.text();
+          },
+          agyChangelog: async () => {
+            const { stdout } = await execFileAsync(resolveAgyBin(), ["changelog"], {
+              timeout: 15_000,
+              maxBuffer: 16 * 1024 * 1024,
+            });
+            return String(stdout);
+          },
+        }),
     })
       .then((out) => {
         if (out.changed.length > 0) orchestrator.emitGlobal({ type: "cli_versions_changed" });
@@ -652,8 +705,9 @@ export function createApp(
     }
     const rawB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "");
     const buf = Buffer.from(rawB64, "base64");
-    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
-      return c.json({ error: "파일 크기는 25MB 이하여야 합니다." }, 400);
+    const uploadMaxMB = getSettings().advanced.uploadMaxMB;
+    if (buf.length === 0 || buf.length > uploadMaxMB * 1024 * 1024) {
+      return c.json({ error: `파일 크기는 ${uploadMaxMB}MB 이하여야 합니다.` }, 400);
     }
     const rawExt = path.extname(body.name).toLowerCase();
     const sniffedExt = sniffImageExt(buf, body.dataBase64);
@@ -1861,6 +1915,74 @@ export function createApp(
   // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the
   // queue then drains when that compaction ends (performThreadCompact's finally).
   orchestrator.addRunFinishedListener((threadId, _turn, aborted) => messageQueue.onRunFinished(threadId, aborted));
+  // One desktop notification when a whole run ends (after pair review rounds), not after every answer
+  orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
+    if (aborted || !lastTurn || lastTurn.status !== "done") return;
+    const thread = db.getThread(threadId);
+    if (!thread) return;
+    emitLocalNotification({
+      event: "done",
+      threadId,
+      dedupeKey: `run-done:${threadId}`,
+      title: `Bridge 작업 완료 (${thread.title})`,
+      body: `${thread.title}: 실행이 끝났습니다.`,
+      level: "ok",
+    });
+  });
+
+  app.get("/api/settings", (c) => c.json({ settings: publicSettings() }));
+
+  app.patch("/api/settings", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    updateSettings(body);
+    orchestrator.emitGlobal({ type: "settings_changed" });
+    return c.json({ settings: publicSettings() });
+  });
+
+  app.get("/api/push/status", (c) => {
+    const subs = listSubscriptions().map((s) => ({ endpoint: s.endpoint, label: s.label ?? "", createdAt: s.createdAt }));
+    return c.json({ publicKey: vapidPublicKey(), subscriptions: subs });
+  });
+
+  app.post("/api/push/subscribe", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { subscription?: unknown; label?: string };
+    if (!isValidSubscription(body.subscription)) return c.json({ error: "구독 정보가 올바르지 않습니다." }, 400);
+    addSubscription(body.subscription, typeof body.label === "string" ? body.label : undefined);
+    return c.json({ ok: true, count: listSubscriptions().length });
+  });
+
+  app.post("/api/push/unsubscribe", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { endpoint?: unknown };
+    if (typeof body.endpoint !== "string") return c.json({ error: "endpoint가 필요합니다." }, 400);
+    removeSubscription(body.endpoint);
+    return c.json({ ok: true, count: listSubscriptions().length });
+  });
+
+  // Goes through the same path as real events: server "notify" event, then each browser's device settings decide.
+  app.post("/api/notify/test", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { threadId?: unknown };
+    emitLocalNotification({
+      event: "done",
+      dedupeKey: `test-local:${Date.now()}`,
+      title: "Bridge 알림 시험",
+      body: "데스크톱 알림이 켜져 있습니다.",
+      level: "ok",
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+    });
+    return c.json({ ok: true });
+  });
+
+  // Sends through every configured channel regardless of the event switches, so the user can check delivery.
+  app.post("/api/push/test", async (c) => {
+    const results = await deliverPush({
+      event: "done",
+      dedupeKey: `test:${Date.now()}`,
+      title: "Bridge 알림 시험",
+      body: "이 알림이 보이면 휴대폰 알림이 연결된 것입니다.",
+      level: "ok",
+    });
+    return c.json({ ok: true, results });
+  });
 
   app.get("/api/settings/idle-compact", (c) => {
     return c.json({ settings: db.getIdleCompactSettings() });
@@ -2258,8 +2380,9 @@ export function createApp(
     const mime = MIME_BY_EXT[ext] || "application/octet-stream";
     try {
       const st = fs.statSync(res.realPath);
-      if (st.size > 30 * 1024 * 1024) {
-        return c.text("30MB를 초과하는 파일은 미리볼 수 없습니다.", 413);
+      const previewMaxMB = getSettings().advanced.previewMaxMB;
+      if (st.size > previewMaxMB * 1024 * 1024) {
+        return c.text(`${previewMaxMB}MB를 초과하는 파일은 미리볼 수 없습니다.`, 413);
       }
       const isHtml = ext === ".html" || ext === ".htm";
       const isSvg = ext === ".svg";
@@ -2426,6 +2549,7 @@ export function createApp(
       cols?: number;
       rows?: number;
       forceNew?: boolean;
+      zlePaste?: string | null;
     };
     let cwd = body.cwd?.trim() || "";
     if (!cwd && body.threadId) {
@@ -2449,7 +2573,8 @@ export function createApp(
       checkedTermDir.realPath,
       Number(body.cols || 80),
       Number(body.rows || 24),
-      Boolean(body.forceNew)
+      Boolean(body.forceNew),
+      body.zlePaste ?? null
     );
     return c.json({ session });
   });
@@ -2751,14 +2876,20 @@ export function createApp(
     }, 60_000);
     idleCompactTimer.unref?.();
 
-    // CLI update tracker: claude -p never self-updates, so run `claude update` periodically and record agy's version.
-    // BRIDGE_CLI_UPDATE=0 disables; BRIDGE_CLI_UPDATE=record only records versions without updating.
-    const cliMode = (process.env.BRIDGE_CLI_UPDATE || "1").trim();
-    if (cliMode !== "0") {
-      const hours = Number(process.env.BRIDGE_CLI_UPDATE_HOURS);
-      const intervalMs = (Number.isFinite(hours) && hours >= 1 ? hours : 6) * 60 * 60_000;
+    // CLI update tracker: claude -p never self-updates, so run `claude update` and `codex update` periodically and
+    // record agy's version. Mode and interval come from settings (BRIDGE_CLI_UPDATE / _HOURS are the first defaults)
+    // and are rescheduled when they change.
+    let cliFirstTimer: ReturnType<typeof setTimeout> | null = null;
+    let cliTimer: ReturnType<typeof setInterval> | null = null;
+    const scheduleCliUpdates = () => {
+      if (cliFirstTimer) clearTimeout(cliFirstTimer);
+      if (cliTimer) clearInterval(cliTimer);
+      cliFirstTimer = null;
+      cliTimer = null;
+      const { cliUpdateMode, cliUpdateHours } = getSettings().advanced;
+      if (cliUpdateMode === "off") return;
       const tick = () => {
-        void runCliCheck(cliMode !== "record")
+        void runCliCheck(getSettings().advanced.cliUpdateMode === "on")
           .then((state) => {
             if (state.lastError) console.warn(`[bridge-server] cli update check: ${state.lastError}`);
           })
@@ -2766,11 +2897,20 @@ export function createApp(
             console.warn(`[bridge-server] cli update check error: ${err instanceof Error ? err.message : String(err)}`);
           });
       };
-      const firstTimer = setTimeout(tick, 3 * 60_000);
-      firstTimer.unref?.();
-      const cliTimer = setInterval(tick, intervalMs);
+      cliFirstTimer = setTimeout(tick, 3 * 60_000);
+      cliFirstTimer.unref?.();
+      cliTimer = setInterval(tick, cliUpdateHours * 60 * 60_000);
       cliTimer.unref?.();
-    }
+    };
+    scheduleCliUpdates();
+    onSettingsChange((next, prev) => {
+      if (
+        next.advanced.cliUpdateMode !== prev.advanced.cliUpdateMode ||
+        next.advanced.cliUpdateHours !== prev.advanced.cliUpdateHours
+      ) {
+        scheduleCliUpdates();
+      }
+    });
   }
 
   const distDir = path.resolve(process.cwd(), "dist");
@@ -2810,13 +2950,15 @@ if (isMain) {
   void (async () => {
     const port = Number(process.env.PORT || 4173);
     const host = "127.0.0.1";
-    const remoteEnabled = process.env.BRIDGE_REMOTE !== "0";
-    const remoteInfo = remoteEnabled ? await getTailscaleHostInfo() : null;
+    // Host info is read even when remote access is off, so the setting can turn the listener on without a restart.
+    const remoteInfo = await getTailscaleHostInfo();
     const { app, db, orchestrator, terminals } = createApp(undefined, remoteInfo, port);
     const servers: Array<ReturnType<typeof serve>> = [];
 
     const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
       console.log(`[bridge-server] listening on http://${host}:${info.port}`);
+      // Load the codex catalog early so threads created before the first /api/providers get the catalog default.
+      void getProvidersCatalog().catch(() => {});
       if (detectInstalledProvidersSync().includes("agy")) {
         const warmTimer = setTimeout(() => warmupAgyDaemon(), 600);
         warmTimer.unref?.();
@@ -2824,29 +2966,113 @@ if (isMain) {
     });
     servers.push(localServer);
 
-    if (remoteInfo?.ip) {
-      try {
-        const tsServer = serve({ fetch: app.fetch, port, hostname: remoteInfo.ip }, (info) => {
-          console.log(
-            `[bridge-server] tailscale remote on http://${remoteInfo.ip}:${info.port} (owner: ${remoteInfo.ownerLogin})`
+    let tsServer: ReturnType<typeof serve> | null = null;
+    const syncRemoteListener = () => {
+      const want = getSettings().advanced.remoteAccess && Boolean(remoteInfo?.ip);
+      if (want && !tsServer && remoteInfo?.ip) {
+        try {
+          const srv = serve({ fetch: app.fetch, port, hostname: remoteInfo.ip }, (info) => {
+            remoteListenerState.listening = true;
+            console.log(
+              `[bridge-server] tailscale remote on http://${remoteInfo.ip}:${info.port} (owner: ${remoteInfo.ownerLogin})`
+            );
+          });
+          srv.on("error", (err) => {
+            remoteListenerState.listening = false;
+            console.warn(`[bridge-server] tailscale listener skipped: ${err.message}`);
+          });
+          tsServer = srv;
+        } catch (err) {
+          console.warn(
+            `[bridge-server] tailscale listener failed: ${err instanceof Error ? err.message : String(err)}`
           );
-        });
-        tsServer.on("error", (err) => {
-          console.warn(`[bridge-server] tailscale listener skipped: ${err.message}`);
-        });
-        servers.push(tsServer);
-      } catch (err) {
-        console.warn(
-          `[bridge-server] tailscale listener failed: ${err instanceof Error ? err.message : String(err)}`
-        );
+        }
+      } else if (!want && tsServer) {
+        tsServer.close();
+        tsServer = null;
+        remoteListenerState.listening = false;
+        console.log("[bridge-server] tailscale remote listener closed");
       }
+    };
+    // HTTPS on the tailnet name (port+1) so the phone gets a secure origin for Web Push. Same app, same
+    // owner-only check: requests still come from the peer's Tailscale address.
+    const httpsPort = httpsPortFor(port);
+    let httpsServer: https.Server | null = null;
+    let httpsStarting = false;
+    const syncHttpsListener = async () => {
+      const { remoteAccess, phoneHttps } = getSettings().advanced;
+      const want = remoteAccess && phoneHttps && Boolean(remoteInfo?.ip && remoteInfo?.dnsName);
+      if (!want) {
+        if (httpsServer) {
+          httpsServer.close();
+          httpsServer = null;
+          remoteListenerState.httpsUrl = null;
+          console.log("[bridge-server] tailscale https listener closed");
+        }
+        return;
+      }
+      if (httpsStarting || !remoteInfo?.dnsName || !remoteInfo.ip) return;
+      httpsStarting = true;
+      try {
+        const tls = await ensureTailscaleCert(remoteInfo.dnsName);
+        if (!tls) return;
+        // The switch may have been turned off while the certificate was being fetched
+        const now = getSettings().advanced;
+        if (!now.remoteAccess || !now.phoneHttps) return;
+        remoteListenerState.certValidTo = tls.validTo.toISOString();
+        if (httpsServer) {
+          // Renewed certificate: swap it in without dropping connections
+          httpsServer.setSecureContext({ cert: tls.cert, key: tls.key });
+          return;
+        }
+        const srv = serve({
+          fetch: app.fetch,
+          port: httpsPort,
+          hostname: remoteInfo.ip,
+          createServer: https.createServer,
+          serverOptions: { cert: tls.cert, key: tls.key },
+        }) as unknown as https.Server;
+        srv.on("listening", () => {
+          remoteListenerState.httpsUrl = `https://${remoteInfo.dnsName}:${httpsPort}`;
+          console.log(`[bridge-server] tailscale https on ${remoteListenerState.httpsUrl} (cert until ${tls.validTo.toISOString()})`);
+        });
+        srv.on("error", (err) => {
+          remoteListenerState.httpsUrl = null;
+          console.warn(`[bridge-server] tailscale https listener skipped: ${err.message}`);
+        });
+        httpsServer = srv;
+      } catch (err) {
+        console.warn(`[bridge-server] tailscale https failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        httpsStarting = false;
+      }
+    };
+    if (remoteInfo?.dnsName) {
+      const existing = readTlsMaterial(remoteInfo.dnsName);
+      if (existing) remoteListenerState.certValidTo = existing.validTo.toISOString();
     }
+    syncRemoteListener();
+    void syncHttpsListener();
+    // tailscale cert only reissues inside the last 30 days, so a daily check keeps it renewed
+    const certTimer = setInterval(() => void syncHttpsListener(), 24 * 60 * 60_000);
+    certTimer.unref?.();
+    onSettingsChange((next, prev) => {
+      if (next.advanced.remoteAccess !== prev.advanced.remoteAccess) syncRemoteListener();
+      if (
+        next.advanced.remoteAccess !== prev.advanced.remoteAccess ||
+        next.advanced.phoneHttps !== prev.advanced.phoneHttps
+      ) {
+        void syncHttpsListener();
+      }
+    });
 
     const shutdown = () => {
       orchestrator.abortAll();
       terminals.disposeAll();
       killAllTrackedChildren();
       for (const s of servers) s.close();
+      tsServer?.close();
+      httpsServer?.close();
       db.close();
       process.exit(0);
     };

@@ -5,6 +5,8 @@ import "@xterm/xterm/css/xterm.css";
 import { RotateCw, Square, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { tr, useI18n } from "../i18n";
+import { ZLE_PASTE_HIGHLIGHT, buildTerminalTheme, resolveTerminalTheme, terminalOptionsFor, terminalSurface } from "./terminalTheme";
+import { useAppSettings } from "../settingsStore";
 
 interface TerminalPaneProps {
   projectId: string;
@@ -13,42 +15,12 @@ interface TerminalPaneProps {
   theme: "light" | "dark";
 }
 
-function buildTerminalTheme(theme: "light" | "dark") {
-  return theme === "dark"
-    ? {
-        background: "#161513",
-        foreground: "#ece7df",
-        cursor: "#d97757",
-        cursorAccent: "#161513",
-        selectionBackground: "rgba(217, 119, 87, 0.3)",
-      }
-    : {
-        background: "#ffffff",
-        foreground: "#1f1e1a",
-        cursor: "#d97757",
-        cursorAccent: "#ffffff",
-        selectionBackground: "rgba(217, 119, 87, 0.22)",
-        black: "#1f1e1a",
-        red: "#c93b2b",
-        green: "#1e7a3d",
-        yellow: "#9a6700",
-        blue: "#1d63d6",
-        magenta: "#8246af",
-        cyan: "#0f7b8a",
-        white: "#6c6960",
-        brightBlack: "#6c6960",
-        brightRed: "#d94a38",
-        brightGreen: "#248f48",
-        brightYellow: "#b07800",
-        brightBlue: "#2d74e8",
-        brightMagenta: "#9956cc",
-        brightCyan: "#1490a1",
-        brightWhite: "#1f1e1a",
-      };
-}
-
-export default function TerminalPane({ projectId, threadId, cwd, theme }: TerminalPaneProps) {
+export default function TerminalPane({ projectId, threadId, cwd, theme: appTheme }: TerminalPaneProps) {
   const { t } = useI18n();
+  const look = useAppSettings().device.terminal;
+  const theme = resolveTerminalTheme(look.theme, appTheme);
+  const lookRef = useRef(look);
+  lookRef.current = look;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -72,16 +44,29 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
     }
   }, [theme]);
 
+  // Font, size, line height, scrollback and cursor from Settings apply to the open terminal too
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const opts = terminalOptionsFor(look);
+    term.options.fontFamily = opts.fontFamily;
+    term.options.fontSize = opts.fontSize;
+    term.options.lineHeight = opts.lineHeight;
+    term.options.scrollback = opts.scrollback;
+    term.options.cursorBlink = opts.cursorBlink;
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // hidden pane
+    }
+  }, [look]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     const term = new Terminal({
-      cursorBlink: true,
-      fontSize: 12.5,
-      lineHeight: 1.35,
-      fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace',
-      scrollback: 3000,
+      ...terminalOptionsFor(lookRef.current),
       theme: buildTerminalTheme(themeRef.current),
     });
     const fit = new FitAddon();
@@ -156,6 +141,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
         cols: term.cols || 80,
         rows: term.rows || 24,
         forceNew: restartTick > 0,
+        zlePaste: ZLE_PASTE_HIGHLIGHT,
       })
       .then(({ session }) => {
         if (cancelled) return;
@@ -224,7 +210,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme }: Termin
   };
 
   return (
-    <div className="terminal-pane-root">
+    <div className="terminal-pane-root" style={{ "--term-bg": terminalSurface(theme) } as React.CSSProperties}>
       <div className="terminal-toolbar">
         <div className="terminal-cwd" title={sessionCwd}>
           <span className={`terminal-dot ${status}`} />

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { getSettings } from "../settings.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { AdapterRunOptions, AdapterRunResult, QuestionFieldItem, ToolEventItem, TurnUsage } from "../types.js";
 import {
-  DEFAULT_TURN_TIMEOUT_MS,
+  turnTimeoutMs,
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
@@ -165,9 +166,10 @@ interface WarmClaudeWorker {
   generation: number;
 }
 
-const MAX_WARM_CLAUDE_WORKERS = 4;
-const WORKER_IDLE_TTL_MS = 20 * 60_000;
-const BG_TASK_MAX_AGE_MS = DEFAULT_TURN_TIMEOUT_MS;
+// Pool size and idle time come from settings; 0 workers means close each worker as soon as its turn ends.
+const maxWarmWorkers = () => Math.max(1, getSettings().runs.warmClaudeWorkers);
+const workerIdleTtlMs = () =>
+  getSettings().runs.warmClaudeWorkers === 0 ? 0 : getSettings().runs.warmWorkerIdleMinutes * 60_000;
 const TERMINAL_BG_STATUSES = new Set(["completed", "failed", "stopped", "killed", "cancelled", "error"]);
 const warmWorkers = new Map<string, WarmClaudeWorker>();
 let claudeBinaryGeneration = 0;
@@ -217,7 +219,7 @@ export function getClaudeWorkerGenerationSummary(): { generation: number; total:
 }
 
 function pruneStaleBackgroundTasks(worker: WarmClaudeWorker): number {
-  const cutoff = Date.now() - BG_TASK_MAX_AGE_MS;
+  const cutoff = Date.now() - turnTimeoutMs();
   for (const [tid, startedAt] of worker.activeBackgroundTasks.entries()) {
     if (startedAt < cutoff) {
       worker.activeBackgroundTasks.delete(tid);
@@ -302,7 +304,7 @@ export function disposeIdleClaudeWorkersForThread(threadId: string): number {
 }
 
 function evictIdleWorkersIfNeeded() {
-  while (warmWorkers.size >= MAX_WARM_CLAUDE_WORKERS) {
+  while (warmWorkers.size >= maxWarmWorkers()) {
     let oldest: WarmClaudeWorker | null = null;
     for (const w of warmWorkers.values()) {
       if (w.busy || w.unsolicitedInFlight || pruneStaleBackgroundTasks(w) > 0) continue;
@@ -331,7 +333,7 @@ function scheduleWorkerIdle(worker: WarmClaudeWorker) {
     if (!worker.busy && !worker.unsolicitedInFlight && pruneStaleBackgroundTasks(worker) === 0) {
       disposeWorker(worker);
     }
-  }, WORKER_IDLE_TTL_MS);
+  }, workerIdleTtlMs());
   worker.idleTimer.unref?.();
 }
 
@@ -505,10 +507,10 @@ function attachTurnHandler(
 
   let timeoutTimer = setTimeout(() => {
     isError = true;
-    errorMessage = `Claude 실행 시간이 ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 60_000)}분을 초과해 중단했습니다.`;
+    errorMessage = `Claude 실행 시간이 ${Math.round(turnTimeoutMs() / 60_000)}분을 초과해 중단했습니다.`;
     disposeWorker(activeWorker);
     completeTurn(false);
-  }, DEFAULT_TURN_TIMEOUT_MS);
+  }, turnTimeoutMs());
   timeoutTimer.unref?.();
 
   if (turnOpts.signal) {
@@ -554,10 +556,10 @@ function attachTurnHandler(
       clearTimeout(timeoutTimer);
       timeoutTimer = setTimeout(() => {
         isError = true;
-        errorMessage = `Claude 실행 시간이 ${Math.round(DEFAULT_TURN_TIMEOUT_MS / 60_000)}분을 초과해 중단했습니다.`;
+        errorMessage = `Claude 실행 시간이 ${Math.round(turnTimeoutMs() / 60_000)}분을 초과해 중단했습니다.`;
         disposeWorker(activeWorker);
         completeTurn(false);
-      }, DEFAULT_TURN_TIMEOUT_MS);
+      }, turnTimeoutMs());
       timeoutTimer.unref?.();
 
       if (turnOpts.signal) {
@@ -830,7 +832,7 @@ export function ensureBridgeMcpConfig(threadId?: string | null): string | null {
   if (process.env.ELECTRON_RUN_AS_NODE === "1") {
     mcpEnv.ELECTRON_RUN_AS_NODE = "1";
   }
-  if (process.env.BRIDGE_ENABLE_COMPUTER_USE === "1") {
+  if (getSettings().advanced.computerUse) {
     mcpEnv.BRIDGE_ENABLE_COMPUTER_USE = "1";
   }
   const cfg = {

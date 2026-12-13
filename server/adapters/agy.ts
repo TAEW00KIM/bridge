@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { getSettings } from "../settings.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import type {
   TurnUsage,
 } from "../types.js";
 import {
-  DEFAULT_TURN_TIMEOUT_MS,
+  turnTimeoutMs,
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
@@ -334,7 +335,7 @@ export function getBridgeAcpMcpServers(threadId?: string | null): Array<Record<s
   if (process.env.ELECTRON_RUN_AS_NODE === "1") {
     envList.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
   }
-  if (process.env.BRIDGE_ENABLE_COMPUTER_USE === "1") {
+  if (getSettings().advanced.computerUse) {
     envList.push({ name: "BRIDGE_ENABLE_COMPUTER_USE", value: "1" });
   }
   return [
@@ -585,7 +586,7 @@ export class AgyAcpDaemon {
     return this.initPromise;
   }
 
-  protected rpc<T = unknown>(method: string, params: Record<string, unknown>, timeoutMs = DEFAULT_TURN_TIMEOUT_MS): Promise<T> {
+  protected rpc<T = unknown>(method: string, params: Record<string, unknown>, timeoutMs = turnTimeoutMs()): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (!this.child || this.child.exitCode !== null || this.child.killed) {
         reject(new Error("AGY ACP 데몬이 실행 중이 아닙니다."));
@@ -1121,7 +1122,7 @@ export class AgyAcpDaemon {
           }>(
             "session/prompt",
             { sessionId: activeSid, prompt: promptBlocks },
-            DEFAULT_TURN_TIMEOUT_MS
+            turnTimeoutMs()
           );
           trackedPrompt = promptRpc.catch(() => {});
           this.inflightPromptBySid.set(activeSid, trackedPrompt);

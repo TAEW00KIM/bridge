@@ -219,6 +219,10 @@ export interface HealthInfo {
   waitingApprovalIds?: string[];
   remoteUrl?: string | null;
   remoteDnsUrl?: string | null;
+  remoteListening?: boolean;
+  remoteHttpsUrl?: string | null;
+  certValidTo?: string | null;
+  certError?: string | null;
   tailscaleOwner?: string | null;
 }
 
@@ -250,17 +254,20 @@ export interface UsageLimitsReport {
 }
 
 export interface CliVersionEvent {
-  tool: "claude" | "agy";
+  tool: "claude" | "agy" | "codex";
   from: string | null;
   to: string;
   at: string;
   workers?: string;
+  notes?: { items: string[]; url: string | null };
 }
 
 export interface CliVersionsReport {
   state: {
     claude: { version: string | null; checkedAt: string | null };
     agy: { version: string | null; checkedAt: string | null };
+    /** Absent on older servers. */
+    codex?: { version: string | null; checkedAt: string | null };
     lastCheckAt: string | null;
     lastError: string | null;
     events: CliVersionEvent[];
@@ -358,6 +365,9 @@ export interface ModelOption {
   desc: string;
 }
 
+/** Codex model used before /api/providers answers; same as the server's fallback list default. */
+export const CODEX_FALLBACK_MODEL = "gpt-6.1-sol";
+
 export interface ProviderInfo {
   id: Provider;
   name: string;
@@ -365,6 +375,8 @@ export interface ProviderInfo {
   version: string;
   desc: string;
   models: ModelOption[];
+  /** Codex only: default model for new sessions (the list is in catalog priority order). */
+  defaultModel?: string;
 }
 
 export interface RuleFileStatus {
@@ -441,4 +453,59 @@ declare global {
       readClipboardImage?: () => Promise<{ name: string; dataUrl: string } | null>;
     };
   }
+}
+
+/** Server-wide settings (server/settings.ts). Secrets come back blank with a has* flag. */
+export type PushEvent = "done" | "error" | "permission" | "question" | "childReport";
+export interface AppSettings {
+  general: {
+    defaultProvider: Provider | "auto";
+    newSessionMode: ThreadMode;
+    busySendMode: "steer" | "queue" | "interrupt";
+    worktreeByDefault: boolean;
+    concurrentRunLimit: number;
+  };
+  models: {
+    claude: string;
+    agy: string;
+    codex: string;
+    primaryEffort: EffortLevel;
+    verifierEffort: EffortLevel;
+    claudePermMode: ClaudePermMode;
+    verifierProvider: Provider | "auto";
+    autoVerify: boolean;
+    allowTests: boolean;
+    verifyRecipient: "agent" | "user";
+  };
+  runs: { turnTimeoutMinutes: number; warmClaudeWorkers: number; warmWorkerIdleMinutes: number };
+  terminal: { maxSessions: number; idleMinutes: number };
+  notify: {
+    events: Record<PushEvent, boolean>;
+    doneMinSeconds: number;
+    webPush: boolean;
+    webhookUrl: string;
+    webhookToken: string;
+    hasWebhookToken: boolean;
+    sshHost: string;
+    sshEndpoint: string;
+    sshTokenPath: string;
+  };
+  advanced: {
+    cliUpdateMode: "on" | "record" | "off";
+    cliUpdateHours: number;
+    usagePollMinutes: number;
+    uploadMaxMB: number;
+    previewMaxMB: number;
+    remoteAccess: boolean;
+    phoneHttps: boolean;
+    computerUse: boolean;
+    browserPresets: string[];
+  };
+}
+export type DeepPartial<T> = { [K in keyof T]?: T[K] extends Array<unknown> ? T[K] : T[K] extends object ? DeepPartial<T[K]> : T[K] };
+export type AppSettingsPatch = DeepPartial<AppSettings>;
+
+export interface PushStatus {
+  publicKey: string;
+  subscriptions: Array<{ endpoint: string; label: string; createdAt: string }>;
 }

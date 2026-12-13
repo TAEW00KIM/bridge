@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getSettings } from "./settings.js";
 import type { Provider } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -20,6 +21,8 @@ export interface ProviderInfo {
   version: string;
   desc: string;
   models: ModelOption[];
+  /** Codex only: model new sessions get (newest sol in the catalog), since the list itself is in priority order. */
+  defaultModel?: string;
 }
 
 const CLAUDE_MODELS: ModelOption[] = [
@@ -29,7 +32,8 @@ const CLAUDE_MODELS: ModelOption[] = [
   { id: "haiku", label: "Claude Haiku", desc: "Quick edits and lightweight lookups" },
 ];
 
-const CODEX_MODELS: ModelOption[] = [
+// Used when `codex debug models` is unavailable or unparsable.
+export const FALLBACK_CODEX_MODELS: ModelOption[] = [
   { id: "gpt-6.1-sol", label: "Codex GPT-6.1 Sol", desc: "Independent code review, bug hunting, and test verification" },
   { id: "gpt-5.4", label: "Codex GPT-5.4", desc: "Reliable general-purpose coding and review" },
   { id: "o3", label: "OpenAI o3", desc: "Complex algorithms and deep reasoning" },
@@ -54,6 +58,74 @@ function describeAgyModel(id: string): string {
   if (id.includes("orchestrator")) return "Multi-step task orchestration";
   if (id.includes("claude")) return "Claude model via Antigravity";
   return "Antigravity model";
+}
+
+export interface CodexCatalogEntry {
+  slug?: unknown;
+  display_name?: unknown;
+  description?: unknown;
+  visibility?: unknown;
+  priority?: unknown;
+}
+
+/** Parse `codex debug models` JSON: visible ("list") models only, by priority. Empty on any parse problem. */
+export function parseCodexModelCatalog(stdout: string): ModelOption[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return [];
+  }
+  const list = (parsed as { models?: unknown })?.models;
+  if (!Array.isArray(list)) return [];
+  return (list as CodexCatalogEntry[])
+    .filter((m) => m && typeof m.slug === "string" && m.slug && m.visibility === "list")
+    .map((m, idx) => ({ m, idx, prio: typeof m.priority === "number" ? m.priority : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => a.prio - b.prio || a.idx - b.idx)
+    .map(({ m }) => ({
+      id: m.slug as string,
+      label: typeof m.display_name === "string" && m.display_name ? m.display_name : (m.slug as string),
+      desc: typeof m.description === "string" ? m.description : "",
+    }));
+}
+
+function compareVersionParts(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/** Newest "gpt-<version>-sol" model (6 < 6.1 < 6.2, compared part by part); first model if there is no sol. */
+export function pickDefaultCodexModel(models: ModelOption[]): string {
+  let best: { id: string; ver: number[] } | null = null;
+  for (const m of models) {
+    const match = m.id.match(/^gpt-(\d+(?:\.\d+)*)-sol$/);
+    if (!match) continue;
+    const ver = match[1].split(".").map(Number);
+    if (!best || compareVersionParts(ver, best.ver) > 0) best = { id: m.id, ver };
+  }
+  return best?.id ?? models[0]?.id ?? FALLBACK_CODEX_MODELS[0].id;
+}
+
+// Last codex default seen in the catalog, so sync callers (thread creation, adapter) agree with /api/providers.
+let codexDefaultModel = pickDefaultCodexModel(FALLBACK_CODEX_MODELS);
+
+export function getCodexDefaultModel(): string {
+  return codexDefaultModel;
+}
+
+async function loadCodexModels(codexBin: string): Promise<ModelOption[]> {
+  try {
+    // The catalog JSON carries long per-model instructions (about 0.9 MB in 0.177.4).
+    const { stdout } = await execFileAsync(codexBin, ["debug", "models"], { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
+    const parsed = parseCodexModelCatalog(stdout);
+    if (parsed.length > 0) return parsed;
+  } catch {
+    // fall back below
+  }
+  return FALLBACK_CODEX_MODELS;
 }
 
 async function checkVersion(bin: string, args = ["--version"]): Promise<{ ok: boolean; version: string }> {
@@ -90,22 +162,26 @@ export function detectInstalledProvidersSync(): Provider[] {
 }
 
 export function getDefaultProviderSync(): Provider {
-  const envPref = process.env.BRIDGE_DEFAULT_PROVIDER?.trim().toLowerCase();
-  if (envPref === "claude" || envPref === "agy" || envPref === "codex") return envPref;
+  // The settings default comes from BRIDGE_DEFAULT_PROVIDER until the user picks one
+  const pref = getSettings().general.defaultProvider;
+  if (pref !== "auto") return pref;
   const installed = detectInstalledProvidersSync();
   return installed[0] ?? "claude";
 }
 
 export function getDefaultVerifierSync(primary: Provider): Provider {
+  const pref = getSettings().models.verifierProvider;
+  if (pref !== "auto" && pref !== primary) return pref;
   const installed = detectInstalledProvidersSync().filter((p) => p !== primary);
   if (installed.length > 0) return installed[0];
   return primary === "claude" ? "codex" : "claude";
 }
 
 export function defaultModelForProvider(p: Provider): string {
-  if (p === "claude") return "sonnet";
-  if (p === "codex") return "gpt-6.1-sol";
-  return "gemini-4-neon-high";
+  const models = getSettings().models;
+  if (p === "claude") return models.claude || "sonnet";
+  if (p === "codex") return models.codex && models.codex !== "auto" ? models.codex : getCodexDefaultModel();
+  return models.agy || "gemini-4-neon-high";
 }
 
 export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]> {
@@ -123,6 +199,9 @@ export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]
     fs.existsSync(agyBin) ? checkVersion(agyBin) : checkVersion("agy"),
     checkVersion(codexBin),
   ]);
+
+  const codexModels = codexVer.ok ? await loadCodexModels(codexBin) : FALLBACK_CODEX_MODELS;
+  codexDefaultModel = pickDefaultCodexModel(codexModels);
 
   let agyModels = FALLBACK_AGY_MODELS;
   if (agyVer.ok) {
@@ -169,7 +248,8 @@ export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]
       installed: codexVer.ok,
       version: codexVer.version,
       desc: "Uses your ~/.codex/config.toml for independent review and implementation.",
-      models: CODEX_MODELS,
+      models: codexModels,
+      defaultModel: codexDefaultModel,
     },
   ];
 

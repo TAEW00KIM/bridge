@@ -22,7 +22,7 @@ const WHOIS_GRACE_TTL_MS = 60 * 60_000;
 const whoisCache = new Map<string, WhoisCacheEntry>();
 const whoisInFlight = new Map<string, Promise<WhoisCacheEntry | null>>();
 
-function resolveTailscaleBin(): string {
+export function resolveTailscaleBin(): string {
   const candidates = [
     "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",

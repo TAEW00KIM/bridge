@@ -1,11 +1,11 @@
 import { RefreshCw } from "lucide-react";
+import { useAppSettings } from "../settingsStore";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import { usageLevel, usedPctFromRemaining } from "../utils/mobileUi";
-import type { CliVersionsReport, LimitWindow, ProviderLimits, UsageLimitsReport } from "../types";
+import type { CliVersionEvent, CliVersionsReport, LimitWindow, ProviderLimits, UsageLimitsReport } from "../types";
 
-const POLL_MS = 3 * 60_000;
 
 function formatReset(iso: string | null, lang: "ko" | "en"): string {
   if (!iso) return "";
@@ -72,6 +72,7 @@ function WindowRow({
 }
 
 export function UsageLimits() {
+  const pollMs = (useAppSettings().server?.advanced.usagePollMinutes ?? 3) * 60_000;
   const { t, lang } = useI18n();
   const [limits, setLimits] = useState<UsageLimitsReport | null>(null);
   const [cli, setCli] = useState<CliVersionsReport | null>(null);
@@ -97,7 +98,7 @@ export function UsageLimits() {
     void load();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
-    }, POLL_MS);
+    }, pollMs);
     const onVisible = () => {
       if (document.visibilityState === "visible") void load();
     };
@@ -106,13 +107,19 @@ export function UsageLimits() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [load]);
+  }, [load, pollMs]);
 
-  const lastEvent = cli?.state.events.length ? cli.state.events[cli.state.events.length - 1] : null;
-  const toolName = (tool: "claude" | "agy") => (tool === "claude" ? "Claude Code" : "agy");
+  // Latest update per CLI, newest first.
+  const latestEvents: CliVersionEvent[] = [];
+  for (const ev of [...(cli?.state.events ?? [])].reverse()) {
+    if (!latestEvents.some((e) => e.tool === ev.tool)) latestEvents.push(ev);
+  }
+  const toolName = (tool: CliVersionEvent["tool"]) =>
+    tool === "claude" ? "Claude Code" : tool === "codex" ? "Codex" : "agy";
   const versions = [
     cli?.state.claude.version ? `Claude Code ${cli.state.claude.version}` : "",
     cli?.state.agy.version ? `agy ${cli.state.agy.version}` : "",
+    cli?.state.codex?.version ? `Codex ${cli.state.codex.version}` : "",
   ]
     .filter(Boolean)
     .join(", ");
@@ -140,15 +147,43 @@ export function UsageLimits() {
       {versions && (
         <div className="usage-cli" title={cli?.state.lastError ?? undefined}>
           {versions}
-          {lastEvent && (
-            <div className="usage-cli-event">
-              {t(
-                `${formatEventDate(lastEvent.at)} ${toolName(lastEvent.tool)} ${lastEvent.from ?? "?"} → ${lastEvent.to} 업데이트`,
-                `${formatEventDate(lastEvent.at)} ${toolName(lastEvent.tool)} ${lastEvent.from ?? "?"} → ${lastEvent.to} updated`
-              )}
-              {lastEvent.workers ? ` (${lastEvent.workers})` : ""}
-            </div>
-          )}
+          {latestEvents.map((ev) => {
+            const line = (
+              <>
+                {t(
+                  `${formatEventDate(ev.at)} ${toolName(ev.tool)} ${ev.from ?? "?"} → ${ev.to} 업데이트`,
+                  `${formatEventDate(ev.at)} ${toolName(ev.tool)} ${ev.from ?? "?"} → ${ev.to} updated`
+                )}
+                {ev.workers ? ` (${ev.workers})` : ""}
+              </>
+            );
+            const items = ev.notes?.items ?? [];
+            const url = ev.notes?.url ?? null;
+            if (items.length === 0 && !url) {
+              return (
+                <div key={ev.tool} className="usage-cli-event">
+                  {line}
+                </div>
+              );
+            }
+            return (
+              <details key={ev.tool} className="usage-cli-event usage-cli-notes">
+                <summary>{line}</summary>
+                {items.length > 0 && (
+                  <ul>
+                    {items.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+                {url && (
+                  <a href={url} target="_blank" rel="noreferrer">
+                    {t("변경 기록 전체 보기", "Full changelog")}
+                  </a>
+                )}
+              </details>
+            );
+          })}
         </div>
       )}
     </section>

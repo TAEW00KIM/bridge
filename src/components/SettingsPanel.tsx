@@ -1,0 +1,1230 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Bell,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  GitCompare,
+  Monitor,
+  Settings2,
+  SlidersHorizontal,
+  SquareTerminal,
+  Timer,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import { useI18n } from "../i18n";
+import {
+  currentPushBlocker,
+  currentPushSubscription,
+  notificationPermission,
+  playChime,
+  requestNotificationPermission,
+  showDesktopNotification,
+  subscribePush,
+  unsubscribePush,
+  type NotifyPermission,
+} from "../notifications";
+import { useAppSettings, type DeviceSettings } from "../settingsStore";
+import { TERMINAL_FONTS, type TerminalLook } from "./terminalTheme";
+import type { AppSettings, AppSettingsPatch, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
+
+export type ThemePref = "system" | "light" | "dark";
+
+export interface SettingsShellProps {
+  themePref: ThemePref;
+  setThemePref: (next: ThemePref) => void;
+  providers: ProviderInfo[];
+  sidebarWidth: number;
+  drawerWidth: number;
+  resetWidths: () => void;
+  health: {
+    remoteUrl?: string | null;
+    remoteDnsUrl?: string | null;
+    remoteListening?: boolean;
+    remoteHttpsUrl?: string | null;
+    certValidTo?: string | null;
+    certError?: string | null;
+  } | null;
+}
+
+/* ---------- controls ---------- */
+
+function Seg<T extends string | number>({
+  value,
+  options,
+  onChange,
+  label,
+}: {
+  value: T;
+  options: Array<{ id: T; label: string }>;
+  onChange: (next: T) => void;
+  label: string;
+}) {
+  return (
+    <div className="set-seg" role="radiogroup" aria-label={label}>
+      {options.map((opt) => (
+        <button
+          key={String(opt.id)}
+          type="button"
+          role="radio"
+          aria-checked={value === opt.id}
+          className={value === opt.id ? "active" : ""}
+          onClick={() => onChange(opt.id)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Toggle({ on, onChange, label, disabled }: { on: boolean; onChange: (next: boolean) => void; label: string; disabled?: boolean }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      disabled={disabled}
+      className={`set-switch ${on ? "on" : ""}`}
+      onClick={() => onChange(!on)}
+    >
+      <span />
+    </button>
+  );
+}
+
+function Select({
+  value,
+  options,
+  onChange,
+  label,
+}: {
+  value: string;
+  options: Array<{ id: string; label: string }>;
+  onChange: (next: string) => void;
+  label: string;
+}) {
+  const known = options.some((o) => o.id === value);
+  return (
+    <select className="set-select" aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
+      {!known && <option value={value}>{value}</option>}
+      {options.map((o) => (
+        <option key={o.id} value={o.id}>
+          {o.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** Number box that saves on blur or Enter, so typing "120" does not save 1 and 12 on the way. */
+function NumberField({
+  value,
+  unit,
+  onCommit,
+  label,
+  min,
+  max,
+  step,
+  width = 72,
+}: {
+  value: number;
+  unit?: string;
+  onCommit: (next: number) => void;
+  label: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  width?: number;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const n = Number(text);
+    if (!Number.isFinite(n) || text.trim() === "") {
+      setText(String(value));
+      return;
+    }
+    const clamped = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, n));
+    setText(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+  return (
+    <span className="set-number">
+      <input
+        type="number"
+        inputMode="decimal"
+        aria-label={label}
+        value={text}
+        min={min}
+        max={max}
+        step={step}
+        style={{ width }}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        }}
+      />
+      {unit && <span className="set-unit">{unit}</span>}
+    </span>
+  );
+}
+
+function TextField({
+  value,
+  onCommit,
+  label,
+  placeholder,
+  type = "text",
+  full,
+}: {
+  value: string;
+  onCommit: (next: string) => void;
+  label: string;
+  placeholder?: string;
+  type?: "text" | "password" | "url";
+  full?: boolean;
+}) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  return (
+    <input
+      className={`set-text ${full ? "set-text-full" : ""}`}
+      type={type}
+      aria-label={label}
+      value={text}
+      placeholder={placeholder}
+      autoComplete="off"
+      spellCheck={false}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => {
+        if (text !== value) onCommit(text.trim());
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+      }}
+    />
+  );
+}
+
+/* ---------- data ---------- */
+
+interface Row {
+  id: string;
+  label: string;
+  desc?: React.ReactNode;
+  control: React.ReactNode;
+  stack?: boolean;
+}
+
+interface Section {
+  id: string;
+  label: string;
+  icon: React.ReactNode;
+  rows: Row[];
+  extra?: React.ReactNode;
+}
+
+function usePushState() {
+  const [status, setStatus] = useState<PushStatus | null>(null);
+  const [subscribed, setSubscribed] = useState<string | null>(null);
+  const refresh = useCallback(() => {
+    api.pushStatus().then(setStatus).catch(() => {});
+    void currentPushSubscription().then((s) => setSubscribed(s?.endpoint ?? null));
+  }, []);
+  useEffect(refresh, [refresh]);
+  return { status, subscribed, refresh };
+}
+
+function useSections(props: SettingsShellProps): Section[] {
+  const { server, updateServer, device, updateDevice } = useAppSettings();
+  const { lang, setLang, t } = useI18n();
+  const [idle, setIdle] = useState<IdleCompactSettings | null>(null);
+  const [agy, setAgy] = useState<string | null | undefined>(undefined);
+  const [permission, setPermission] = useState<NotifyPermission>(() => notificationPermission());
+  const [pushMsg, setPushMsg] = useState("");
+  const [pushBusy, setPushBusy] = useState(false);
+  const push = usePushState();
+
+  useEffect(() => {
+    api.getIdleCompactSettings().then((r) => setIdle(r.settings)).catch(() => {});
+    api.getAgyCompact().then((r) => setAgy(r.settings.threshold)).catch(() => setAgy(null));
+  }, []);
+
+  if (!server) return [];
+  const s = server;
+  const patch = (p: AppSettingsPatch) => void updateServer(p);
+  const dev = (p: Partial<DeviceSettings>) => updateDevice(p);
+  const term = (p: Partial<TerminalLook>) => updateDevice({ terminal: p });
+  const patchIdle = (p: Partial<IdleCompactSettings>) => {
+    if (idle) setIdle({ ...idle, ...p });
+    api.updateIdleCompactSettings(p).then((r) => setIdle(r.settings)).catch(() => {});
+  };
+
+  const modelOptions = (id: Provider) =>
+    (props.providers.find((p) => p.id === id)?.models ?? []).map((m) => ({ id: m.id, label: m.label || m.id }));
+  const codexDefault = props.providers.find((p) => p.id === "codex")?.defaultModel ?? "";
+  const effortOpts: Array<{ id: AppSettings["models"]["primaryEffort"]; label: string }> = [
+    { id: "low", label: "low" },
+    { id: "medium", label: "medium" },
+    { id: "high", label: "high" },
+    { id: "max", label: "max" },
+  ];
+  const lineKey = Math.abs(device.chatLineHeight - 1.55) < 0.05 ? "tight" : Math.abs(device.chatLineHeight - 1.9) < 0.05 ? "loose" : "normal";
+  const newSessions = t(
+    "새 프로젝트의 첫 세션, Go 팔레트와 Main이 만드는 세션에 씁니다. 새 세션 메뉴의 이름 붙은 조합은 그대로입니다.",
+    "Used for a new project's first session and for sessions made from the Go palette or by Main. Named combinations in the new-session menu keep their own values."
+  );
+
+  const blocker = currentPushBlocker();
+  const blockerText: Record<NonNullable<typeof blocker>, string> = {
+    insecure: props.health?.remoteHttpsUrl
+      ? t(
+          `푸시는 https 주소에서만 켤 수 있습니다. 휴대폰에서 ${props.health.remoteHttpsUrl} 을 열고 홈 화면에 추가한 뒤 여기서 켜 주세요.`,
+          `Push needs https. Open ${props.health.remoteHttpsUrl} on the phone, add it to the Home Screen, then turn this on there.`
+        )
+      : t(
+          "푸시는 https 주소로 연 Bridge에서만 켤 수 있습니다. 고급의 \"휴대폰용 https 주소\"를 켜면 주소가 생깁니다.",
+          "Push needs Bridge opened over https. Turn on \"Phone https address\" in Advanced to get one."
+        ),
+    "ios-not-installed": t(
+      "iPhone과 iPad는 Safari 공유 메뉴의 \"홈 화면에 추가\"로 설치한 Bridge에서만 푸시를 받을 수 있습니다.",
+      "On iPhone and iPad, add Bridge to the Home Screen from Safari's share menu first."
+    ),
+    "ios-too-old": t("iOS 16.4 이상에서만 웹 푸시를 받을 수 있습니다.", "Web push needs iOS 16.4 or later."),
+    unsupported: t(
+      "이 화면에서는 푸시를 쓸 수 없습니다. 데스크톱 앱은 위의 데스크톱 알림을 씁니다.",
+      "Push is not available here. The desktop app uses desktop notifications above."
+    ),
+  };
+  const subs = push.status?.subscriptions ?? [];
+
+  return [
+    {
+      id: "general",
+      label: t("일반", "General"),
+      icon: <Settings2 size={15} />,
+      rows: [
+        {
+          id: "lang",
+          label: t("언어", "Language"),
+          desc: t("이 기기에만 적용됩니다.", "This device only."),
+          control: <Seg label="lang" value={lang} onChange={setLang} options={[{ id: "ko", label: "한국어" }, { id: "en", label: "English" }]} />,
+        },
+        {
+          id: "provider",
+          label: t("기본 제공자", "Default provider"),
+          desc: t("새 프로젝트와 새 세션이 처음 쓰는 CLI", "CLI used by new projects and sessions"),
+          control: (
+            <Seg
+              label="provider"
+              value={s.general.defaultProvider}
+              onChange={(v) => patch({ general: { defaultProvider: v } })}
+              options={[
+                { id: "auto", label: t("자동", "Auto") },
+                { id: "claude", label: "Claude" },
+                { id: "agy", label: "Antigravity" },
+                { id: "codex", label: "Codex" },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "mode",
+          label: t("새 세션 유형", "New session type"),
+          desc: t("유형을 고르지 않고 만든 세션에 씁니다. 페어는 다른 제공자가 검증합니다.", "Used when a session is created without picking a type. Pair adds a reviewer."),
+          control: (
+            <Seg
+              label="mode"
+              value={s.general.newSessionMode}
+              onChange={(v) => patch({ general: { newSessionMode: v } })}
+              options={[{ id: "pair", label: t("페어", "Pair") }, { id: "single", label: t("단일", "Single") }]}
+            />
+          ),
+        },
+        {
+          id: "busy",
+          label: t("실행 중에 보내면", "Sending while running"),
+          desc: t("입력창 옆에서 바꾼 값도 여기에 저장됩니다.", "The choice next to the input box is saved here too."),
+          control: (
+            <Seg
+              label="busy"
+              value={s.general.busySendMode}
+              onChange={(v) => patch({ general: { busySendMode: v } })}
+              options={[
+                { id: "steer", label: t("끼어들기", "Steer") },
+                { id: "queue", label: t("대기열", "Queue") },
+                { id: "interrupt", label: t("중단 후 전송", "Interrupt") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "worktree",
+          label: t("새 세션을 독립 worktree로", "New sessions in a git worktree"),
+          desc: t("새 세션 메뉴의 체크 상자가 처음부터 켜져 있습니다.", "Pre-checks the option in the new-session menu."),
+          control: <Toggle label="worktree" on={s.general.worktreeByDefault} onChange={(v) => patch({ general: { worktreeByDefault: v } })} />,
+        },
+        {
+          id: "runwarn",
+          label: t("동시 실행 상한", "Concurrent run limit"),
+          desc: t(
+            "이만큼 세션이 동시에 돌고 있으면 보낼 때 메모리 경고를 띄웁니다. 보내는 것을 막지는 않습니다.",
+            "Warns about memory when this many sessions run at once. Sending is not blocked."
+          ),
+          control: (
+            <NumberField
+              label="runwarn"
+              value={s.general.concurrentRunLimit}
+              onCommit={(v) => patch({ general: { concurrentRunLimit: v } })}
+              min={1}
+              max={20}
+              unit={t("개", "runs")}
+              width={56}
+            />
+          ),
+        },
+      ],
+    },
+    {
+      id: "display",
+      label: t("화면", "Appearance"),
+      icon: <Monitor size={15} />,
+      rows: [
+        {
+          id: "theme",
+          label: t("테마", "Theme"),
+          control: (
+            <Seg
+              label="theme"
+              value={props.themePref}
+              onChange={props.setThemePref}
+              options={[
+                { id: "system", label: t("자동", "System") },
+                { id: "light", label: t("밝게", "Light") },
+                { id: "dark", label: t("어둡게", "Dark") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "chatsize",
+          label: t("채팅 글자 크기", "Chat text size"),
+          desc: t("응답 본문에 적용됩니다. 기본 14. 화면 설정은 이 기기에만 적용됩니다.", "Reply text. Default 14. Appearance is per device."),
+          control: (
+            <Seg label="size" value={device.chatSize} onChange={(v) => dev({ chatSize: v })} options={[13, 14, 15, 16, 17].map((n) => ({ id: n, label: `${n}` }))} />
+          ),
+        },
+        {
+          id: "line",
+          label: t("줄 간격", "Line spacing"),
+          control: (
+            <Seg
+              label="line"
+              value={lineKey}
+              onChange={(v) => dev({ chatLineHeight: v === "tight" ? 1.55 : v === "loose" ? 1.9 : 24 / 14 })}
+              options={[
+                { id: "tight", label: t("좁게", "Tight") },
+                { id: "normal", label: t("보통", "Normal") },
+                { id: "loose", label: t("넓게", "Loose") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "chatfont",
+          label: t("채팅 글꼴", "Chat font"),
+          control: (
+            <Seg
+              label="chatfont"
+              value={device.chatFont}
+              onChange={(v) => dev({ chatFont: v })}
+              options={[
+                { id: "system", label: t("고딕 (시스템)", "Sans (system)") },
+                { id: "serif", label: t("명조", "Serif") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "codefont",
+          label: t("코드 글꼴", "Code font"),
+          desc: t("코드 블록과 도구 실행 줄", "Code blocks and tool rows"),
+          control: (
+            <span className="set-inline">
+              <Select
+                label="codefont"
+                value={device.codeFont}
+                onChange={(v) => dev({ codeFont: v as DeviceSettings["codeFont"] })}
+                options={[
+                  { id: "ui-mono", label: "SF Mono" },
+                  { id: "jetbrains", label: "JetBrains Mono" },
+                  { id: "menlo", label: "Menlo" },
+                ]}
+              />
+              <NumberField label="codesize" value={device.codeSize} onCommit={(v) => dev({ codeSize: v })} min={10} max={18} step={0.5} unit="px" width={56} />
+            </span>
+          ),
+        },
+        {
+          id: "widths",
+          label: t("사이드바와 오른쪽 패널 폭", "Sidebar and panel width"),
+          desc: t(
+            `지금 ${props.sidebarWidth}px, ${props.drawerWidth}px. 끌어서 바꾼 폭을 268px, 480px로 되돌립니다.`,
+            `Now ${props.sidebarWidth}px and ${props.drawerWidth}px. Resets to 268px and 480px.`
+          ),
+          control: (
+            <button type="button" className="set-btn" onClick={props.resetWidths}>
+              {t("되돌리기", "Reset")}
+            </button>
+          ),
+        },
+      ],
+      extra: (
+        <div className="set-preview" aria-label={t("미리보기", "Preview")}>
+          <div className="set-preview-label">{t("미리보기", "Preview")}</div>
+          <div className="md-body">
+            <p>
+              {t("테스트 47건이 모두 통과했습니다. ", "All 47 tests passed. ")}
+              <code>compact-policy.ts</code>
+              {t("가 압축 기준을 설정에서 읽도록 바꿨고, 남은 일은 두 가지입니다.", " now reads the threshold from settings. Two things remain:")}
+            </p>
+            <ul>
+              <li>{t("휴대폰 폭에서 저장 버튼 위치 확인", "Check the save button on phone widths")}</li>
+              <li>{t("이전 설정값을 새 형식으로 옮기기", "Migrate stored values to the new format")}</li>
+            </ul>
+          </div>
+        </div>
+      ),
+    },
+    {
+      id: "models",
+      label: t("모델", "Models"),
+      icon: <Cpu size={15} />,
+      rows: [
+        {
+          id: "claudeModel",
+          label: t("Claude 기본 모델", "Claude default model"),
+          desc: newSessions,
+          control: <Select label="claudeModel" value={s.models.claude} onChange={(v) => patch({ models: { claude: v } })} options={modelOptions("claude")} />,
+        },
+        {
+          id: "agyModel",
+          label: t("Antigravity 기본 모델", "Antigravity default model"),
+          control: <Select label="agyModel" value={s.models.agy} onChange={(v) => patch({ models: { agy: v } })} options={modelOptions("agy")} />,
+        },
+        {
+          id: "codexModel",
+          label: t("Codex 기본 모델", "Codex default model"),
+          desc: t("자동은 CLI 목록에서 가장 새 Sol을 고릅니다.", "Auto picks the newest Sol from the CLI catalog."),
+          control: (
+            <Select
+              label="codexModel"
+              value={s.models.codex}
+              onChange={(v) => patch({ models: { codex: v } })}
+              options={[{ id: "auto", label: codexDefault ? t(`자동 (${codexDefault})`, `Auto (${codexDefault})`) : t("자동", "Auto") }, ...modelOptions("codex")]}
+            />
+          ),
+        },
+        {
+          id: "primaryEffort",
+          label: t("구현 추론 강도", "Implementer effort"),
+          control: <Seg label="primaryEffort" value={s.models.primaryEffort} onChange={(v) => patch({ models: { primaryEffort: v } })} options={effortOpts} />,
+        },
+        {
+          id: "permMode",
+          label: t("Claude 권한 모드", "Claude permission mode"),
+          desc: t("새 세션이 도구를 쓸 때 묻는 방식", "How new sessions ask before using tools"),
+          control: (
+            <Select
+              label="permMode"
+              value={s.models.claudePermMode}
+              onChange={(v) => patch({ models: { claudePermMode: v as AppSettings["models"]["claudePermMode"] } })}
+              options={[
+                { id: "auto", label: t("자동", "Auto") },
+                { id: "acceptEdits", label: t("편집은 허용", "Accept edits") },
+                { id: "plan", label: t("계획만", "Plan only") },
+                { id: "dontAsk", label: t("묻지 않음", "Don't ask") },
+              ]}
+            />
+          ),
+        },
+      ],
+    },
+    {
+      id: "pair",
+      label: t("페어 검증", "Pair review"),
+      icon: <GitCompare size={15} />,
+      rows: [
+        {
+          id: "verifier",
+          label: t("검증 제공자", "Reviewer provider"),
+          desc: t("구현과 같은 제공자를 고르면 설치된 다른 제공자를 씁니다.", "If it matches the implementer, another installed CLI is used."),
+          control: (
+            <Select
+              label="verifier"
+              value={s.models.verifierProvider}
+              onChange={(v) => patch({ models: { verifierProvider: v as AppSettings["models"]["verifierProvider"] } })}
+              options={[
+                { id: "auto", label: t("자동 (설치된 다른 제공자)", "Auto (another installed CLI)") },
+                { id: "claude", label: "Claude" },
+                { id: "agy", label: "Antigravity" },
+                { id: "codex", label: "Codex" },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "verifierEffort",
+          label: t("검증 추론 강도", "Reviewer effort"),
+          control: <Seg label="verifierEffort" value={s.models.verifierEffort} onChange={(v) => patch({ models: { verifierEffort: v } })} options={effortOpts} />,
+        },
+        {
+          id: "autoVerify",
+          label: t("구현이 끝나면 바로 검증", "Review automatically after each run"),
+          control: <Toggle label="autoVerify" on={s.models.autoVerify} onChange={(v) => patch({ models: { autoVerify: v } })} />,
+        },
+        {
+          id: "allowTests",
+          label: t("검증 중 테스트 실행 허용", "Let the reviewer run tests"),
+          control: <Toggle label="allowTests" on={s.models.allowTests} onChange={(v) => patch({ models: { allowTests: v } })} />,
+        },
+        {
+          id: "recipient",
+          label: t("검증 결과를 받는 쪽", "Review goes to"),
+          desc: t("구현 에이전트에게 넘기면 바로 고칩니다.", "Sending it to the implementer lets it fix things right away."),
+          control: (
+            <Seg
+              label="recipient"
+              value={s.models.verifyRecipient}
+              onChange={(v) => patch({ models: { verifyRecipient: v } })}
+              options={[{ id: "agent", label: t("구현 에이전트", "Implementer") }, { id: "user", label: t("나", "Me") }]}
+            />
+          ),
+        },
+      ],
+    },
+    {
+      id: "runs",
+      label: t("실행과 압축", "Runs and compaction"),
+      icon: <Timer size={15} />,
+      rows: [
+        {
+          id: "turnTimeout",
+          label: t("한 번 실행의 제한 시간", "Run time limit"),
+          desc: t("넘으면 실행을 끊고 본문 끝에 사유를 남깁니다. 다음 실행부터 적용됩니다.", "Longer runs stop with a reason. Applies from the next run."),
+          control: (
+            <NumberField label="turnTimeout" value={s.runs.turnTimeoutMinutes} onCommit={(v) => patch({ runs: { turnTimeoutMinutes: v } })} min={10} max={1440} unit={t("분", "min")} />
+          ),
+        },
+        {
+          id: "idle",
+          label: t("유휴 자동 압축", "Idle auto-compact"),
+          desc: t("프롬프트 캐시(1시간)가 끝나기 전에 오래 쉬는 큰 세션을 압축합니다.", "Compacts large idle sessions before the 1h prompt cache expires."),
+          control: <Toggle label="idle" on={idle?.enabled ?? false} disabled={!idle} onChange={(v) => patchIdle({ enabled: v })} />,
+        },
+        {
+          id: "idleMinutes",
+          label: t("쉬는 시간 기준", "Idle for"),
+          control: <NumberField label="idleMinutes" value={idle?.idleMinutes ?? 54} onCommit={(v) => patchIdle({ idleMinutes: v })} min={15} max={480} unit={t("분", "min")} />,
+        },
+        {
+          id: "idleTokens",
+          label: t("압축할 최소 크기", "Minimum context"),
+          desc: t("이보다 작은 세션은 건너뜁니다.", "Smaller sessions are skipped."),
+          control: (
+            <span className="set-inline">
+              <span className="set-unit">Claude</span>
+              <NumberField label="minTokens" value={idle?.minTokens ?? 200000} onCommit={(v) => patchIdle({ minTokens: v })} min={50000} max={1000000} step={10000} width={92} />
+              <span className="set-unit">AGY</span>
+              <NumberField label="agyMinTokens" value={idle?.agyMinTokens ?? 524288} onCommit={(v) => patchIdle({ agyMinTokens: v })} min={50000} max={1000000} step={10000} width={92} />
+            </span>
+          ),
+        },
+        {
+          id: "agyCompact",
+          label: t("Antigravity 자동 압축 기준", "Antigravity auto-compact at"),
+          desc: t("토큰 수, 512K 같은 표기, 50% 같은 비율. 비우면 AGY 기본값을 씁니다.", "Tokens, 512K, or a percentage. Empty uses the AGY default."),
+          control: (
+            <TextField
+              label="agyCompact"
+              value={agy ?? ""}
+              placeholder={t("AGY 기본", "AGY default")}
+              onCommit={(v) => {
+                api
+                  .setAgyCompact(v ? v : null)
+                  .then((r) => setAgy(r.settings.threshold))
+                  .catch(() => api.getAgyCompact().then((r) => setAgy(r.settings.threshold)).catch(() => {}));
+              }}
+            />
+          ),
+        },
+        {
+          id: "claudeCompact",
+          label: t("Claude 자동 압축 시점", "Claude auto-compact at"),
+          desc: t("컨텍스트 막대에 표시하는 기준입니다.", "Threshold shown on the context bar."),
+          control: <span className="set-readonly">{t("컨텍스트의 70%", "70% of context")}</span>,
+        },
+        {
+          id: "warm",
+          label: t("미리 띄워 둘 Claude 프로세스", "Warm Claude workers"),
+          desc: t("많을수록 다음 응답이 빨리 시작하고 메모리를 더 씁니다. 0이면 응답마다 닫습니다.", "More start replies faster and use more memory. 0 closes each one after its reply."),
+          control: (
+            <span className="set-inline">
+              <NumberField label="warmWorkers" value={s.runs.warmClaudeWorkers} onCommit={(v) => patch({ runs: { warmClaudeWorkers: v } })} min={0} max={8} unit={t("개", "")} width={52} />
+              <NumberField
+                label="warmIdle"
+                value={s.runs.warmWorkerIdleMinutes}
+                onCommit={(v) => patch({ runs: { warmWorkerIdleMinutes: v } })}
+                min={1}
+                max={240}
+                unit={t("분 뒤 정리", "min idle")}
+                width={52}
+              />
+            </span>
+          ),
+        },
+      ],
+    },
+    {
+      id: "terminal",
+      label: t("터미널", "Terminal"),
+      icon: <SquareTerminal size={15} />,
+      rows: [
+        {
+          id: "termFont",
+          label: t("글꼴과 크기", "Font and size"),
+          desc: t("열려 있는 터미널에도 바로 적용됩니다. 화면 설정이라 이 기기에만 적용됩니다.", "Applies to open terminals right away. Per device."),
+          control: (
+            <span className="set-inline">
+              <Select
+                label="termFont"
+                value={device.terminal.font}
+                onChange={(v) => term({ font: v as TerminalLook["font"] })}
+                options={[
+                  { id: "jetbrains", label: "JetBrains Mono" },
+                  { id: "sfmono", label: "SF Mono" },
+                  { id: "menlo", label: "Menlo" },
+                ]}
+              />
+              <NumberField label="termSize" value={device.terminal.fontSize} onCommit={(v) => term({ fontSize: v })} min={9} max={24} step={0.5} unit="px" width={60} />
+            </span>
+          ),
+        },
+        {
+          id: "termLine",
+          label: t("줄 간격", "Line height"),
+          control: (
+            <Seg
+              label="termLine"
+              value={device.terminal.lineHeight}
+              onChange={(v) => term({ lineHeight: v })}
+              options={[
+                { id: 1.2, label: t("좁게", "Tight") },
+                { id: 1.35, label: t("보통", "Normal") },
+                { id: 1.5, label: t("넓게 (기본)", "Roomy (default)") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "termTheme",
+          label: t("색 테마", "Color theme"),
+          desc: t("앱을 따라가면 밝게와 어둡게가 앱 테마와 함께 바뀝니다.", "Following the app switches with the app theme."),
+          control: (
+            <Seg
+              label="termTheme"
+              value={device.terminal.theme}
+              onChange={(v) => term({ theme: v })}
+              options={[
+                { id: "app", label: t("앱 따라가기", "Match app") },
+                { id: "light", label: t("밝게", "Light") },
+                { id: "dark", label: t("어둡게", "Dark") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "termBlink",
+          label: t("커서 깜빡임", "Blinking cursor"),
+          control: <Toggle label="termBlink" on={device.terminal.cursorBlink} onChange={(v) => term({ cursorBlink: v })} />,
+        },
+        {
+          id: "scrollback",
+          label: t("되돌려 볼 줄 수", "Scrollback"),
+          control: <NumberField label="scrollback" value={device.terminal.scrollback} onCommit={(v) => term({ scrollback: Math.round(v) })} min={500} max={100000} step={500} unit={t("줄", "lines")} width={84} />,
+        },
+        {
+          id: "termLimits",
+          label: t("동시 터미널과 자동 종료", "Terminals and idle close"),
+          desc: t("넘으면 가장 오래 안 쓴 터미널을 닫고, 보는 사람 없이 이 시간이 지나면 닫습니다.", "Beyond the limit the least recently used terminal closes; unwatched terminals close after this long."),
+          control: (
+            <span className="set-inline">
+              <NumberField label="termMax" value={s.terminal.maxSessions} onCommit={(v) => patch({ terminal: { maxSessions: v } })} min={1} max={32} unit={t("개", "")} width={52} />
+              <NumberField label="termIdle" value={s.terminal.idleMinutes} onCommit={(v) => patch({ terminal: { idleMinutes: v } })} min={5} max={1440} unit={t("분", "min")} width={60} />
+            </span>
+          ),
+        },
+      ],
+      extra: <TerminalPreview look={device.terminal} />,
+    },
+    {
+      id: "notify",
+      label: t("알림", "Notifications"),
+      icon: <Bell size={15} />,
+      rows: [
+        {
+          id: "desktop",
+          label: t("이 기기의 데스크톱 알림", "Desktop notifications on this device"),
+          desc:
+            permission === "granted"
+              ? t("시스템 알림으로 알려 줍니다.", "Shown as system notifications.")
+              : permission === "denied"
+                ? t("시스템 설정에서 Bridge 알림이 막혀 있습니다.", "Notifications are blocked in system settings.")
+                : permission === "unsupported"
+                  ? t("이 화면에서는 시스템 알림을 쓸 수 없습니다.", "System notifications are not available here.")
+                  : t("처음 켤 때 알림 권한을 묻습니다.", "Asks for permission the first time."),
+          control: (
+            <Seg
+              label="desktop"
+              value={device.notifyDesktop}
+              onChange={(v) => {
+                dev({ notifyDesktop: v });
+                if (v !== "off" && notificationPermission() === "default") {
+                  void requestNotificationPermission().then(setPermission);
+                }
+              }}
+              options={[
+                { id: "off", label: t("끔", "Off") },
+                { id: "hidden", label: t("창이 가려졌을 때", "When hidden") },
+                { id: "always", label: t("항상", "Always") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "scope",
+          label: t("알림 받을 세션", "Sessions to notify"),
+          control: (
+            <Seg
+              label="scope"
+              value={device.notifyScope}
+              onChange={(v) => dev({ notifyScope: v })}
+              options={[
+                { id: "current", label: t("보고 있는 세션", "Current") },
+                { id: "all", label: t("모든 세션", "All") },
+              ]}
+            />
+          ),
+        },
+        {
+          id: "sound",
+          label: t("알림 소리", "Sound"),
+          desc: t("Bridge 창이 열려 있을 때 짧은 소리를 냅니다.", "Plays a short chime while Bridge is open."),
+          control: (
+            <span className="set-inline">
+              <button type="button" className="set-btn" onClick={() => playChime("ok")}>
+                {t("들어 보기", "Preview")}
+              </button>
+              <Toggle label="sound" on={device.notifySound} onChange={(v) => dev({ notifySound: v })} />
+            </span>
+          ),
+        },
+        {
+          id: "desktopTest",
+          label: t("데스크톱 알림 시험", "Test desktop notification"),
+          desc: t("창을 보고 있으면 \"항상\"일 때만 뜹니다.", "While the window is in front it only shows with \"Always\"."),
+          control: (
+            <button
+              type="button"
+              className="set-btn"
+              onClick={() => {
+                void requestNotificationPermission().then((p) => {
+                  setPermission(p);
+                  // Round trip through the server so the real notification path is exercised
+                  void api.notifyTest().catch(() => {
+                    showDesktopNotification(t("Bridge 알림 시험", "Bridge test notification"), t("서버에 닿지 못했습니다.", "Could not reach the server."));
+                  });
+                });
+              }}
+            >
+              {t("보내 보기", "Send")}
+            </button>
+          ),
+        },
+        {
+          id: "events",
+          label: t("휴대폰으로 보낼 알림", "Push these to the phone"),
+          stack: true,
+          control: (
+            <div className="set-checks">
+              {(
+                [
+                  ["done", t("작업 완료", "Run finished")],
+                  ["error", t("실행 오류", "Run error")],
+                  ["permission", t("승인 요청", "Approval needed")],
+                  ["question", t("선택 요청", "Choice needed")],
+                  ["childReport", t("하위 세션 보고", "Sub-session report")],
+                ] as const
+              ).map(([id, label]) => (
+                <label key={id} className="set-check">
+                  <input type="checkbox" checked={s.notify.events[id]} onChange={(e) => patch({ notify: { events: { [id]: e.target.checked } } })} />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          ),
+        },
+        {
+          id: "doneMin",
+          label: t("완료 푸시는 이만큼 걸린 작업만", "Finished pushes only after"),
+          desc: t("짧은 응답마다 휴대폰이 울리지 않게 합니다.", "Keeps short replies from buzzing the phone."),
+          control: <NumberField label="doneMin" value={s.notify.doneMinSeconds} onCommit={(v) => patch({ notify: { doneMinSeconds: v } })} min={0} max={3600} unit={t("초", "s")} width={64} />,
+        },
+        {
+          id: "webpush",
+          label: t("이 기기에서 푸시 받기", "Push to this device"),
+          desc: blocker
+            ? blockerText[blocker]
+            : push.subscribed
+              ? t("이 기기는 푸시를 받고 있습니다.", "This device receives pushes.")
+              : t("Bridge 창이 닫혀 있어도 알림을 받습니다.", "Get notified even when Bridge is closed."),
+          control: (
+            <button
+              type="button"
+              className="set-btn"
+              disabled={Boolean(blocker) || pushBusy || !push.status}
+              onClick={() => {
+                setPushBusy(true);
+                setPushMsg("");
+                const op = push.subscribed ? unsubscribePush() : subscribePush(push.status!.publicKey).then(() => undefined);
+                op.then(() => {
+                  if (!s.notify.webPush) patch({ notify: { webPush: true } });
+                })
+                  .catch((err: unknown) => {
+                    const code = err instanceof Error ? err.message : String(err);
+                    setPushMsg(
+                      code === "permission-denied"
+                        ? t("알림 권한이 거부되었습니다. 기기 설정에서 Bridge 알림을 허용해 주세요.", "Permission denied. Allow Bridge notifications in device settings.")
+                        : t(`푸시를 켜지 못했습니다: ${code}`, `Could not enable push: ${code}`)
+                    );
+                  })
+                  .finally(() => {
+                    setPushBusy(false);
+                    setPermission(notificationPermission());
+                    push.refresh();
+                  });
+              }}
+            >
+              {push.subscribed ? t("끄기", "Turn off") : t("켜기", "Turn on")}
+            </button>
+          ),
+        },
+        {
+          id: "devices",
+          label: t("푸시를 받는 기기", "Devices receiving push"),
+          desc: (
+            <>
+              {subs.length === 0
+                ? t("아직 없습니다.", "None yet.")
+                : subs.map((d) => `${d.label || t("기기", "Device")} (${new Date(d.createdAt).toLocaleDateString(lang === "ko" ? "ko-KR" : "en-US")})`).join(", ")}
+              {pushMsg && <div className="set-msg">{pushMsg}</div>}
+            </>
+          ),
+          control: (
+            <button
+              type="button"
+              className="set-btn"
+              disabled={subs.length === 0 && !s.notify.webhookUrl && !s.notify.sshHost}
+              onClick={() => {
+                setPushMsg("");
+                api
+                  .pushTest()
+                  .then((r) => setPushMsg(describePushResults(r.results, subs, t)))
+                  .catch((err) => setPushMsg(String(err instanceof Error ? err.message : err)));
+              }}
+            >
+              {t("시험 푸시 보내기", "Send test push")}
+            </button>
+          ),
+        },
+        {
+          id: "webhook",
+          label: t("웹훅으로도 보내기", "Also send to a webhook"),
+          desc: t("ntfy 같은 알림 서비스 주소. title, body, level을 JSON으로 보냅니다.", "A notification service URL such as ntfy. Sends title, body and level as JSON."),
+          stack: true,
+          control: (
+            <div className="set-fields">
+              <TextField label="webhookUrl" type="url" full value={s.notify.webhookUrl} placeholder="https://" onCommit={(v) => patch({ notify: { webhookUrl: v } })} />
+              <TextField
+                label="webhookToken"
+                type="password"
+                full
+                value=""
+                placeholder={s.notify.hasWebhookToken ? t("토큰 저장됨 (바꾸려면 입력)", "Token saved (type to replace)") : t("Bearer 토큰 (선택)", "Bearer token (optional)")}
+                onCommit={(v) => {
+                  if (v) patch({ notify: { webhookToken: v } });
+                }}
+              />
+            </div>
+          ),
+        },
+        {
+          id: "ssh",
+          label: t("SSH 중계로 보내기", "Send through an SSH relay"),
+          desc: t("다른 서버의 알림 주소로 SSH를 거쳐 보냅니다. 비우면 쓰지 않습니다.", "Posts to a notify endpoint on another host over SSH. Leave empty to skip."),
+          stack: true,
+          control: (
+            <div className="set-fields">
+              <TextField label="sshHost" full value={s.notify.sshHost} placeholder={t("호스트 (예: user@server)", "Host (e.g. user@server)")} onCommit={(v) => patch({ notify: { sshHost: v } })} />
+              <TextField label="sshEndpoint" full value={s.notify.sshEndpoint} placeholder="https://127.0.0.1:3000/internal/notify" onCommit={(v) => patch({ notify: { sshEndpoint: v } })} />
+              <TextField label="sshTokenPath" full value={s.notify.sshTokenPath} placeholder={t("토큰 파일 경로 (선택)", "Token file path (optional)")} onCommit={(v) => patch({ notify: { sshTokenPath: v } })} />
+            </div>
+          ),
+        },
+      ],
+    },
+    {
+      id: "advanced",
+      label: t("고급", "Advanced"),
+      icon: <SlidersHorizontal size={15} />,
+      rows: [
+        {
+          id: "cliUpdate",
+          label: t("CLI 자동 업데이트", "CLI auto-update"),
+          desc: t("claude update와 codex update를 주기적으로 실행합니다.", "Runs claude update and codex update on a schedule."),
+          control: (
+            <span className="set-inline">
+              <Seg
+                label="cliUpdate"
+                value={s.advanced.cliUpdateMode}
+                onChange={(v) => patch({ advanced: { cliUpdateMode: v } })}
+                options={[
+                  { id: "on", label: t("켜짐", "On") },
+                  { id: "record", label: t("버전만 기록", "Record only") },
+                  { id: "off", label: t("꺼짐", "Off") },
+                ]}
+              />
+              <NumberField label="cliHours" value={s.advanced.cliUpdateHours} onCommit={(v) => patch({ advanced: { cliUpdateHours: v } })} min={1} max={168} unit={t("시간마다", "h")} width={52} />
+            </span>
+          ),
+        },
+        {
+          id: "usagePoll",
+          label: t("사용량 새로고침", "Usage refresh"),
+          control: <NumberField label="usagePoll" value={s.advanced.usagePollMinutes} onCommit={(v) => patch({ advanced: { usagePollMinutes: v } })} min={1} max={60} unit={t("분마다", "min")} width={52} />,
+        },
+        {
+          id: "sizes",
+          label: t("파일 크기 상한", "File size limits"),
+          desc: t("첨부와 미리보기", "Attachments and previews"),
+          control: (
+            <span className="set-inline">
+              <span className="set-unit">{t("첨부", "Attach")}</span>
+              <NumberField label="uploadMax" value={s.advanced.uploadMaxMB} onCommit={(v) => patch({ advanced: { uploadMaxMB: v } })} min={1} max={100} unit="MB" width={52} />
+              <span className="set-unit">{t("미리보기", "Preview")}</span>
+              <NumberField label="previewMax" value={s.advanced.previewMaxMB} onCommit={(v) => patch({ advanced: { previewMaxMB: v } })} min={1} max={200} unit="MB" width={52} />
+            </span>
+          ),
+        },
+        {
+          id: "remote",
+          label: t("Tailscale 원격 접속", "Tailscale remote access"),
+          desc: !props.health?.remoteDnsUrl
+            ? t("Tailscale이 실행 중이 아니라 원격 주소가 없습니다.", "Tailscale is not running, so there is no remote address.")
+            : !s.advanced.remoteAccess
+              ? t("꺼져 있어 휴대폰에서 열 수 없습니다.", "Off: the phone cannot connect.")
+              : props.health.remoteHttpsUrl
+                ? t(
+                    `휴대폰 주소 ${props.health.remoteHttpsUrl} (푸시 가능), ${props.health.remoteDnsUrl}. 인증서는 ${new Date(props.health.certValidTo ?? "").toLocaleDateString("ko-KR")}까지이고 만료 30일 전에 자동으로 다시 받습니다.`,
+                    `Phone: ${props.health.remoteHttpsUrl} (push works), ${props.health.remoteDnsUrl}. Certificate valid until ${new Date(props.health.certValidTo ?? "").toLocaleDateString("en-US")}, renewed 30 days before expiry.`
+                  )
+                : s.advanced.phoneHttps
+                  ? props.health.certError
+                    ? t(`휴대폰 주소 ${props.health.remoteDnsUrl}. https 인증서를 받지 못했습니다: ${props.health.certError}`, `Phone: ${props.health.remoteDnsUrl}. Could not get the https certificate: ${props.health.certError}`)
+                    : t(`휴대폰 주소 ${props.health.remoteDnsUrl}. https 주소를 준비하고 있습니다.`, `Phone: ${props.health.remoteDnsUrl}. Preparing the https address.`)
+                  : t(`휴대폰 주소 ${props.health.remoteDnsUrl}.`, `Phone: ${props.health.remoteDnsUrl}.`),
+          control: <Toggle label="remote" on={s.advanced.remoteAccess} onChange={(v) => patch({ advanced: { remoteAccess: v } })} />,
+        },
+        {
+          id: "phoneHttps",
+          label: t("휴대폰용 https 주소", "Phone https address"),
+          desc: t(
+            "휴대폰 푸시와 홈 화면 앱에 필요합니다. 켜면 tailscale cert로 인증서를 받아 다음 포트에 https를 엽니다. 인증서를 받으면 이 Mac의 이름이 공개 인증서 기록(Certificate Transparency)에 남습니다.",
+            "Needed for phone push and the Home Screen app. Turning it on gets a certificate with tailscale cert and opens https on the next port. The certificate puts this Mac's name in public Certificate Transparency logs."
+          ),
+          control: (
+            <Toggle
+              label="phoneHttps"
+              on={s.advanced.phoneHttps}
+              onChange={(v) => {
+                if (
+                  v &&
+                  !window.confirm(
+                    t(
+                      "휴대폰용 https 주소를 켭니다.\n기기 이름이 인증서 공개 기록에 남습니다.\n계속할까요?",
+                      "Turn on the phone https address?\nThe device name will appear in public certificate logs.\nContinue?"
+                    )
+                  )
+                ) {
+                  return;
+                }
+                patch({ advanced: { phoneHttps: v } });
+              }}
+            />
+          ),
+        },
+        {
+          id: "computerUse",
+          label: t("컴퓨터 사용 도구", "Computer use tools"),
+          desc: t("세션이 화면을 보고 마우스와 키보드를 쓸 수 있게 합니다. 새 세션부터 적용됩니다.", "Lets sessions see the screen and use mouse and keyboard. Applies to new sessions."),
+          control: <Toggle label="computerUse" on={s.advanced.computerUse} onChange={(v) => patch({ advanced: { computerUse: v } })} />,
+        },
+        {
+          id: "presets",
+          label: t("브라우저 바로가기 주소", "Browser shortcuts"),
+          desc: t("쉼표로 구분합니다.", "Comma separated."),
+          stack: true,
+          control: (
+            <TextField
+              label="presets"
+              full
+              value={s.advanced.browserPresets.join(", ")}
+              onCommit={(v) =>
+                patch({
+                  advanced: {
+                    browserPresets: v
+                      .split(",")
+                      .map((x) => x.trim())
+                      .filter(Boolean)
+                      .map((x) => (/^https?:\/\//i.test(x) ? x : `http://${x}`)),
+                  },
+                })
+              }
+            />
+          ),
+        },
+      ],
+    },
+  ];
+}
+
+/** "Mac Chrome: 전달됨, iPhone Safari: 거부 403" from the per-channel results of /api/push/test. */
+function describePushResults(
+  results: unknown,
+  subs: PushStatus["subscriptions"],
+  t: (ko: string, en: string) => string
+): string {
+  const web = Array.isArray(results) && Array.isArray(results[0]) ? (results[0] as Array<{ endpoint: string; status: number; error?: string }>) : [];
+  const parts = web.map((r) => {
+    const label = subs.find((sub) => sub.endpoint === r.endpoint)?.label || t("기기", "Device");
+    if (r.status >= 200 && r.status < 300) return `${label}: ${t("전달됨", "delivered")}`;
+    if (r.status === 404 || r.status === 410) return `${label}: ${t("만료되어 목록에서 뺐습니다", "expired, removed")}`;
+    return `${label}: ${t("거부", "rejected")} ${r.status || ""} ${r.error ?? ""}`.trim();
+  });
+  return parts.length > 0 ? parts.join(", ") : t("웹훅과 SSH 중계로 보냈습니다.", "Sent to the webhook and SSH relay.");
+}
+
+/** Small static sample in the chosen terminal look, so changes are visible without opening a terminal. */
+function TerminalPreview({ look }: { look: TerminalLook }) {
+  const { t } = useI18n();
+  const appTheme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  const mode = look.theme === "app" ? appTheme : look.theme;
+  return (
+    <div className="set-preview">
+      <div className="set-preview-label">{t("미리보기", "Preview")}</div>
+      <pre
+        className={`set-term-preview ${mode}`}
+        style={{ fontFamily: TERMINAL_FONTS[look.font], fontSize: look.fontSize, lineHeight: look.lineHeight }}
+      >
+        <span className="tp-dim">~/agent-orchestration</span> <span className="tp-accent">main</span> % npm test{"\n"}
+        <span className="tp-ok">ℹ pass 108</span>{"\n"}
+        <span className="tp-dim">ℹ fail 0</span>{"\n"}
+        <span className="tp-dim">~/agent-orchestration</span> <span className="tp-accent">main</span> % <span className="tp-cursor"> </span>
+      </pre>
+    </div>
+  );
+}
+
+function SectionRows({ section }: { section: Section }) {
+  return (
+    <>
+      <div className="set-rows">
+        {section.rows.map((row) => (
+          <div key={row.id} className={`set-row ${row.stack ? "stack" : ""}`}>
+            <div className="set-row-text">
+              <div className="set-row-label">{row.label}</div>
+              {row.desc && <div className="set-row-desc">{row.desc}</div>}
+            </div>
+            <div className="set-row-control">{row.control}</div>
+          </div>
+        ))}
+      </div>
+      {section.extra}
+    </>
+  );
+}
+
+/** Settings window: left tabs on desktop; on phones a list that opens one section at a time. */
+export function SettingsModal({ initialTab, onClose, ...props }: SettingsShellProps & { initialTab?: string; onClose: () => void }) {
+  const { t } = useI18n();
+  const { saveError } = useAppSettings();
+  const sections = useSections(props);
+  const [active, setActive] = useState(initialTab || "general");
+  const [mobileDetail, setMobileDetail] = useState(Boolean(initialTab));
+  const current = sections.find((s) => s.id === active) ?? sections[0];
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="set-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={`set-modal ${mobileDetail ? "show-detail" : ""}`} role="dialog" aria-modal="true" aria-label={t("설정", "Settings")}>
+        <nav className="set-modal-nav">
+          <div className="set-modal-title">
+            <span>{t("설정", "Settings")}</span>
+            <button type="button" className="icon-btn set-mobile-only" onClick={onClose} aria-label={t("닫기", "Close")}>
+              <X size={18} />
+            </button>
+          </div>
+          {sections.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`set-nav-item ${current && s.id === current.id ? "active" : ""}`}
+              onClick={() => {
+                setActive(s.id);
+                setMobileDetail(true);
+              }}
+            >
+              {s.icon}
+              <span>{s.label}</span>
+              <ChevronRight size={14} className="set-mobile-only set-nav-chev" />
+            </button>
+          ))}
+        </nav>
+        <section className="set-modal-body">
+          <header className="set-modal-head">
+            <button type="button" className="icon-btn set-mobile-only" onClick={() => setMobileDetail(false)} aria-label={t("뒤로", "Back")}>
+              <ChevronLeft size={20} />
+            </button>
+            <h2>{current?.label ?? t("설정", "Settings")}</h2>
+            <button type="button" className="icon-btn" onClick={onClose} aria-label={t("닫기", "Close")}>
+              <X size={18} />
+            </button>
+          </header>
+          <div className="set-modal-scroll">
+            {saveError && <div className="set-error">{t(`저장하지 못했습니다: ${saveError}`, `Could not save: ${saveError}`)}</div>}
+            {current ? <SectionRows section={current} /> : <div className="set-row-desc">{t("불러오는 중", "Loading")}</div>}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

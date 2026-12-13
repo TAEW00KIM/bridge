@@ -1,4 +1,8 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SettingsModal } from "./components/SettingsPanel";
+import { useAppSettings } from "./settingsStore";
+import { currentPushSubscription, notificationPermission, playChime, showDesktopNotification } from "./notifications";
+import { shouldShowDesktopNotification } from "./utils/notifyRules";
 import { ChevronDown, ChevronUp, LayoutGrid, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
 import { api } from "./api";
 import { tr, useI18n } from "./i18n";
@@ -100,25 +104,6 @@ function isProvider(v: string | null | undefined): v is Provider {
   return v === "claude" || v === "agy" || v === "codex";
 }
 
-function getDefaultModelForProvider(provider: Provider, providers: ProviderInfo[]): string {
-  const info = providers.find((p) => p.id === provider);
-  if (info && info.models.length > 0) return info.models[0].id;
-  if (provider === "claude") return "opus";
-  if (provider === "codex") return "gpt-6.1-sol";
-  return "gemini-4-neon-high";
-}
-
-function getVerifierModelForProvider(provider: Provider, providers: ProviderInfo[]): string {
-  const info = providers.find((p) => p.id === provider);
-  if (provider === "claude") {
-    const sonnet = info?.models.find((m) => m.id === "sonnet");
-    return sonnet?.id ?? info?.models[0]?.id ?? "sonnet";
-  }
-  if (info && info.models.length > 0) return info.models[0].id;
-  if (provider === "codex") return "gpt-6.1-sol";
-  return "gemini-4-neon-high";
-}
-
 function pickVerifierProviderFor(
   primary: Provider,
   providers: ProviderInfo[]
@@ -139,6 +124,22 @@ function pickVerifierProviderFor(
 
 export default function App() {
   const { lang, toggleLang, t, groupLabel } = useI18n();
+  const { server: appSettings, device: deviceSettings, updateServer } = useAppSettings();
+  const runLimit = appSettings?.general.concurrentRunLimit ?? 5;
+  const chosenProvider = appSettings?.general.defaultProvider;
+  const [settingsOpen, setSettingsOpen] = useState<{ tab?: string } | null>(() => {
+    const q = new URLSearchParams(window.location.search);
+    return q.get("settings") ? { tab: q.get("stab") || undefined } : null;
+  });
+  const deviceSettingsRef = useRef(deviceSettings);
+  deviceSettingsRef.current = deviceSettings;
+  const selectedThreadIdRef = useRef<string | null>(null);
+  const pushSubscribedRef = useRef(false);
+  useEffect(() => {
+    void currentPushSubscription().then((sub) => {
+      pushSubscribedRef.current = Boolean(sub);
+    });
+  }, [settingsOpen]);
   const [themePref, setThemePref] = useState<"system" | "light" | "dark">(() => {
     const saved = localStorage.getItem("bridge-theme");
     if (saved === "dark" || saved === "light") return saved;
@@ -168,15 +169,15 @@ export default function App() {
 
   const handleChangeDefaultProvider = useCallback((next: Provider) => {
     setDefaultProvider(next);
-    try {
-      localStorage.setItem(DEFAULT_PROVIDER_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
-  }, []);
+    void updateServer({ general: { defaultProvider: next } });
+  }, [updateServer]);
+  useEffect(() => {
+    if (chosenProvider && chosenProvider !== "auto") setDefaultProvider(chosenProvider);
+  }, [chosenProvider]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  selectedThreadIdRef.current = selectedThreadId;
   const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
   const [turns, setTurns] = useState<TurnRecord[]>([]);
@@ -544,11 +545,12 @@ export default function App() {
   }, [toggleDrawer, drawerTab, orderedVisibleThreads, selectedThreadId]);
 
   const loadBootstrap = useCallback(async () => {
-    const [h, provRes, pRes, tRes] = await Promise.all([
+    const [h, provRes, pRes, tRes, settingsRes] = await Promise.all([
       api.health(),
       api.listProviders(),
       api.listProjects(),
       api.listThreads(),
+      api.getSettings().catch(() => null),
     ]);
     setHealth(h);
     setProviders(provRes.providers);
@@ -561,8 +563,26 @@ export default function App() {
       // ignore
     }
     const serverDefault = isProvider(provRes.defaultProvider) ? provRes.defaultProvider : null;
+    const chosen = settingsRes?.settings.general.defaultProvider;
+    if (savedPref) {
+      // One-time move of the old per-device choice into the shared settings; the key is then dropped so a
+      // later "auto" choice in Settings is not overwritten again.
+      if (chosen === "auto") void updateServer({ general: { defaultProvider: savedPref } });
+      try {
+        localStorage.removeItem(DEFAULT_PROVIDER_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    const oldBusy = localStorage.getItem("bridge-busy-send-mode");
+    if (oldBusy === "queue" || oldBusy === "interrupt") {
+      if (settingsRes?.settings.general.busySendMode === "steer") void updateServer({ general: { busySendMode: oldBusy } });
+    }
+    if (oldBusy) localStorage.removeItem("bridge-busy-send-mode");
     const resolvedDefault: Provider =
-      savedPref && (installedIds.length === 0 || installedIds.includes(savedPref))
+      chosen && chosen !== "auto"
+        ? chosen
+        : savedPref && (installedIds.length === 0 || installedIds.includes(savedPref))
         ? savedPref
         : serverDefault && (installedIds.length === 0 || installedIds.includes(serverDefault))
           ? serverDefault
@@ -573,11 +593,14 @@ export default function App() {
     setThreads(sorted);
     setSelectedThreadId((prev) => {
       if (prev && sorted.some((t) => t.id === prev)) return prev;
+      // Opened from a push notification: /?thread=<id>
+      const linked = new URLSearchParams(window.location.search).get("thread");
+      if (linked && sorted.some((t) => t.id === linked)) return linked;
       const saved = localStorage.getItem("bridge-last-thread");
       if (saved && sorted.some((t) => t.id === saved && !t.archived)) return saved;
       return sorted.find((t) => !t.archived)?.id ?? sorted[0]?.id ?? null;
     });
-  }, []);
+  }, [updateServer]);
 
   // Global SSE for live sidebar sync when Main spawns sessions via MCP or background sessions request approval
   useEffect(() => {
@@ -604,8 +627,46 @@ export default function App() {
     es.addEventListener("run_state", refreshThreads);
     es.addEventListener("permission_request", refreshThreads);
     es.addEventListener("permission_resolved", refreshThreads);
+    es.addEventListener("settings_changed", () => window.dispatchEvent(new Event("bridge:settings-changed")));
+    es.addEventListener("notify", (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          threadId?: string;
+          notification?: { event: string; title: string; body: string; level?: string };
+        };
+        const n = data.notification;
+        if (!n) return;
+        const dev = deviceSettingsRef.current;
+        const scopeOk = dev.notifyScope === "all" || !data.threadId || data.threadId === selectedThreadIdRef.current;
+        const hidden = document.hidden || !document.hasFocus();
+        if (dev.notifySound && scopeOk && !(pushSubscribedRef.current && document.hidden)) playChime(n.level);
+        const show = shouldShowDesktopNotification({
+          mode: dev.notifyDesktop,
+          scope: dev.notifyScope,
+          eventThreadId: data.threadId ?? null,
+          selectedThreadId: selectedThreadIdRef.current,
+          windowHidden: hidden,
+          pushSubscribed: pushSubscribedRef.current,
+          permission: notificationPermission(),
+        });
+        if (show) {
+          showDesktopNotification(n.title, n.body, () => {
+            if (data.threadId) setSelectedThreadId(data.threadId);
+          });
+        }
+      } catch {
+        // ignore malformed event
+      }
+    });
+    // A push notification was tapped while Bridge was already open
+    const onSwMessage = (ev: MessageEvent) => {
+      const msg = ev.data as { type?: string; threadId?: string | null };
+      if (msg?.type === "bridge:open-thread" && msg.threadId) setSelectedThreadId(msg.threadId);
+    };
+    navigator.serviceWorker?.addEventListener("message", onSwMessage);
     return () => {
       if (threadsTimer) clearTimeout(threadsTimer);
+      navigator.serviceWorker?.removeEventListener("message", onSwMessage);
       es.close();
     };
   }, [streamReconnectKey]);
@@ -895,17 +956,7 @@ export default function App() {
         stage?: string;
       };
       if (data.threadId === selectedThreadId) {
-        if (wasRunningRef.current && !data.running && document.hidden) {
-          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-            try {
-              new Notification(tr("Bridge 작업 완료", "Bridge task completed"), {
-                body: activeThreadTitleRef.current || tr("세션 실행이 완료되었습니다.", "Session run completed."),
-              });
-            } catch {
-              // ignore
-            }
-          }
-        }
+        // Desktop notifications come from the server "notify" event (settings: notifications)
         wasRunningRef.current = data.running;
         setRunning(data.running);
         if (!data.running) setRunStage("");
@@ -1013,25 +1064,20 @@ export default function App() {
 
   const handleCreateProject = async (name: string, cwd: string, chosenProvider?: Provider) => {
     const primaryProvider = chosenProvider ?? defaultProvider;
-    const primaryModel = getDefaultModelForProvider(primaryProvider, providers);
     const verifierPick = pickVerifierProviderFor(primaryProvider, providers);
-    const verifierModel = getVerifierModelForProvider(verifierPick.provider, providers);
     const res = await api.createProject({
       name,
       cwd,
       default_mode: verifierPick.hasDistinctInstalled ? "pair" : "single",
       default_provider: primaryProvider,
     });
+    // Model, effort, reviewer and permission defaults come from the server settings (Settings, Models)
+    const firstIsPair = verifierPick.hasDistinctInstalled && (appSettings?.general.newSessionMode ?? "pair") === "pair";
     const tRes = await api.createThread({
       project_id: res.project.id,
-      mode: verifierPick.hasDistinctInstalled ? "pair" : "single",
+      mode: firstIsPair ? "pair" : "single",
       primary_provider: primaryProvider,
-      primary_model: primaryModel,
-      primary_effort: "high",
-      verifier_provider: verifierPick.provider,
-      verifier_model: verifierModel,
-      verifier_effort: "medium",
-      auto_verify: verifierPick.hasDistinctInstalled,
+      auto_verify: firstIsPair && (appSettings?.models.autoVerify ?? true),
     });
     setProjects((prev) => [res.project, ...prev.filter((p) => p.id !== res.project.id)]);
     setThreads((prev) => sortThreads([tRes.thread, ...prev]));
@@ -1197,11 +1243,11 @@ export default function App() {
       void Notification.requestPermission().catch(() => {});
     }
     // While this session runs, a plain send goes into its server-side queue: no new concurrent run.
-    if (concurrentRuns >= 5 && !running && !opts?.steer && !opts?.interrupt) {
+    if (concurrentRuns >= runLimit && !running && !opts?.steer && !opts?.interrupt) {
       setErrorBanner(
         t(
-          "동시 실행 세션이 5개 상한에 도달했습니다. 16GB 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다.",
-          "Reached 5 concurrent running sessions. Consider finishing idle sessions first to avoid memory pressure."
+          `동시 실행 세션이 ${runLimit}개 상한에 도달했습니다. 메모리 보호를 위해 불필요한 세션을 마친 뒤 진행을 권장합니다. 상한은 설정의 일반에서 바꿀 수 있습니다.`,
+          `Reached ${runLimit} concurrent running sessions. Consider finishing idle sessions first to avoid memory pressure. Change the limit in Settings, General.`
         )
       );
     } else {
@@ -1363,7 +1409,7 @@ export default function App() {
           return;
         }
         if (p.id === q || (q === "neon" && p.id === "agy")) {
-          const first = p.models[0];
+          const first = p.models.find((m) => m.id === p.defaultModel) ?? p.models[0];
           if (first) {
             void handleUpdateThread({ primary_provider: p.id, primary_model: first.id }).then(() => {
               setInfoBanner(t(`모델을 ${first.label}(으)로 변경했습니다.`, `Switched model to ${first.label}.`));
@@ -1551,21 +1597,14 @@ export default function App() {
       void (async () => {
         try {
           const spawnProvider = targetProj.default_provider || defaultProvider;
-          const spawnModel = getDefaultModelForProvider(spawnProvider, providers);
           const verifierPick = pickVerifierProviderFor(spawnProvider, providers);
-          const verifierModel = getVerifierModelForProvider(verifierPick.provider, providers);
           const usePair = targetProj.default_mode === "pair" && verifierPick.hasDistinctInstalled;
           const created = await api.createThread({
             project_id: targetProj.id,
             title: promptText.slice(0, 36),
             mode: usePair ? "pair" : "single",
             primary_provider: spawnProvider,
-            primary_model: spawnModel,
-            primary_effort: "high",
-            verifier_provider: verifierPick.provider,
-            verifier_model: verifierModel,
-            verifier_effort: "medium",
-            auto_verify: usePair,
+            auto_verify: usePair && (appSettings?.models.autoVerify ?? true),
           });
           setThreads((prev) => sortThreads([created.thread, ...prev]));
           await api.sendMessage(created.thread.id, {
@@ -2032,6 +2071,9 @@ export default function App() {
         concurrentRuns={concurrentRuns}
         theme={theme}
         onToggleTheme={() => setThemePref(theme === "dark" ? "light" : "dark")}
+        onOpenSettings={() => setSettingsOpen({})}
+        runLimit={runLimit}
+        worktreeByDefault={appSettings?.general.worktreeByDefault ?? false}
         onOpenGoPalette={() => setGoPalette({ open: true, query: "" })}
         onSelectThread={handleSelectThread}
         onInspectSubagent={(targetThreadId, subagentId) => {
@@ -2394,6 +2436,7 @@ export default function App() {
                     agentBandItems={mergedBandItems}
                     pendingPermissions={pendingPermissions}
                     concurrentRuns={concurrentRuns}
+                    runLimit={runLimit}
                     idleNudge={idleNudge}
                     onSend={handleSend}
                     prefillRequest={composerPrefill}
@@ -2538,6 +2581,22 @@ export default function App() {
         </Suspense>
       )}
       <FileContextMenuHost />
+      {settingsOpen && (
+        <SettingsModal
+          initialTab={settingsOpen.tab}
+          onClose={() => setSettingsOpen(null)}
+          themePref={themePref}
+          setThemePref={setThemePref}
+          providers={providers}
+          sidebarWidth={sidebarWidth}
+          drawerWidth={drawerWidth}
+          resetWidths={() => {
+            handleSidebarWidthChange(268);
+            handleDrawerWidthChange(480);
+          }}
+          health={health}
+        />
+      )}
     </div>
   );
 }

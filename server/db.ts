@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { getSettings } from "./settings.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -390,7 +391,8 @@ export class BridgeDB {
     worktree_branch?: string | null;
   }): ThreadRecord {
     const now = new Date().toISOString();
-    const mode: ThreadMode = input.mode ?? "pair";
+    const defaults = getSettings().models;
+    const mode: ThreadMode = input.mode ?? getSettings().general.newSessionMode;
     const primaryProvider: Provider = input.primary_provider ?? getDefaultProviderSync();
     const verifierProvider: Provider = input.verifier_provider ?? getDefaultVerifierSync(primaryProvider);
     const defaultModelFor = defaultModelForProvider;
@@ -402,16 +404,16 @@ export class BridgeDB {
       mode,
       primary_provider: primaryProvider,
       primary_model: input.primary_model || defaultModelFor(primaryProvider),
-      primary_effort: input.primary_effort ?? "high",
+      primary_effort: input.primary_effort ?? defaults.primaryEffort,
       primary_sid: null,
       verifier_provider: verifierProvider,
       verifier_model: input.verifier_model || defaultModelFor(verifierProvider),
-      verifier_effort: input.verifier_effort ?? "medium",
+      verifier_effort: input.verifier_effort ?? defaults.verifierEffort,
       verifier_sid: null,
-      auto_verify: input.auto_verify ? 1 : 0,
-      allow_tests: input.allow_tests === false ? 0 : 1,
-      verify_recipient: input.verify_recipient === "user" ? "user" : "agent",
-      claude_perm_mode: input.claude_perm_mode ?? "auto",
+      auto_verify: (input.auto_verify ?? defaults.autoVerify) ? 1 : 0,
+      allow_tests: (input.allow_tests ?? defaults.allowTests) ? 1 : 0,
+      verify_recipient: (input.verify_recipient ?? defaults.verifyRecipient) === "user" ? "user" : "agent",
+      claude_perm_mode: input.claude_perm_mode ?? defaults.claudePermMode,
       pinned: input.pinned ? 1 : 0,
       archived: input.archived ? 1 : 0,
       parent_thread_id: input.parent_thread_id ?? null,

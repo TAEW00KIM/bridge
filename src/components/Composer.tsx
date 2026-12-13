@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useAppSettings } from "../settingsStore";
 import {
   ArrowUp,
   Check,
@@ -33,6 +34,7 @@ import type {
   ThreadRecord,
   UploadedAttachment,
 } from "../types";
+import { CODEX_FALLBACK_MODEL } from "../types";
 import { hasAllowedUploadExt, UPLOAD_ACCEPT_ATTR } from "../utils/uploadTypes";
 
 export interface AgentBandItem {
@@ -75,6 +77,7 @@ interface ComposerProps {
   agentBandItems: AgentBandItem[];
   pendingPermissions: PermissionRequestItem[];
   concurrentRuns: number;
+  runLimit: number;
   idleNudge: { show: boolean; contextTokens: number; idleMinutes: number };
   onSend: (
     prompt: string,
@@ -497,6 +500,7 @@ export function Composer({
   agentBandItems,
   pendingPermissions,
   concurrentRuns,
+  runLimit,
   idleNudge,
   onSend,
   prefillRequest,
@@ -512,11 +516,9 @@ export function Composer({
 }: ComposerProps) {
   const { t, lang } = useI18n();
   const [text, setText] = useState(() => loadDraft(thread.id));
-  const [busySendMode, setBusySendMode] = useState<"steer" | "queue" | "interrupt">(() => {
-    const saved = localStorage.getItem("bridge-busy-send-mode");
-    if (saved === "steer" || saved === "queue" || saved === "interrupt") return saved;
-    return "steer";
-  });
+  // Saved in the server settings (Settings, General) so every device starts with the same choice
+  const { server: appSettings, updateServer } = useAppSettings();
+  const busySendMode = appSettings?.general.busySendMode ?? "steer";
   const [target, setTarget] = useState<"primary" | "verifier">("primary");
   const [openPop, setOpenPop] = useState<"model" | "verify" | null>(null);
   const [browseProvider, setBrowseProvider] = useState<Provider>(thread.primary_provider);
@@ -549,12 +551,7 @@ export function Composer({
   const lastAutoReplaceRef = useRef<AutoReplaceRecord | null>(null);
 
   const selectBusySendMode = (next: "steer" | "queue" | "interrupt") => {
-    setBusySendMode(next);
-    try {
-      localStorage.setItem("bridge-busy-send-mode", next);
-    } catch {
-      // ignore
-    }
+    void updateServer({ general: { busySendMode: next } });
   };
 
   useEffect(() => {
@@ -1268,7 +1265,8 @@ export function Composer({
     if (thread.mode === "pair" && thread.verifier_provider === provider) {
       const otherInstalled = providers.find((p) => p.installed && p.id !== provider)?.id;
       const nextV: Provider = otherInstalled ?? (provider === "claude" ? "agy" : "claude");
-      const nextVModel = providers.find((p) => p.id === nextV)?.models[0]?.id ?? "sonnet";
+      const nextInfo = providers.find((p) => p.id === nextV);
+      const nextVModel = nextInfo?.defaultModel ?? nextInfo?.models[0]?.id ?? "sonnet";
       patch.verifier_provider = nextV;
       patch.verifier_model = nextVModel;
     }
@@ -1277,9 +1275,11 @@ export function Composer({
   };
 
   const pickVerifierProvider = (provider: Provider) => {
+    const info = providers.find((p) => p.id === provider);
     const firstModel =
-      providers.find((p) => p.id === provider)?.models[0]?.id ??
-      (provider === "claude" ? "sonnet" : provider === "codex" ? "gpt-6.1-sol" : "gemini-4-neon-high");
+      info?.defaultModel ??
+      info?.models[0]?.id ??
+      (provider === "claude" ? "sonnet" : provider === "codex" ? CODEX_FALLBACK_MODEL : "gemini-4-neon-high");
     onUpdateThread({ verifier_provider: provider, verifier_model: firstModel });
   };
 
@@ -1455,8 +1455,8 @@ export function Composer({
             ))}
           </div>
           {concurrentRuns >= 2 && (
-            <span className={`band-cap ${concurrentRuns >= 5 ? "warn" : ""}`}>
-              {t(`동시 실행 ${concurrentRuns}/5`, `Active ${concurrentRuns}/5`)}
+            <span className={`band-cap ${concurrentRuns >= runLimit ? "warn" : ""}`}>
+              {t(`동시 실행 ${concurrentRuns}/${runLimit}`, `Active ${concurrentRuns}/${runLimit}`)}
             </span>
           )}
         </div>
@@ -1580,7 +1580,7 @@ export function Composer({
                         };
                         if (thread.primary_provider !== browseInfo.id) {
                           patch.primary_provider = browseInfo.id;
-                          patch.primary_model = browseInfo.models[0]?.id;
+                          patch.primary_model = browseInfo.defaultModel ?? browseInfo.models[0]?.id;
                         }
                         onUpdateThread(patch);
                       }}

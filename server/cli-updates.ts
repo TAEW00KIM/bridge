@@ -1,13 +1,16 @@
-// Periodic CLI update tracking for claude and agy.
+// Periodic CLI update tracking for claude, agy and codex.
 // Bridge runs claude only in -p (stream-json) mode, where Claude Code's own auto-updater never runs, so the server
-// runs `claude update` on a timer. agy updates itself; Bridge only records its version. When a version changes,
-// warm workers are swapped to the new binary once idle (running turns are never interrupted).
+// runs `claude update` on a timer. codex runs per turn (`codex exec`), so `codex update` on the same timer is enough:
+// running turns keep the old binary and the next turn starts the new one. agy updates itself; Bridge only records its
+// version. When a version changes, warm workers are swapped to the new binary once idle (running turns are never
+// interrupted), and short release notes are attached to the event.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { CliReleaseNotes } from "./cli-changelog.js";
 
-export type CliTool = "claude" | "agy";
+export type CliTool = "claude" | "agy" | "codex";
 
 export interface CliVersionEvent {
   tool: CliTool;
@@ -16,11 +19,14 @@ export interface CliVersionEvent {
   at: string;
   /** What happened to warm workers / daemon, e.g. "idle 2 replaced, 1 after its turn". */
   workers?: string;
+  /** First lines of the official changelog for this change; absent when it could not be read. */
+  notes?: CliReleaseNotes;
 }
 
 export interface CliVersionState {
   claude: { version: string | null; checkedAt: string | null };
   agy: { version: string | null; checkedAt: string | null };
+  codex: { version: string | null; checkedAt: string | null };
   lastCheckAt: string | null;
   lastError: string | null;
   events: CliVersionEvent[];
@@ -32,6 +38,7 @@ export function emptyCliVersionState(): CliVersionState {
   return {
     claude: { version: null, checkedAt: null },
     agy: { version: null, checkedAt: null },
+    codex: { version: null, checkedAt: null },
     lastCheckAt: null,
     lastError: null,
     events: [],
@@ -46,6 +53,7 @@ export function parseCliVersionState(raw: string | null): CliVersionState {
     return {
       claude: { ...base.claude, ...(parsed.claude ?? {}) },
       agy: { ...base.agy, ...(parsed.agy ?? {}) },
+      codex: { ...base.codex, ...(parsed.codex ?? {}) },
       lastCheckAt: typeof parsed.lastCheckAt === "string" ? parsed.lastCheckAt : null,
       lastError: typeof parsed.lastError === "string" ? parsed.lastError : null,
       events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_CLI_EVENTS) : [],
@@ -71,17 +79,28 @@ export function resolveAgyBin(): string {
   return fs.existsSync(local) ? local : "agy";
 }
 
+export function resolveCodexBin(): string {
+  return process.env.CODEX_BIN || "codex";
+}
+
 export interface CliUpdateDeps {
   exec: (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
   claudeBin: string;
   agyBin: string;
+  /** Omit to skip codex entirely. */
+  codexBin?: string;
   /** Run `claude update` before reading the version (false = record only). */
   runClaudeUpdate: boolean;
+  /** Run `codex update` before reading the version (false = record only). */
+  runCodexUpdate?: boolean;
   load: () => CliVersionState;
   save: (state: CliVersionState) => void;
   /** Called after a version change; returns a short note on worker replacement. */
   onClaudeChanged: (from: string | null, to: string) => string;
   onAgyChanged: (from: string | null, to: string) => string;
+  onCodexChanged?: (from: string | null, to: string) => string;
+  /** Release notes for a change; failures are ignored (the event is kept without notes). */
+  fetchNotes?: (tool: CliTool, from: string | null, to: string) => Promise<CliReleaseNotes | null>;
   now?: () => Date;
 }
 
@@ -127,6 +146,43 @@ export async function runCliUpdateCheck(deps: CliUpdateDeps): Promise<{ state: C
       changed.push({ tool: "agy", from, to: agyVersion, at: nowIso, workers: deps.onAgyChanged(from, agyVersion) });
     }
     state.agy = { version: agyVersion, checkedAt: nowIso };
+  }
+
+  if (deps.codexBin) {
+    const codexBefore = await readVersion(deps, deps.codexBin);
+    if (codexBefore && deps.runCodexUpdate) {
+      try {
+        await deps.exec(deps.codexBin, ["update"], 180_000);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`codex update 실패: ${msg.split("\n")[0].slice(0, 200)}`);
+      }
+    }
+    const codexAfter = codexBefore ? await readVersion(deps, deps.codexBin) : null;
+    if (codexAfter) {
+      const from = state.codex.version ?? codexBefore;
+      if (from && from !== codexAfter) {
+        changed.push({
+          tool: "codex",
+          from,
+          to: codexAfter,
+          at: nowIso,
+          workers: deps.onCodexChanged?.(from, codexAfter) ?? "다음 턴부터 새 버전",
+        });
+      }
+      state.codex = { version: codexAfter, checkedAt: nowIso };
+    }
+  }
+
+  if (deps.fetchNotes) {
+    for (const ev of changed) {
+      try {
+        const notes = await deps.fetchNotes(ev.tool, ev.from, ev.to);
+        if (notes) ev.notes = notes;
+      } catch {
+        // version tracking does not depend on release notes
+      }
+    }
   }
 
   state.events = [...state.events, ...changed].slice(-MAX_CLI_EVENTS);

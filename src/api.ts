@@ -8,6 +8,9 @@ import type {
   HandoffRecord,
   HealthInfo,
   IdleCompactSettings,
+  AppSettings,
+  AppSettingsPatch,
+  PushStatus,
   LocalClaudeSessionSummary,
   ProjectEnvReport,
   ProjectGroup,
@@ -327,6 +330,32 @@ export const api = {
       body: JSON.stringify(body ?? {}),
     }),
 
+  getSettings: () => req<{ settings: AppSettings }>("/api/settings"),
+
+  updateSettings: (patch: AppSettingsPatch) =>
+    req<{ settings: AppSettings }>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
+
+  getAgyCompact: () => req<{ settings: { threshold: string | null }; active: string | null }>("/api/settings/agy-compact"),
+
+  setAgyCompact: (threshold: string | null) =>
+    req<{ settings: { threshold: string | null } }>("/api/settings/agy-compact", {
+      method: "PATCH",
+      body: JSON.stringify({ threshold }),
+    }),
+
+  pushStatus: () => req<PushStatus>("/api/push/status"),
+
+  pushSubscribe: (subscription: unknown, label: string) =>
+    req<{ ok: boolean; count: number }>("/api/push/subscribe", { method: "POST", body: JSON.stringify({ subscription, label }) }),
+
+  pushUnsubscribe: (endpoint: string) =>
+    req<{ ok: boolean; count: number }>("/api/push/unsubscribe", { method: "POST", body: JSON.stringify({ endpoint }) }),
+
+  notifyTest: (threadId?: string) =>
+    req<{ ok: boolean }>("/api/notify/test", { method: "POST", body: JSON.stringify({ threadId }) }),
+
+  pushTest: () => req<{ ok: boolean; results: unknown }>("/api/push/test", { method: "POST", body: "{}" }),
+
   getIdleCompactSettings: () => req<{ settings: IdleCompactSettings }>("/api/settings/idle-compact"),
 
   updateIdleCompactSettings: (patch: Partial<IdleCompactSettings>) =>
@@ -392,6 +421,7 @@ export const api = {
     cols?: number;
     rows?: number;
     forceNew?: boolean;
+    zlePaste?: string | null;
   }) =>
     req<{ session: { id: string; cwd: string; alive: boolean; createdAt: string; lastActiveAt: number } }>(
       "/api/terminals",

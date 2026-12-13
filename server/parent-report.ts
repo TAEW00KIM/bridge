@@ -21,7 +21,7 @@ export const REPORT_PER_CHILD_CHARS = 700;
 export const REPORT_TOTAL_CHARS = 3000;
 export const REPORT_PROMPT_PREFIX = "[하위 세션 보고]";
 
-const STATUS_LABEL: Record<ChildReportStatus, string> = {
+export const STATUS_LABEL: Record<ChildReportStatus, string> = {
   done: "완료",
   failed: "실패",
   waiting: "사용자 확인 대기",

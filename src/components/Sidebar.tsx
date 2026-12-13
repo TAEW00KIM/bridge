@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -13,6 +13,7 @@ import {
   Pin,
   Plus,
   Search,
+  Settings,
   SlidersHorizontal,
   Sun,
   Trash2,
@@ -32,6 +33,7 @@ import type {
   ThreadMode,
   ThreadRecord,
 } from "../types";
+import { CODEX_FALLBACK_MODEL } from "../types";
 import { scoreGoMatch } from "../utils/fuzzyGo";
 
 export interface ThreadPreset {
@@ -113,9 +115,9 @@ function providerFullName(p: Provider): string {
 
 function getDefaultModelForProvider(p: Provider, providers: ProviderInfo[]): string {
   const info = providers.find((x) => x.id === p);
-  if (info && info.models.length > 0) return info.models[0].id;
+  if (info && info.models.length > 0) return info.defaultModel ?? info.models[0].id;
   if (p === "claude") return "opus";
-  if (p === "codex") return "gpt-6.1-sol";
+  if (p === "codex") return CODEX_FALLBACK_MODEL;
   return "gemini-4-neon-high";
 }
 
@@ -125,12 +127,12 @@ function getVerifierModelForProvider(p: Provider, providers: ProviderInfo[]): st
     const sonnet = info?.models.find((m) => m.id === "sonnet");
     return sonnet?.id ?? info?.models[0]?.id ?? "sonnet";
   }
-  if (info && info.models.length > 0) return info.models[0].id;
-  if (p === "codex") return "gpt-6.1-sol";
+  if (info && info.models.length > 0) return info.defaultModel ?? info.models[0].id;
+  if (p === "codex") return CODEX_FALLBACK_MODEL;
   return "gemini-4-neon-high";
 }
 
-function getLocalizedPresets(lang: Lang): ThreadPreset[] {
+function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MODEL): ThreadPreset[] {
   return [
     {
       label: tr("페어: Claude Opus 구현 + Neon 검증", "Pair: Claude Opus + Neon verifier", lang),
@@ -151,7 +153,7 @@ function getLocalizedPresets(lang: Lang): ThreadPreset[] {
     {
       label: tr("페어: Claude Opus 구현 + Codex 검증", "Pair: Claude Opus + Codex verifier", lang),
       desc: tr(
-        "Opus(high) 구현 후 Codex(gpt-6.1-sol) 독립 리뷰",
+        `Opus(high) 구현 후 Codex(${codexModel}) 독립 리뷰`,
         "Implement with Opus (high), independent review by Codex",
         lang
       ),
@@ -160,7 +162,7 @@ function getLocalizedPresets(lang: Lang): ThreadPreset[] {
       primary_model: "opus",
       primary_effort: "high",
       verifier_provider: "codex",
-      verifier_model: "gpt-6.1-sol",
+      verifier_model: codexModel,
       verifier_effort: "high",
       auto_verify: true,
     },
@@ -229,11 +231,11 @@ function getLocalizedPresets(lang: Lang): ThreadPreset[] {
       auto_verify: false,
     },
     {
-      label: tr("단독: Codex (gpt-6.1-sol)", "Single: Codex (gpt-6.1-sol)", lang),
+      label: tr(`단독: Codex (${codexModel})`, `Single: Codex (${codexModel})`, lang),
       desc: tr("Codex CLI 독립 리뷰 및 구현", "Standalone Codex CLI review and implementation", lang),
       mode: "single",
       primary_provider: "codex",
-      primary_model: "gpt-6.1-sol",
+      primary_model: codexModel,
       primary_effort: "high",
       verifier_provider: "claude",
       verifier_model: "sonnet",
@@ -265,6 +267,9 @@ interface SidebarProps {
   concurrentRuns: number;
   theme: "light" | "dark";
   onToggleTheme: () => void;
+  onOpenSettings: () => void;
+  runLimit: number;
+  worktreeByDefault: boolean;
   onOpenGoPalette: () => void;
   onSelectThread: (id: string, view?: "all" | "split" | "primary" | "verifier") => void;
   onInspectSubagent?: (threadId: string, subagentId: string) => void;
@@ -299,6 +304,9 @@ export function Sidebar({
   concurrentRuns,
   theme,
   onToggleTheme,
+  onOpenSettings,
+  runLimit,
+  worktreeByDefault,
   onOpenGoPalette,
   onSelectThread,
   onInspectSubagent,
@@ -322,7 +330,8 @@ export function Sidebar({
   const [err, setErr] = useState("");
   const [dirList, setDirList] = useState<DirectoryListing | null>(null);
   const [presetProjectId, setPresetProjectId] = useState<string | null>(null);
-  const [useWorktree, setUseWorktree] = useState(false);
+  const [useWorktree, setUseWorktree] = useState(worktreeByDefault);
+  useEffect(() => setUseWorktree(worktreeByDefault), [worktreeByDefault]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
@@ -504,7 +513,7 @@ export function Sidebar({
       });
     }
 
-    const localized = getLocalizedPresets(lang);
+    const localized = getLocalizedPresets(lang, getDefaultModelForProvider("codex", providers));
     const curated =
       providers.length > 0
         ? [
@@ -1297,7 +1306,7 @@ export function Sidebar({
           {health
             ? trText(`서버 ${health.rssMB} MB`, `Server ${health.rssMB} MB`)
             : trText("연결 확인 중", "Connecting")}
-          {concurrentRuns > 0 ? trText(` (실행 ${concurrentRuns}/5)`, ` (Active ${concurrentRuns}/5)`) : ""}
+          {concurrentRuns > 0 ? trText(` (실행 ${concurrentRuns}/${runLimit})`, ` (Active ${concurrentRuns}/${runLimit})`) : ""}
         </span>
         <button
           type="button"
@@ -1306,6 +1315,9 @@ export function Sidebar({
           onClick={onToggleTheme}
         >
           {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+        </button>
+        <button type="button" className="icon-btn" title={trText("설정", "Settings")} onClick={onOpenSettings}>
+          <Settings size={13} />
         </button>
       </div>
     </aside>

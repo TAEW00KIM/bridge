@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { getCodexDefaultModel } from "../providers.js";
 import type { AdapterRunOptions, AdapterRunResult, ToolEventItem, TurnUsage } from "../types.js";
 import {
-  DEFAULT_TURN_TIMEOUT_MS,
+  turnTimeoutMs,
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
@@ -12,7 +13,7 @@ import {
 export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
   const codexBin = process.env.CODEX_BIN || "codex";
   const isReadOnly = opts.role === "verifier" || opts.readOnly;
-  const model = opts.model || "gpt-6.1-sol";
+  const model = opts.model || getCodexDefaultModel();
 
   const codexEffort = opts.effort === "max" ? "xhigh" : opts.effort;
   const imageFlags: string[] = [];
@@ -107,7 +108,7 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
       isError = true;
       errorMessage = "Codex 실행 시간이 10분을 초과해 중단했습니다.";
       killProcessGroup(child);
-    }, DEFAULT_TURN_TIMEOUT_MS);
+    }, turnTimeoutMs());
     timeoutTimer.unref?.();
 
     if (opts.signal) {

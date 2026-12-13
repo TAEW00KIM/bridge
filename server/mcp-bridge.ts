@@ -120,7 +120,7 @@ const BRIDGE_TOOLS = [
         title: { type: "string", description: "세션 제목(생략 시 지시 앞부분)" },
         mode: { type: "string", enum: ["single", "pair"], description: "단독 또는 페어 모드" },
         provider: { type: "string", enum: ["claude", "agy", "codex"], description: "주 에이전트 선택" },
-        model: { type: "string", description: "모델 ID (예: opus, sonnet, gemini-4-neon-high, gpt-6.1-sol)" },
+        model: { type: "string", description: "모델 ID (예: opus, sonnet, gemini-4-neon-high, gpt-6.2-sol)" },
         effort: { type: "string", enum: ["low", "medium", "high", "max"], description: "추론 강도" },
         auto_verify: { type: "boolean", description: "페어 자동 검증 여부" },
         use_worktree: { type: "boolean", description: "독립 git worktree 브랜치 격리 여부" },

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useAppSettings } from "../settingsStore";
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, Monitor, RefreshCw, Smartphone } from "lucide-react";
 import { useI18n } from "../i18n";
 
@@ -8,7 +9,7 @@ interface BrowserPaneProps {
   onUrlChange?: (url: string) => void;
 }
 
-const DEFAULT_PRESETS = [
+const FALLBACK_PRESETS = [
   "http://localhost:3000",
   "http://localhost:5173",
   "http://localhost:8080",
@@ -70,7 +71,8 @@ export function BrowserPane({ initialUrl, detectedUrls, onUrlChange }: BrowserPa
   const canBack = idx > 0;
   const canForward = idx >= 0 && idx < history.length - 1;
 
-  const chips = Array.from(new Set([...detectedUrls, ...DEFAULT_PRESETS])).slice(0, 6);
+  const presets = useAppSettings().server?.advanced.browserPresets ?? FALLBACK_PRESETS;
+  const chips = Array.from(new Set([...detectedUrls, ...presets])).slice(0, 6);
 
   return (
     <div className="browser-pane-root">

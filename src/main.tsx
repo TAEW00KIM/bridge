@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { I18nProvider } from "./i18n";
+import { AppSettingsProvider } from "./settingsStore";
 import "./styles.css";
 
 if (window.bridgeDesktop?.isElectron) {
@@ -11,7 +12,9 @@ if (window.bridgeDesktop?.isElectron) {
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <I18nProvider>
-      <App />
+      <AppSettingsProvider>
+        <App />
+      </AppSettingsProvider>
     </I18nProvider>
   </React.StrictMode>
 );
