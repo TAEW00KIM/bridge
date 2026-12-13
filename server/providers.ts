@@ -24,6 +24,7 @@ export interface ProviderInfo {
 
 const CLAUDE_MODELS: ModelOption[] = [
   { id: "opus", label: "Claude Opus", desc: "Architecture design, complex implementation, and deep debugging" },
+  { id: "fable", label: "Claude Fable", desc: "New structure, bugs that resisted two fixes, and hard judgment calls" },
   { id: "sonnet", label: "Claude Sonnet", desc: "Fast coding, subagent delegation, and cross-verification" },
   { id: "haiku", label: "Claude Haiku", desc: "Quick edits and lightweight lookups" },
 ];

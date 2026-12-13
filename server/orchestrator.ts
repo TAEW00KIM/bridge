@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import type { BridgeDB } from "./db.js";
-import { getGitSnapshot } from "./git.js";
-import { canSteerClaudeSession, runClaudeAdapter } from "./adapters/claude.js";
+import fs from "node:fs";
+import { getGitSnapshot, restoreThreadWorktree } from "./git.js";
+import { canSteerClaudeSession, disposeIdleClaudeWorkersForThread, runClaudeAdapter } from "./adapters/claude.js";
 import { canSteerAgySession, isAgyInvalidArgumentError, runAgyAdapter } from "./adapters/agy.js";
 import { runCodexAdapter } from "./adapters/codex.js";
 import { sendPushNotification } from "./notify.js";
@@ -99,6 +100,17 @@ function runProvider(provider: Provider, opts: AdapterRunOptions): Promise<Adapt
   if (provider === "claude") return runClaudeAdapter(opts);
   if (provider === "codex") return runCodexAdapter(opts);
   return runAgyAdapter(opts);
+}
+
+/**
+ * What to save as a turn's text. When the adapter's text is only part of what streamed to the screen (an adapter
+ * that returns just the last block), keep the streamed text so nothing the user saw disappears on save.
+ */
+export function keepStreamedText(adapterText: string, liveText: string): string {
+  const a = (adapterText || "").trim();
+  const live = (liveText || "").trim();
+  if (!a) return liveText;
+  return live.length > a.length && live.includes(a) ? liveText : adapterText;
 }
 
 export class Orchestrator {
@@ -247,6 +259,76 @@ export class Orchestrator {
       if (entry.threadId === threadId) return turnId;
     }
     return null;
+  }
+
+  /**
+   * Records a message the session pulled with bridge_check_inbox as a user turn, so the transcript keeps the outlined
+   * bubble it would have had at the turn end. Display only: the model already got the text as the tool result.
+   */
+  recordInboxMessage(
+    threadId: string,
+    input: { prompt: string; sourceThreadId: string | null; sourceKind: "session" | "child_report" }
+  ): TurnRecord {
+    const turn = this.db.createTurn({
+      thread_id: threadId,
+      role: "user",
+      provider: null,
+      model: null,
+      prompt: input.prompt,
+      response: input.prompt,
+      status: "done",
+      round: 0,
+      source_thread_id: input.sourceThreadId,
+      source_kind: input.sourceKind,
+      delivered_via: "inbox",
+    });
+    this.emit(threadId, { type: "turn_start", threadId, turn });
+    this.emit(threadId, { type: "turn_done", threadId, turn });
+    return turn;
+  }
+
+  /**
+   * The folder a run starts in. When the thread's worktree folder is gone, rebuild it from the thread's branch;
+   * when the branch is gone too, run in the project folder. Either way a line in the transcript says so, so the
+   * session never silently works somewhere else.
+   */
+  async prepareRunCwd(threadId: string): Promise<string> {
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
+    const project = this.db.getProject(thread.project_id);
+    if (!project) throw new Error("프로젝트를 찾을 수 없습니다.");
+    const wt = thread.worktree_path;
+    if (!wt || fs.existsSync(wt)) return wt || project.cwd;
+
+    const restored = await restoreThreadWorktree(project.cwd, wt, thread.worktree_branch);
+    // A warm Claude worker still sits in the deleted folder; the next run must start a fresh one.
+    disposeIdleClaudeWorkersForThread(threadId);
+    let cwd: string;
+    let note: string;
+    if (restored.status === "exists" || restored.status === "recreated") {
+      cwd = wt;
+      note = `작업 폴더(워크트리)가 지워져 있어 브랜치 ${thread.worktree_branch}에서 다시 만들었습니다: ${wt}`;
+    } else {
+      cwd = project.cwd;
+      note = `작업 폴더(워크트리) ${wt}가 없고 다시 만들 수 없어(${restored.reason}) 프로젝트 폴더 ${project.cwd}에서 이어서 실행합니다.`;
+      const updated = this.db.clearThreadWorktree(threadId);
+      if (updated) {
+        this.emitThreadUpdated(updated);
+        this.emitGlobal({ type: "threads_changed", threadId });
+      }
+    }
+    const noteTurn = this.db.createTurn({
+      thread_id: threadId,
+      role: "system",
+      provider: null,
+      model: null,
+      prompt: "/cwd",
+      response: note,
+      status: "done",
+      round: 0,
+    });
+    this.emitTurnCreated(threadId, noteTurn);
+    return cwd;
   }
 
   emitSessionLink(link: SessionLinkRecord) {
@@ -656,7 +738,7 @@ export class Orchestrator {
             );
             const finalTurn =
               this.db.updateTurn(turn.id, {
-                response: result.response || liveText,
+                response: keepStreamedText(result.response, liveText),
                 thinking_text: result.thinkingText || liveThinking,
                 tool_events_json: JSON.stringify(persistedTools),
                 usage_json: JSON.stringify(result.usage),
@@ -971,7 +1053,7 @@ export class Orchestrator {
       });
       result = {
         ...retryResult,
-        response: retryResult.response || liveText,
+        response: keepStreamedText(retryResult.response, liveText),
         thinkingText: retryResult.thinkingText || liveThinking,
         toolEvents: retryResult.toolEvents.length > 0 ? retryResult.toolEvents : liveTools,
       };
@@ -1003,7 +1085,7 @@ export class Orchestrator {
     );
     const finalTurn =
       this.db.updateTurn(turn.id, {
-        response: result.response || liveText,
+        response: keepStreamedText(result.response, liveText),
         thinking_text: result.thinkingText || liveThinking,
         tool_events_json: JSON.stringify(persistedTools),
         usage_json: JSON.stringify(result.usage),
@@ -1179,10 +1261,9 @@ export class Orchestrator {
         ? `${prompt}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${attachments.map((p) => `- ${p}`).join("\n")}`
         : prompt;
 
-    const effectiveCwd = thread.worktree_path || project.cwd;
-
     const runPromise = (async () => {
       try {
+      const effectiveCwd = await this.prepareRunCwd(threadId);
       const beforeGit = autoVerify ? await getGitSnapshot(effectiveCwd).catch(() => null) : null;
       const beforeDigest = beforeGit?.isGit ? `${beforeGit.statusShort}\n---\n${beforeGit.diff}` : null;
 
@@ -1319,9 +1400,8 @@ export class Orchestrator {
     this.runOrigins.set(ctrl, "user");
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: target });
 
-    const effectiveCwd = thread.worktree_path || project.cwd;
-
     try {
+      const effectiveCwd = await this.prepareRunCwd(threadId);
       let prompt: string;
       if (target === "verifier") {
         const base = await this.buildVerifyPrompt(
@@ -1399,9 +1479,10 @@ export class Orchestrator {
     this.runOrigins.set(ctrl, "user");
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: turn.role });
     try {
+      const cwd = await this.prepareRunCwd(threadId);
       await this.executeAgentTurn({
-        thread,
-        cwd: thread.worktree_path || project.cwd,
+        thread: this.db.getThread(threadId) ?? thread,
+        cwd,
         role: turn.role,
         prompt: turn.prompt,
         round: turn.round,

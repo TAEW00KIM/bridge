@@ -1,3 +1,4 @@
+import { hasAllowedUploadExt } from "./uploadTypes";
 // Pure helpers for the mobile shell (keyboard viewport, sidebar swipe), clipboard paste and usage display.
 
 /* ---------- Keyboard / visual viewport ---------- */
@@ -70,11 +71,11 @@ export interface ClipboardFileLike {
   type: string;
 }
 
-const PASTEABLE_EXT = /\.(png|jpe?g|webp|gif|heic|heif|tiff?|bmp|pdf)$/i;
-
 export function isPasteableFile(f: ClipboardFileLike): boolean {
   const t = (f.type || "").toLowerCase();
-  return t.startsWith("image/") || t === "" || t === "application/octet-stream" || PASTEABLE_EXT.test(f.name || "");
+  // Text items in the item fallback come from copying text, which should paste as text, not as a file.
+  if (t.startsWith("text/")) return false;
+  return t.startsWith("image/") || t === "" || t === "application/octet-stream" || hasAllowedUploadExt(f.name || "");
 }
 
 /**

@@ -1120,6 +1120,14 @@ body.is-electron .topbar {
   font-size: 12px;
 }
 
+/* Messages pulled with bridge_check_inbox, inside the agent turn that read them */
+.turn-inbox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
 /* Assistant plain text on warm canvas */
 .assistant-block {
   width: 100%;
@@ -5003,6 +5011,15 @@ body.is-electron .topbar {
 
 .clear-divider span {
   white-space: nowrap;
+}
+
+/* Run-folder notes carry full paths: let them wrap instead of running off the transcript */
+.clear-divider.is-note span {
+  min-width: 0;
+  max-width: 80%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 
 .project-block.is-dragging,

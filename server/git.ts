@@ -98,6 +98,44 @@ export async function createThreadWorktree(
   return { worktreePath, branch };
 }
 
+export type WorktreeRestoreResult =
+  | { status: "exists" }
+  | { status: "recreated" }
+  | { status: "unavailable"; reason: string };
+
+/**
+ * A session's worktree folder can disappear while the thread still points at it (the session removed its own
+ * worktree, or someone ran rm -rf). Rebuild it from the thread's branch when that branch still exists.
+ */
+export async function restoreThreadWorktree(
+  repoCwd: string,
+  worktreePath: string,
+  branch: string | null | undefined
+): Promise<WorktreeRestoreResult> {
+  if (fs.existsSync(worktreePath)) return { status: "exists" };
+  if (!branch) return { status: "unavailable", reason: "브랜치 기록 없음" };
+  let top: string;
+  try {
+    top = (await runGit(repoCwd, ["rev-parse", "--show-toplevel"])).trim();
+  } catch {
+    return { status: "unavailable", reason: "프로젝트 폴더가 git 저장소가 아님" };
+  }
+  try {
+    await runGit(top, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  } catch {
+    return { status: "unavailable", reason: `브랜치 ${branch} 없음` };
+  }
+  try {
+    // A folder deleted without `git worktree remove` stays registered and blocks `worktree add` until pruned.
+    await runGit(top, ["worktree", "prune"]);
+    await runGit(top, ["worktree", "add", worktreePath, branch]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "unavailable", reason: `워크트리 재생성 실패: ${msg.split("\n").filter(Boolean).pop() ?? msg}` };
+  }
+  return fs.existsSync(worktreePath) ? { status: "recreated" } : { status: "unavailable", reason: "워크트리 재생성 실패" };
+}
+
 export async function removeThreadWorktree(
   repoCwd: string,
   worktreePath: string,

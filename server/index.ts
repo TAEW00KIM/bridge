@@ -62,6 +62,7 @@ import {
   type TailscaleHostInfo,
 } from "./tailscale.js";
 import { MessageQueue } from "./message-queue.js";
+import { buildParentReportPrompt, summarizeReportText } from "./parent-report.js";
 import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
 import type {
@@ -73,6 +74,11 @@ import type {
   ThreadMode,
   ThreadRecord,
 } from "./types.js";
+import {
+  ALLOWED_UPLOAD_EXTS as UPLOAD_EXTS_ALLOWED,
+  CONVERT_TO_JPEG_EXTS as UPLOAD_EXTS_TO_JPEG,
+  IMAGE_UPLOAD_EXTS as UPLOAD_EXTS_IMAGE,
+} from "../src/utils/uploadTypes.js";
 
 function isProjectGroup(v: unknown): v is ProjectGroup {
   return v === "Main" || v === "회사" || v === "개발" || v === "학교" || v === "생활";
@@ -184,30 +190,9 @@ function isEffortLevel(v: unknown): v is EffortLevel {
   return v === "low" || v === "medium" || v === "high" || v === "max";
 }
 
-const ALLOWED_UPLOAD_EXTS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".gif",
-  ".heic",
-  ".heif",
-  ".tif",
-  ".tiff",
-  ".bmp",
-  ".pdf",
-  ".txt",
-  ".md",
-  ".json",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".py",
-  ".swift",
-]);
-
-const CONVERT_TO_JPEG_EXTS = new Set([".heic", ".heif", ".tif", ".tiff", ".bmp"]);
-const IMAGE_UPLOAD_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const ALLOWED_UPLOAD_EXTS = UPLOAD_EXTS_ALLOWED;
+const CONVERT_TO_JPEG_EXTS = new Set<string>(UPLOAD_EXTS_TO_JPEG);
+const IMAGE_UPLOAD_EXTS = new Set<string>(UPLOAD_EXTS_IMAGE);
 
 function sniffImageExt(buf: Buffer, dataUri?: string): string | null {
   if (buf.length >= 12) {
@@ -1177,9 +1162,11 @@ export function createApp(
       targetTitle?: string;
       queued?: boolean;
       position?: number;
+      queueId?: string;
     };
     const action = body.action === "spawn" || body.action === "send" || body.action === "close" ? body.action : null;
     const targetId = typeof body.targetThreadId === "string" ? body.targetThreadId.trim() : "";
+    const queueId = typeof body.queueId === "string" ? body.queueId.trim() : "";
     if (!action || !targetId) return c.json({ error: "action과 targetThreadId가 필요합니다." }, 400);
     const target = db.getThread(targetId);
     const lastTurn = db.listTurns(id).filter((t) => t.role !== "user").pop();
@@ -1191,9 +1178,65 @@ export function createApp(
       target_title: (target?.title || (typeof body.targetTitle === "string" ? body.targetTitle : "") || "").slice(0, 200),
       queued: body.queued ? 1 : 0,
       position: typeof body.position === "number" && Number.isFinite(body.position) ? body.position : null,
+      queue_id: queueId || null,
+      // Already gone from the target's queue (sent or pulled before this line was recorded): delivered now.
+      delivered_at:
+        queueId && body.queued && !messageQueue.list(targetId).some((m) => m.id === queueId)
+          ? new Date().toISOString()
+          : null,
     });
     orchestrator.emitSessionLink(link);
     return c.json({ ok: true, link });
+  });
+
+  // bridge_check_inbox: the calling session pulls what other sessions sent it (queued session messages and
+  // undelivered child reports) during a long turn. Only its own inbox; messages the user queued are left alone.
+  app.post("/api/threads/:id/inbox", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { callerThreadId?: string };
+    if (typeof body.callerThreadId !== "string" || body.callerThreadId.toLowerCase() !== id.toLowerCase()) {
+      return c.json({ error: "자기 세션의 받은 메시지만 확인할 수 있습니다." }, 403);
+    }
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const items: Array<{
+      kind: "session" | "child_report";
+      fromThreadId: string | null;
+      fromTitle: string | null;
+      status?: string;
+      receivedAt: string;
+      text: string;
+    }> = [];
+    for (const msg of messageQueue.takeFromSessions(id)) {
+      const from = msg.sourceThreadId ? db.getThread(msg.sourceThreadId) : undefined;
+      orchestrator.recordInboxMessage(id, { prompt: msg.prompt, sourceThreadId: msg.sourceThreadId, sourceKind: "session" });
+      items.push({
+        kind: "session",
+        fromThreadId: msg.sourceThreadId,
+        fromTitle: from?.title ?? null,
+        receivedAt: msg.createdAt,
+        text: msg.prompt,
+      });
+    }
+    const reports = orchestrator.parentReports.take(id);
+    if (reports.length > 0) {
+      orchestrator.recordInboxMessage(id, {
+        prompt: buildParentReportPrompt(reports),
+        sourceThreadId: reports[0].childThreadId,
+        sourceKind: "child_report",
+      });
+      for (const r of reports) {
+        items.push({
+          kind: "child_report",
+          fromThreadId: r.childThreadId,
+          fromTitle: r.childTitle,
+          status: r.status,
+          receivedAt: r.createdAt,
+          text: summarizeReportText(r.text || ""),
+        });
+      }
+    }
+    items.sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+    return c.json({ messages: items });
   });
 
   app.get("/api/threads/:id/context", (c) => {
@@ -1419,6 +1462,7 @@ export function createApp(
     }
     const canSteer = running && body.mode !== "interrupt" && orchestrator.canSteer(id, msg.target);
     messageQueue.clearHold(id);
+    messageQueue.notifyDelivered(msg);
     const turnsBefore = db.listTurns(id).length;
     void orchestrator
       .sendUserMessage(id, msg.prompt, {
@@ -1634,6 +1678,7 @@ export function createApp(
 
     compactingThreads.add(id);
     try {
+      const runCwd = await orchestrator.prepareRunCwd(id);
       const formatTokLabel = (n: number) =>
         n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 
@@ -1643,7 +1688,7 @@ export function createApp(
         // No focus text: for AGY `/compact <text>` means "compact, then answer <text>", unlike Claude's focus hint.
         const res = await runAgyAdapter({
           threadId: id,
-          cwd: thread.worktree_path || project.cwd,
+          cwd: runCwd,
           prompt: "/compact",
           model,
           effort: role === "verifier" ? thread.verifier_effort : thread.primary_effort,
@@ -1698,7 +1743,7 @@ export function createApp(
         const effort = role === "verifier" ? thread.verifier_effort : thread.primary_effort;
         const res = await runClaudeAdapter({
           threadId: id,
-          cwd: thread.worktree_path || project.cwd,
+          cwd: runCwd,
           prompt,
           model,
           effort,
@@ -1807,6 +1852,10 @@ export function createApp(
       return orchestrator.isRunning(tid);
     },
     onChange: (tid) => orchestrator.emitGlobal({ type: "threads_changed", threadId: tid }),
+    // The sender's "queued as #N" line becomes "delivered".
+    onDelivered: (msg) => {
+      for (const link of db.markSessionLinksDelivered(msg.id)) orchestrator.emitSessionLink(link);
+    },
     log: (msg) => console.warn(msg),
   });
   // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the

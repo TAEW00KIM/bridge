@@ -117,6 +117,8 @@ describe("Bridge server security, API, and orchestration regressions", () => {
       providers: Array<{ id: string; installed: boolean; models: unknown[] }>;
     };
     assert.deepEqual(providers.map((p) => p.id).sort(), ["agy", "claude", "codex"]);
+    const claudeModels = (providers.find((p) => p.id === "claude")?.models ?? []) as Array<{ id: string }>;
+    assert.deepEqual(claudeModels.map((m) => m.id), ["opus", "fable", "sonnet", "haiku"]);
 
     // /api/fs/list는 홈 디렉터리 밖(/etc)을 홈으로 제한해야 함
     const fsEsc = await app.request("/api/fs/list?dir=/etc");
@@ -291,6 +293,17 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     const fetched = await app.request(upJson.url);
     assert.equal(fetched.status, 200);
     assert.equal(fetched.headers.get("content-type"), "image/png");
+
+    const upXlsx = await app.request("/api/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "가계부.xlsx", dataBase64: Buffer.from("PK\u0003\u0004fake").toString("base64") }),
+    });
+    assert.equal(upXlsx.status, 200);
+    const xlsxJson = (await upXlsx.json()) as { path: string; isImage: boolean; name: string };
+    assert.equal(xlsxJson.isImage, false);
+    assert.ok(xlsxJson.path.endsWith(".xlsx"));
+    tmpFiles.push(xlsxJson.path);
 
     const upBad = await app.request("/api/uploads", {
       method: "POST",

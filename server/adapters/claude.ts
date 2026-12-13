@@ -10,6 +10,7 @@ import {
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
+  describeSpawnError,
 } from "./proc.js";
 
 const VERIFIER_BASE_TOOLS = [
@@ -289,6 +290,17 @@ function disposeWorker(worker: WarmClaudeWorker) {
   }
 }
 
+/** Drops this thread's idle warm workers, e.g. when its folder was deleted and rebuilt (a warm worker keeps the old one). */
+export function disposeIdleClaudeWorkersForThread(threadId: string): number {
+  let disposed = 0;
+  for (const w of [...warmWorkers.values()]) {
+    if (w.threadId !== threadId || w.busy || w.activeTurn) continue;
+    disposeWorker(w);
+    disposed += 1;
+  }
+  return disposed;
+}
+
 function evictIdleWorkersIfNeeded() {
   while (warmWorkers.size >= MAX_WARM_CLAUDE_WORKERS) {
     let oldest: WarmClaudeWorker | null = null;
@@ -346,6 +358,22 @@ export function appendSeparatedStreamChunk(
   }
   const sep = current.endsWith("\n") ? "\n" : "\n\n";
   return { sep, next: current + sep + incoming };
+}
+
+/**
+ * The text to keep for a finished Claude turn. The CLI's `result` holds only the last assistant text block, so a
+ * "text, tool call, text" turn would lose everything before the tool call. Keep every block in order: the streamed
+ * text (deltas), or the complete text blocks of the assistant messages when those are longer (a missed delta).
+ * `result` is added only when it is not already there (e.g. slash command output or an error with no prose).
+ */
+export function resolveClaudeTurnText(input: { result: string; streamed: string; blocks: string[] }): string {
+  const joined = input.blocks.map((b) => b.trim()).filter(Boolean).join("\n\n");
+  const streamed = input.streamed.trim();
+  const full = joined.length > streamed.length ? joined : streamed;
+  const result = input.result.trim();
+  if (!result) return full;
+  if (!full) return result;
+  return full.includes(result) ? full : `${full}\n\n${result}`;
 }
 
 export function parseClaudeAskUserQuestions(input: Record<string, unknown>): QuestionFieldItem[] {
@@ -434,6 +462,8 @@ function attachTurnHandler(
   let needTextSep = false;
   let needThinkingSep = false;
   let finalResultText = "";
+  // Complete text blocks of this turn's (non-subagent) assistant messages, in order.
+  let assistantTextBlocks: string[] = [];
   let isError = false;
   let aborted = false;
   let errorMessage = "";
@@ -454,7 +484,7 @@ function attachTurnHandler(
       disposeWorker(activeWorker);
     }
     usage.duration_ms = Date.now() - startedAt;
-    const text = finalResultText || streamedText;
+    const text = resolveClaudeTurnText({ result: finalResultText, streamed: streamedText, blocks: assistantTextBlocks });
     turnOpts.onSettled({
       sessionId: sessionId ?? activeWorker.sessionId,
       response: text || (isError ? errorMessage : ""),
@@ -498,7 +528,7 @@ function attachTurnHandler(
       const prevTools = toolEvents.map((t) => (t.status === "running" ? { ...t, status: "done" as const } : { ...t }));
       const prevSnap: AdapterRunResult = {
         sessionId: sessionId ?? activeWorker.sessionId,
-        response: streamedText,
+        response: resolveClaudeTurnText({ result: "", streamed: streamedText, blocks: assistantTextBlocks }),
         thinkingText,
         toolEvents: prevTools,
         usage: { ...usage, duration_ms: prevDuration },
@@ -515,6 +545,7 @@ function attachTurnHandler(
       needTextSep = false;
       needThinkingSep = false;
       finalResultText = "";
+      assistantTextBlocks = [];
       isError = false;
       aborted = false;
       errorMessage = "";
@@ -690,6 +721,9 @@ function attachTurnHandler(
           if (stepCtx > 0) usage.context_used = stepCtx;
         }
         for (const block of msg?.content ?? []) {
+          if (block.type === "text" && !isSubagent && typeof block.text === "string" && block.text.trim()) {
+            assistantTextBlocks.push(block.text);
+          }
           if (block.type === "tool_use") {
             if (!isSubagent && streamedText.length > 0) {
               needTextSep = true;
@@ -1104,7 +1138,7 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
 
   child.on("close", (code) => handleClose(code));
   child.on("error", (err) => {
-    worker.stderrBuf += `\n${err.message}`;
+    worker.stderrBuf += `\n${describeSpawnError(err, opts.cwd)}`;
     handleClose(1);
   });
 

@@ -6,6 +6,7 @@ import {
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
+  describeSpawnError,
 } from "./proc.js";
 
 export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
@@ -237,14 +238,15 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
       settled = true;
       clearTimeout(timeoutTimer);
       usage.duration_ms = Date.now() - startedAt;
+      const message = describeSpawnError(err, opts.cwd);
       resolve({
         sessionId: threadId,
-        response: err.message,
+        response: message,
         toolEvents,
         usage,
         isError: true,
         aborted,
-        errorMessage: err.message,
+        errorMessage: message,
       });
     });
   });

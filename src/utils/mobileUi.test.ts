@@ -4,6 +4,7 @@ import {
   canStartSidebarSwipe,
   classifySwipe,
   computeViewportState,
+  isPasteableFile,
   pickClipboardFiles,
   sidebarOpenAfterSwipe,
   usageLevel,
@@ -52,6 +53,21 @@ describe("sidebar swipe", () => {
     assert.equal(sidebarOpenAfterSwipe({ wasOpen: true, progress: 0.6, vx: 0 }), false);
     assert.equal(sidebarOpenAfterSwipe({ wasOpen: true, progress: 0.9, vx: -0.5 }), false);
     assert.equal(sidebarOpenAfterSwipe({ wasOpen: true, progress: 0.9, vx: 0 }), true);
+  });
+});
+
+describe("isPasteableFile", () => {
+  const f = (name: string, type: string) => ({ name, size: 10, type, lastModified: 0 });
+
+  it("accepts spreadsheets and office documents pasted from Finder", () => {
+    assert.equal(isPasteableFile(f("budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")), true);
+    assert.equal(isPasteableFile(f("report.hwp", "application/x-hwp")), true);
+    assert.equal(isPasteableFile(f("deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation")), true);
+  });
+
+  it("still refuses shell scripts and executables", () => {
+    assert.equal(isPasteableFile(f("run.sh", "application/x-sh")), false);
+    assert.equal(isPasteableFile(f("tool.exe", "application/x-msdownload")), false);
   });
 });
 

@@ -46,12 +46,14 @@ async function recordSessionLink(link: {
   targetTitle?: string;
   queued?: boolean;
   position?: number | null;
+  queueId?: string | null;
 }) {
   if (!CALLER_THREAD_ID) return;
   try {
     await bridgeApi(`/api/threads/${CALLER_THREAD_ID}/session-links`, "POST", {
       ...link,
       position: link.position ?? undefined,
+      queueId: link.queueId ?? undefined,
     });
   } catch {
     // the transcript line is cosmetic
@@ -109,7 +111,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_spawn_session",
     description:
-      "지정한 프로젝트에 새 Bridge 작업 세션을 생성하고 백그라운드로 지시를 실행합니다. 큰 작업이나 병렬 작업을 Main에서 위임할 때 사용합니다.",
+      "지정한 프로젝트에 새 Bridge 작업 세션을 생성하고 백그라운드로 지시를 실행합니다. 큰 작업이나 병렬 작업을 Main에서 위임할 때 사용합니다. 하위 세션의 완료 보고는 보통 이 세션의 턴이 끝난 뒤 들어오므로, 띄운 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출해 보고와 답을 확인하세요.",
     inputSchema: {
       type: "object",
       properties: {
@@ -142,7 +144,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_send_to_session",
     description:
-      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중이면 대기열에 넣고(queued: true, position) 지금 턴이 끝나면 순서대로 보냅니다.",
+      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중이면 대기열에 넣고(queued: true, position) 지금 턴이 끝나면 순서대로 보냅니다. 상대의 답은 이 세션의 턴이 끝나야 들어오므로, 질문을 보낸 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출하세요.",
     inputSchema: {
       type: "object",
       properties: {
@@ -151,6 +153,12 @@ const BRIDGE_TOOLS = [
       },
       required: ["threadId", "prompt"],
     },
+  },
+  {
+    name: "bridge_check_inbox",
+    description:
+      "이 세션이 받은 메시지를 지금 꺼내 봅니다: 다른 세션이 보냈지만 이 세션이 실행 중이라 대기열에 묶인 메시지와, 아직 전달되지 않은 하위 세션 완료 보고. 다른 세션에 질문을 보낸 뒤 긴 작업을 이어 갈 때 단계 사이에 호출하세요. 꺼낸 메시지는 턴이 끝난 뒤 다시 오지 않습니다. 사용자가 직접 넣은 대기 메시지는 건드리지 않으며, 자기 세션의 것만 볼 수 있습니다.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "bridge_close_session",
@@ -420,6 +428,35 @@ async function callTool(name: string, args: Record<string, unknown>) {
     };
   }
 
+  if (name === "bridge_check_inbox") {
+    if (!CALLER_THREAD_ID) {
+      throw new Error("이 세션의 ID를 알 수 없어 받은 메시지를 확인할 수 없습니다(BRIDGE_THREAD_ID 없음).");
+    }
+    const { messages } = await bridgeApi<{
+      messages: Array<{
+        kind: "session" | "child_report";
+        fromThreadId: string | null;
+        fromTitle: string | null;
+        status?: string;
+        receivedAt: string;
+        text: string;
+      }>;
+    }>(`/api/threads/${CALLER_THREAD_ID}/inbox`, "POST", { callerThreadId: CALLER_THREAD_ID });
+    return {
+      ok: true,
+      count: messages.length,
+      messages: messages.map((m) => ({
+        kind: m.kind === "child_report" ? "하위 세션 보고" : "세션 메시지",
+        from: m.fromTitle ?? "(알 수 없는 세션)",
+        fromThreadId: m.fromThreadId,
+        ...(m.status ? { status: m.status } : {}),
+        receivedAt: m.receivedAt,
+        text: m.text,
+      })),
+      ...(messages.length === 0 ? { note: "새로 받은 메시지가 없습니다." } : {}),
+    };
+  }
+
   if (name === "bridge_send_to_session") {
     const safeId = assertValidThreadId(args.threadId);
     const prompt = String(args.prompt || "").trim();
@@ -434,6 +471,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
       targetThreadId: safeId.toLowerCase(),
       queued: Boolean(res.queued),
       position: res.position ?? null,
+      queueId: res.queued ? (res.queueId ?? null) : null,
     });
     if (res.queued) {
       // The target was busy: the server holds the message and sends it when the current turn ends (FIFO).
@@ -444,6 +482,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
         queued: true,
         position: res.position ?? null,
         queueId: res.queueId ?? null,
+        note: "대상 세션이 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다.",
       };
     }
     return { ok: true, threadId: String(args.threadId).trim(), status: "sent", queued: false };

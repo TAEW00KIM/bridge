@@ -1,4 +1,17 @@
 import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
+
+/**
+ * Node reports a missing working folder as "spawn <binary> ENOENT", which reads like the CLI is missing.
+ * Name the folder when that is the cause.
+ */
+export function describeSpawnError(err: Error, cwd?: string | null): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" && cwd && !fs.existsSync(cwd)) {
+    return `작업 폴더가 없어 CLI를 시작하지 못했습니다 (cwd 없음: ${cwd}). 원래 오류: ${err.message}`;
+  }
+  return err.message;
+}
 
 const trackedPids = new Set<number>();
 

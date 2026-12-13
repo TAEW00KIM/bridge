@@ -99,6 +99,14 @@ export class ParentReportQueue {
     return [...(this.queues.get(parentThreadId) ?? [])];
   }
 
+  /** Removes and returns the undelivered reports for a parent (bridge_check_inbox). They are not sent again. */
+  take(parentThreadId: string): ChildReport[] {
+    const q = this.queues.get(parentThreadId);
+    if (!q || q.length === 0) return [];
+    this.queues.delete(parentThreadId);
+    return q;
+  }
+
   /** Returns false if dropped as a duplicate or invalid target. */
   enqueue(report: ChildReport): boolean {
     if (!report.parentThreadId || report.parentThreadId === report.childThreadId) return false;

@@ -106,6 +106,8 @@ export interface TurnRecord {
   source_thread_id?: string | null;
   /** "session" = sent over bridge MCP (spawn/send), "child_report" = automatic child completion report. */
   source_kind?: "session" | "child_report" | null;
+  /** "inbox": the session pulled this message with bridge_check_inbox during a running turn. */
+  delivered_via?: "inbox" | null;
 }
 
 /** One bridge MCP action (spawn/send/close) taken by a session, shown as a line in that session's transcript. */
@@ -118,6 +120,9 @@ export interface SessionLinkRecord {
   target_title: string;
   queued: number;
   position: number | null;
+  /** queued_messages.id of a queued send, so the line can flip to "delivered". */
+  queue_id?: string | null;
+  delivered_at?: string | null;
   created_at: string;
 }
 

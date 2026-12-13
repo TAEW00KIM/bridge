@@ -204,6 +204,9 @@ export class BridgeDB {
     this.ensureColumn("turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("turns", "source_thread_id", "TEXT");
     this.ensureColumn("turns", "source_kind", "TEXT");
+    this.ensureColumn("turns", "delivered_via", "TEXT");
+    this.ensureColumn("session_links", "queue_id", "TEXT");
+    this.ensureColumn("session_links", "delivered_at", "TEXT");
 
     if (addedGroupCol) {
       const existingProjects = this.db.prepare("SELECT id, name, cwd FROM projects").all() as Array<{
@@ -453,6 +456,14 @@ export class BridgeDB {
     return rec;
   }
 
+  /** The thread no longer has a worktree (its folder and branch are gone): runs fall back to the project folder. */
+  clearThreadWorktree(id: string): ThreadRecord | undefined {
+    this.db
+      .prepare("UPDATE threads SET worktree_path = NULL, worktree_branch = NULL, updated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
+    return this.getThread(id);
+  }
+
   updateThread(
     id: string,
     patch: Partial<
@@ -521,10 +532,16 @@ export class BridgeDB {
   }
 
   insertSessionLink(input: Omit<SessionLinkRecord, "id" | "created_at">): SessionLinkRecord {
-    const rec: SessionLinkRecord = { ...input, id: crypto.randomUUID(), created_at: new Date().toISOString() };
+    const rec: SessionLinkRecord = {
+      ...input,
+      queue_id: input.queue_id ?? null,
+      delivered_at: input.delivered_at ?? null,
+      id: crypto.randomUUID(),
+      created_at: new Date().toISOString(),
+    };
     this.db
       .prepare(
-        "INSERT INTO session_links (id, thread_id, turn_id, action, target_thread_id, target_title, queued, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO session_links (id, thread_id, turn_id, action, target_thread_id, target_title, queued, position, queue_id, delivered_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       )
       .run(
         rec.id,
@@ -535,9 +552,22 @@ export class BridgeDB {
         rec.target_title,
         rec.queued,
         rec.position,
+        rec.queue_id ?? null,
+        rec.delivered_at ?? null,
         rec.created_at
       );
     return rec;
+  }
+
+  /** Marks the send line(s) for a queued message as delivered. Returns the updated links (empty if none). */
+  markSessionLinksDelivered(queueId: string): SessionLinkRecord[] {
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE session_links SET delivered_at = ? WHERE queue_id = ? AND delivered_at IS NULL")
+      .run(now, queueId);
+    return this.db
+      .prepare("SELECT * FROM session_links WHERE queue_id = ? AND delivered_at = ?")
+      .all(queueId, now) as unknown as SessionLinkRecord[];
   }
 
   listSessionLinks(threadId: string): SessionLinkRecord[] {
@@ -621,6 +651,7 @@ export class BridgeDB {
     round?: number;
     source_thread_id?: string | null;
     source_kind?: "session" | "child_report" | null;
+    delivered_via?: "inbox" | null;
   }): TurnRecord {
     const rec: TurnRecord = {
       id: crypto.randomUUID(),
@@ -638,13 +669,14 @@ export class BridgeDB {
       created_at: new Date().toISOString(),
       source_thread_id: input.source_thread_id ?? null,
       source_kind: input.source_kind ?? null,
+      delivered_via: input.delivered_via ?? null,
     };
     this.db
       .prepare(
         `INSERT INTO turns (
           id, thread_id, role, provider, model, prompt, response, thinking_text,
-          tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind, delivered_via
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -661,7 +693,8 @@ export class BridgeDB {
         rec.round,
         rec.created_at,
         rec.source_thread_id ?? null,
-        rec.source_kind ?? null
+        rec.source_kind ?? null,
+        rec.delivered_via ?? null
       );
     this.db
       .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")

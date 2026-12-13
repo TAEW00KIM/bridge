@@ -867,7 +867,12 @@ export default function App() {
 
     es.addEventListener("session_link", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { link: SessionLink };
-      setSessionLinks((prev) => (prev.some((l) => l.id === data.link.id) ? prev : [...prev, data.link]));
+      // An existing line can change (a queued send becomes delivered).
+      setSessionLinks((prev) =>
+        prev.some((l) => l.id === data.link.id)
+          ? prev.map((l) => (l.id === data.link.id ? data.link : l))
+          : [...prev, data.link]
+      );
     });
 
     es.addEventListener("thread_updated", (ev) => {

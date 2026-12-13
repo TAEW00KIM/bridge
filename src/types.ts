@@ -108,6 +108,8 @@ export interface TurnRecord {
   /** User turns sent by another Bridge session (bridge MCP) or an automatic child report. */
   source_thread_id?: string | null;
   source_kind?: "session" | "child_report" | null;
+  /** "inbox": the session pulled this message with bridge_check_inbox during a running turn. */
+  delivered_via?: "inbox" | null;
 }
 
 /** A spawn/send/close this session made toward another session (shown as a line in its transcript). */
@@ -120,6 +122,8 @@ export interface SessionLink {
   target_title: string;
   queued: number;
   position: number | null;
+  queue_id?: string | null;
+  delivered_at?: string | null;
   created_at: string;
 }
 

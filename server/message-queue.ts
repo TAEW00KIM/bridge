@@ -43,6 +43,8 @@ export interface MessageQueueDeps {
   /** Start a turn for the message. Returns true once the run is registered (synchronously), false if it could not start. */
   send: (threadId: string, msg: QueuedMessage) => boolean;
   onChange?: (threadId: string) => void;
+  /** A message left the queue to the session: sent as a turn, or pulled with bridge_check_inbox. */
+  onDelivered?: (msg: QueuedMessage) => void;
   log?: (msg: string) => void;
   /** Wait after an aborted run so an interrupting message or close goes first. */
   abortedDrainDelayMs?: number;
@@ -138,6 +140,31 @@ export class MessageQueue {
     return msg;
   }
 
+  /**
+   * Removes and returns every message other sessions sent to this one (source "session"), oldest first, for
+   * bridge_check_inbox during a long turn. Messages the user queued stay for the turn end.
+   */
+  takeFromSessions(threadId: string): QueuedMessage[] {
+    const taken: QueuedMessage[] = [];
+    for (const msg of this.list(threadId)) {
+      if (msg.source !== "session") continue;
+      if (this.deps.store.remove(msg.id)) taken.push(msg);
+    }
+    if (taken.length > 0) {
+      this.deps.onChange?.(threadId);
+      for (const msg of taken) this.notifyDelivered(msg);
+    }
+    return taken;
+  }
+
+  notifyDelivered(msg: QueuedMessage) {
+    try {
+      this.deps.onDelivered?.(msg);
+    } catch (err) {
+      this.deps.log?.(`[message-queue] onDelivered failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /** Puts a message back at the front (a send that could not start). */
   restoreFront(msg: QueuedMessage) {
     this.deps.store.insert({
@@ -195,6 +222,7 @@ export class MessageQueue {
       return null;
     }
     this.deps.onChange?.(threadId);
+    this.notifyDelivered(first);
     return first.id;
   }
 }

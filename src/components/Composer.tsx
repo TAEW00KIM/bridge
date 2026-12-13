@@ -33,6 +33,7 @@ import type {
   ThreadRecord,
   UploadedAttachment,
 } from "../types";
+import { hasAllowedUploadExt, UPLOAD_ACCEPT_ATTR } from "../utils/uploadTypes";
 
 export interface AgentBandItem {
   id: string;
@@ -136,7 +137,7 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
     },
     {
       cmd: "/model",
-      desc: tr("모델 변경 (예: /model opus, neon, sonnet, codex)", "Switch model (e.g. /model opus, neon, sonnet, codex)", lang),
+      desc: tr("모델 변경 (예: /model opus, fable, neon, sonnet, codex)", "Switch model (e.g. /model opus, fable, neon, sonnet, codex)", lang),
       insert: "/model ",
     },
     {
@@ -875,7 +876,7 @@ export function Composer({
 
   const inferUploadFilename = (file: File): string => {
     const rawName = (file.name || "").trim();
-    if (rawName && /\.[a-z0-9]{2,5}$/i.test(rawName)) return rawName;
+    if (rawName && (hasAllowedUploadExt(rawName) || /\.[a-z0-9]{2,5}$/i.test(rawName))) return rawName;
     const mime = (file.type || "").toLowerCase();
     const ext =
       mime === "image/heic" || mime === "image/heic-sequence"
@@ -1815,7 +1816,7 @@ export function Composer({
           type="file"
           multiple
           hidden
-          accept="image/*,.heic,.heif,.tiff,.tif,.bmp,.png,.jpg,.jpeg,.webp,.gif,.pdf,.txt,.md,.json,.ts,.tsx,.js,.py,.swift"
+          accept={UPLOAD_ACCEPT_ATTR}
           onChange={(e) => {
             if (e.target.files?.length) {
               void uploadFiles(e.target.files);

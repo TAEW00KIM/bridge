@@ -20,6 +20,7 @@ import { openFileContextMenu } from "./FileContextMenu";
 import { ImageLightbox } from "./ImageLightbox";
 import { tr, useI18n, type Lang } from "../i18n";
 import { parseChildReport, type ChildReportDisplayStatus, type ParsedChildReport } from "../utils/childReport";
+import { mapInboxHosts } from "../utils/inboxHosts";
 
 hljs.registerLanguage("ts", typescript);
 hljs.registerLanguage("tsx", typescript);
@@ -89,10 +90,12 @@ function SessionLinkLines({ turnId }: { turnId: string }) {
               : t(`${name}에 보냄`, `Sent to ${name}`);
         const queuedText =
           link.action === "send" && link.queued
-            ? t(
-                link.position ? `대기 ${link.position}번으로 들어감` : "대기로 들어감",
-                link.position ? `queued as #${link.position}` : "queued"
-              )
+            ? link.delivered_at
+              ? t("전달됨", "delivered")
+              : t(
+                  link.position ? `대기 ${link.position}번으로 들어감` : "대기로 들어감",
+                  link.position ? `queued as #${link.position}` : "queued"
+                )
             : "";
         return (
           <button
@@ -159,6 +162,11 @@ function MessageSourceLine({ turn, report }: { turn: TurnRecord; report: ParsedC
       <CornerDownRight size={12} className="msg-source-icon" />
       <span className="msg-source-label">{label}</span>
       {status && <span className={`msg-source-status ${status}`}>{statusLabel(status)}</span>}
+      {turn.delivered_via === "inbox" && (
+        <span className="msg-source-status" title={t("실행 중인 턴에서 받은 메시지를 확인함", "Pulled with bridge_check_inbox during a running turn")}>
+          {t("작업 중 확인", "read mid-turn")}
+        </span>
+      )}
     </button>
   );
 }
@@ -795,6 +803,12 @@ function ToolGroup({
   );
 }
 
+function sameTurnList(a?: TurnRecord[], b?: TurnRecord[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((turn, i) => turn === b[i]);
+}
+
 const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   turn,
   thread,
@@ -803,6 +817,8 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   highlighted,
   onHandoff,
   onRetry,
+  inboxTurns,
+  onOpenFile,
 }: {
   turn: TurnRecord;
   thread: ThreadRecord;
@@ -811,6 +827,9 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   highlighted?: boolean;
   onHandoff: (fromTurnId: string, target: "primary" | "verifier") => void;
   onRetry: (turnId: string) => void;
+  /** Messages this turn pulled with bridge_check_inbox, drawn inside the turn above its answer. */
+  inboxTurns?: TurnRecord[];
+  onOpenFile?: (filePath: string) => void;
 }) {
   const { t, lang } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -882,6 +901,16 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
 
       <SessionLinkLines turnId={turn.id} />
 
+      {inboxTurns && inboxTurns.length > 0 && (
+        <div className="turn-inbox">
+          {inboxTurns.map((inboxTurn) => (
+            <div key={inboxTurn.id} className="user-row">
+              <UserMessageBubble turn={inboxTurn} onOpenFile={onOpenFile} />
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="md-body">
         {turn.response ? (
           <TurnStreamingContext.Provider value={isThisTurnRunning}>
@@ -949,6 +978,8 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     prev.running === next.running &&
     prev.highlighted === next.highlighted &&
     prev.handoff === next.handoff &&
+    sameTurnList(prev.inboxTurns, next.inboxTurns) &&
+    prev.onOpenFile === next.onOpenFile &&
     prev.thread.mode === next.thread.mode &&
     prev.thread.primary_provider === next.thread.primary_provider &&
     prev.thread.verifier_provider === next.thread.verifier_provider
@@ -1245,6 +1276,21 @@ export function ThreadView({
     return -1;
   }, [turns]);
   const lastClearTurnId = lastClearIdx >= 0 ? turns[lastClearIdx].id : null;
+  const inboxByHost = useMemo(() => mapInboxHosts(turns), [turns]);
+  // For one rendered list: pulled messages whose agent turn is also shown move into that turn; otherwise they stay in place.
+  const hoistInbox = (list: TurnRecord[]) => {
+    const shown = new Set(list.map((tr) => tr.id));
+    const moved = new Set<string>();
+    const byHost = new Map<string, TurnRecord[]>();
+    for (const [hostId, pulled] of inboxByHost) {
+      if (!shown.has(hostId)) continue;
+      const visible = pulled.filter((tr) => shown.has(tr.id));
+      if (visible.length === 0) continue;
+      byHost.set(hostId, visible);
+      for (const tr of visible) moved.add(tr.id);
+    }
+    return { moved, byHost };
+  };
   const [showClearedHistory, setShowClearedHistory] = useState(false);
 
   useEffect(() => {
@@ -1301,6 +1347,7 @@ export function ThreadView({
   if (viewMode === "split" && thread.mode === "pair") {
     const primaryTurns = scopedTurns.filter((t) => t.role === "user" || t.role === "primary");
     const verifierTurns = scopedTurns.filter((t) => t.role === "verifier");
+    const primaryHoist = hoistInbox(primaryTurns);
     const pName = providerName(thread.primary_provider);
     const vName = providerName(thread.verifier_provider);
 
@@ -1320,7 +1367,7 @@ export function ThreadView({
               <div className="empty-state">{t("주 에이전트 대화가 아직 없습니다.", "No primary agent messages yet.")}</div>
             ) : (
               primaryTurns.map((turn) =>
-                turn.role === "user" ? (
+                primaryHoist.moved.has(turn.id) ? null : turn.role === "user" ? (
                   <div key={turn.id} className="user-row">
                     {onRewind && (
                       <button
@@ -1345,6 +1392,8 @@ export function ThreadView({
                     highlighted={Boolean(q && turn.response.toLowerCase().includes(q))}
                     onHandoff={onHandoff}
                     onRetry={onRetry}
+                    inboxTurns={primaryHoist.byHost.get(turn.id)}
+                    onOpenFile={onPreviewFile}
                   />
                 )
               )
@@ -1395,6 +1444,7 @@ export function ThreadView({
     if (t.role === "user") return viewMode === "primary";
     return t.role === viewMode;
   });
+  const visibleHoist = hoistInbox(visibleTurns);
 
   if (visibleTurns.length === 0) {
     return (
@@ -1502,6 +1552,7 @@ export function ThreadView({
           </div>
         )}
         {visibleTurns.map((turn) => {
+          if (visibleHoist.moved.has(turn.id)) return null;
           const isHit = Boolean(
             q &&
               (turn.prompt.toLowerCase().includes(q) || turn.response.toLowerCase().includes(q))
@@ -1510,7 +1561,7 @@ export function ThreadView({
           if (turn.role === "system") {
             prevAgentProvider = null;
             return (
-              <div key={turn.id} className="clear-divider" role="separator">
+              <div key={turn.id} className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}`} role="separator">
                 <span>{turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}</span>
               </div>
             );
@@ -1565,6 +1616,8 @@ export function ThreadView({
                 highlighted={isHit}
                 onHandoff={onHandoff}
                 onRetry={onRetry}
+                inboxTurns={visibleHoist.byHost.get(turn.id)}
+                onOpenFile={onPreviewFile}
               />
             </React.Fragment>
           );

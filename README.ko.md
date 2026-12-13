@@ -48,12 +48,12 @@
 
 - **Chat-first 멀티 CLI 통합**: `claude`, `agy`(상주 ACP 데몬), `codex`를 하나의 React + Electron 앱에서 제어합니다. 설치된 CLI를 자동 감지하며 UI에서 기본 프로바이더를 직접 고를 수 있습니다.
 - **페어 모드와 교차 검증**: 주 에이전트와 독립 검증기(수동 `/verify` 또는 코드 변경 시 자동 검증)를 묶어 `VERDICT: PASS / REVISE` 배지, REVISE 처리(`자동 회송` / `나만 보기`), 검증기 테스트 실행 허용 토글을 제공합니다.
-- **자체 내장 Bridge MCP 서버 (`server/mcp-bridge.ts`)**: `bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_close_session` 도구를 제공해 에이전트가 하위 세션을 생성, 조회, 지시하고 작업 완료 후 스스로 닫기(아카이브/삭제)까지 처리할 수 있습니다. (선택적 macOS Computer Use 도구 `computer_*` 포함)
+- **자체 내장 Bridge MCP 서버 (`server/mcp-bridge.ts`)**: `bridge_list_projects`, `bridge_list_sessions`, `bridge_spawn_session`, `bridge_get_session`, `bridge_send_to_session`, `bridge_check_inbox`, `bridge_close_session` 도구를 제공해 에이전트가 하위 세션을 생성, 조회, 지시하고, 긴 턴 중에도 받은 메시지와 보고를 확인하며, 끝난 하위 세션을 부모 세션이 닫을(아카이브/삭제) 수 있습니다. (선택적 macOS Computer Use 도구 `computer_*` 포함)
 - **서로 협업하는 세션**: 하위 세션이 끝나거나 실패하거나 사용자 확인을 기다리면 부모 세션에 짧은 보고가 새 메시지로 들어옵니다. 실행 중인 세션에 보낸 메시지는 서버 대기열(`대기 N번`)에서 기다리며, 취소하거나 바로 보내거나 실행 중인 턴에 끼워 넣을 수 있습니다. 각 대화에는 그 세션이 띄우고 보내고 닫은 세션이 줄로 남고, 줄을 누르면 해당 세션으로 이동합니다.
 - **필요할 때 여는 우측 드로어와 스킬 런처**: 평소에는 대화에 집중하고, 필요할 때만 실시간 Git Diff, 문서 미리보기(확대/축소), 임베디드 브라우저, PTY 터미널(`xterm.js`), 분류형 스킬 런처(내 스킬 / 플러그인 / 프로젝트 원클릭 실행), 파일 우클릭 메뉴(Finder에서 보기, 에디터로 열기, 파일 복사, 경로 복사)를 엽니다.
 - **Tailscale 소유자 검증 모바일 PWA**: 로컬 Tailscale을 감지해 본인 소유 기기만(`tailscale whois`) 접속을 허용하며, 모바일에서 스와이프 전환과 권한 승인이 가능합니다. 화면 왼쪽 절반에서 오른쪽으로 밀면 세션 목록이 열리고, 입력창은 iOS 키보드 위에 붙어 있습니다.
 - **사용량과 유지 관리**: 사이드바에 Claude와 Gemini(`agy`)의 5시간, 주간 한도 사용량을 보여 줍니다. 6시간마다 `claude update`를 실행해 쉬고 있는 워커를 새 버전으로 바꾸고, `/compact`는 긴 세션의 문맥을 실제로 줄입니다.
-- **한국어 / 영어 전환과 스마트 입력창**: 상단 바 `KO / EN` 토글, 채팅창 자동 포매팅(`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace 되돌리기), 창 어디서나 드래그앤드롭 첨부 및 말풍선 이미지 썸네일(누르면 전체 화면 보기), 에이전트 질문(`AskUserQuestion`, AGY elicitation)에 답하는 선택 카드, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
+- **한국어 / 영어 전환과 스마트 입력창**: 상단 바 `KO / EN` 토글, 채팅창 자동 포매팅(`1. ` + `Shift+Enter` -> `2. `, `->` -> `→`, Backspace 되돌리기), 창 어디서나 드래그앤드롭 첨부(이미지, PDF, 엑셀과 CSV, 워드, 파워포인트, 한글 문서, 텍스트 파일) 및 말풍선 이미지 썸네일(누르면 전체 화면 보기), 에이전트 질문(`AskUserQuestion`, AGY elicitation)에 답하는 선택 카드, `Cmd+K` 빠른 이동(한글 초성 검색 지원), 메시지 되돌리기, 슬래시 명령어(`/spawn`, `/verify`, `/clear`, `/compact`, `/handoff`, `/fork`, `/export`)를 제공합니다.
 
 ## 사전 요구사항
 
