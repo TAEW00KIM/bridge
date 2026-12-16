@@ -248,4 +248,13 @@ export class UsageLimitsCache {
     const [claude, agy] = await Promise.all([this.getOne("claude", force), this.getOne("agy", force)]);
     return { claude, agy };
   }
+
+  /** Synchronously returns cached limits when both providers have been fetched at least once. */
+  peek(): UsageLimitsReport | null {
+    const claude = this.entries.get("claude")?.value;
+    const agy = this.entries.get("agy")?.value;
+    if (!claude && !agy) return null;
+    const empty: ProviderLimits = { status: "unavailable", fiveHour: null, weekly: null, fetchedAt: new Date(this.now()).toISOString() };
+    return { claude: claude ?? empty, agy: agy ?? empty };
+  }
 }

@@ -22,12 +22,16 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { type Lang, tr, useI18n } from "../i18n";
+import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
 import { BrowserPane } from "./BrowserPane";
+import { DiffReviewPane } from "./DiffReviewPane";
 import { DocumentPreview, type InlineArtifactPayload, type PreviewFileData } from "./DocumentPreview";
 import { openFileContextMenu, resolveAbsPath } from "./FileContextMenu";
 import type {
   ClaudeCodeImportPreview,
   ClaudePermMode,
+  DecisionFlag,
+  DiagnosticsReport,
   GitSnapshot,
   HealthInfo,
   IdleCompactSettings,
@@ -148,6 +152,10 @@ interface RightDrawerProps {
   onAutoTitleThread?: () => Promise<void>;
   onResetSession: (role: "primary" | "verifier" | "both") => Promise<void>;
   onRunSkill?: (prompt: string) => void;
+  onPrefillPrompt?: (prompt: string) => void;
+  decisionFlags?: DecisionFlag[];
+  diagnostics?: DiagnosticsReport | null;
+  onRunDiagnostics?: () => Promise<void>;
   onCompactSession?: () => Promise<void>;
   onForkClaude: (role: "primary" | "verifier", sourceSid: string) => Promise<void>;
   onClose: () => void;
@@ -181,6 +189,10 @@ export function RightDrawer({
   onAutoTitleThread,
   onResetSession,
   onRunSkill,
+  onPrefillPrompt,
+  decisionFlags = [],
+  diagnostics = null,
+  onRunDiagnostics,
   onCompactSession,
   onForkClaude,
   onClose,
@@ -255,7 +267,6 @@ export function RightDrawer({
   const [importMsg, setImportMsg] = useState("");
   const [importing, setImporting] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [showFullDiff, setShowFullDiff] = useState(false);
   const prevWidthRef = useRef<number>(drawerWidth);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
@@ -264,10 +275,6 @@ export function RightDrawer({
       resizeCleanupRef.current?.();
     };
   }, []);
-
-  useEffect(() => {
-    setShowFullDiff(false);
-  }, [thread.id, git?.diff]);
 
   const claudeRole: "primary" | "verifier" =
     thread.verifier_provider === "claude" ? "verifier" : "primary";
@@ -341,7 +348,7 @@ export function RightDrawer({
     const delay = fileQuery.trim() ? 150 : 0;
     const timer = setTimeout(() => {
       void api
-        .listProjectFiles(project.id, fileQuery)
+        .listProjectFiles(project.id, fileQuery, thread.id)
         .then((r) => {
           if (!cancelled) setProjectFiles(r.files);
         })
@@ -353,7 +360,7 @@ export function RightDrawer({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [tab, project.id, fileQuery]);
+  }, [tab, project.id, thread.id, fileQuery]);
 
   const handleAddExtraDir = async () => {
     const dir = newDirInput.trim();
@@ -447,7 +454,7 @@ export function RightDrawer({
       try {
         const res = isAbs
           ? await api.readLocalFile(cleaned)
-          : await api.getProjectFile(project.id, cleaned);
+          : await api.getProjectFile(project.id, cleaned, thread.id);
         setSelectedFile({
           path: res.path,
           absPath: res.absPath,
@@ -469,7 +476,7 @@ export function RightDrawer({
         setFileLoading(false);
       }
     },
-    [project.id, setTab, onPreviewFileChange]
+    [project.id, thread.id, setTab, onPreviewFileChange]
   );
 
   const lastPreviewNonceRef = useRef<number | null>(null);
@@ -864,106 +871,19 @@ export function RightDrawer({
         )}
 
         {tab === "diff" && (
-          <>
-            <div className="drawer-section">
-              <h3>{t("저장소 상태", "Repository status")}</h3>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
-                <GitBranch size={14} />
-                <span>{git?.isGit ? git.branch : t("git 저장소 아님", "Not a git repository")}</span>
-                {git?.isGit && (
-                  <span style={{ color: "var(--text-muted)" }}>
-                    ({t(`변경 ${git.changedFiles.length}개`, `${git.changedFiles.length} changed`)})
-                  </span>
-                )}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                {activeCwd}
-              </div>
-            </div>
-
-            {git?.isGit && git.changedFiles.length > 0 && (
-              <div className="drawer-section">
-                <h3>{t("변경 파일 (클릭해 미리보기)", "Changed files (click to preview)")}</h3>
-                <div className="fork-list">
-                  {git.changedFiles.map((line) => {
-                    const filePath = line.replace(/^[A-Z? ]{2,3}\s+/, "").trim();
-                    return (
-                      <button
-                        key={line}
-                        type="button"
-                        className="fork-item"
-                        onClick={() => void openFilePreview(filePath)}
-                        onContextMenu={(e) =>
-                          openFileContextMenu(e, {
-                            absPath: resolveAbsPath(activeCwd, filePath),
-                            relPath: filePath,
-                            onPreview: () => void openFilePreview(filePath),
-                          })
-                        }
-                        title={filePath}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          {fileIcon(filePath)}
-                          <span className="thread-item-title">{line}</span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <div className="drawer-section">
-              <h3>Unified Diff</h3>
-              {git?.diff ? (
-                (() => {
-                  const allLines = git.diff.split("\n");
-                  const MAX_DIFF_LINES = 1200;
-                  const truncatedDiff = !showFullDiff && allLines.length > MAX_DIFF_LINES;
-                  const visibleLines = truncatedDiff ? allLines.slice(0, MAX_DIFF_LINES) : allLines;
-                  return (
-                    <>
-                      <pre className="diff-pre">
-                        {visibleLines.map((line, i) => {
-                          const cls =
-                            line.startsWith("+") && !line.startsWith("+++")
-                              ? "diff-line-add"
-                              : line.startsWith("-") && !line.startsWith("---")
-                                ? "diff-line-del"
-                                : line.startsWith("@@")
-                                  ? "diff-line-hunk"
-                                  : "";
-                          return (
-                            <span key={i} className={cls}>
-                              {line}
-                              {"\n"}
-                            </span>
-                          );
-                        })}
-                      </pre>
-                      {truncatedDiff && (
-                        <button
-                          type="button"
-                          className="env-more-btn"
-                          style={{ marginLeft: 0, marginTop: 6 }}
-                          onClick={() => setShowFullDiff(true)}
-                        >
-                          {t(
-                            `나머지 ${allLines.length - MAX_DIFF_LINES}줄 더 보기`,
-                            `Show ${allLines.length - MAX_DIFF_LINES} more lines`
-                          )}
-                        </button>
-                      )}
-                    </>
-                  );
-                })()
-              ) : (
-                <div style={{ color: "var(--text-muted)" }}>
-                  {t("작업 트리에 변경 사항이 없습니다.", "No changes in working tree.")}
-                </div>
-              )}
-            </div>
-          </>
+          <DiffReviewPane
+            threadId={thread.id}
+            worktreeBranch={thread.worktree_branch}
+            git={git}
+            activeCwd={activeCwd}
+            decisionFlags={decisionFlags}
+            diagnostics={diagnostics}
+            onRunDiagnostics={onRunDiagnostics}
+            onOpenFile={(filePath, lineHint) => void openFilePreview(filePath, lineHint)}
+            onSendReviewPrompt={onRunSkill}
+            onPrefillPrompt={onPrefillPrompt}
+            onWorktreeMerged={() => onRefreshGit()}
+          />
         )}
 
         {tab === "env" && (
@@ -1848,10 +1768,11 @@ export function RightDrawer({
                     onUpdateThread({ claude_perm_mode: e.target.value as ClaudePermMode })
                   }
                 >
-                  <option value="auto">{t("Auto (자동 검토, 추천)", "Auto (smart review, recommended)")}</option>
-                  <option value="acceptEdits">Accept Edits</option>
-                  <option value="plan">{t("Plan (계획만)", "Plan (plan only)")}</option>
-                  <option value="dontAsk">{t("DontAsk (읽기 위주)", "DontAsk (read-only focus)")}</option>
+                  {CLAUDE_PERM_MODE_OPTIONS.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {t(o.ko, o.en)}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -1859,7 +1780,9 @@ export function RightDrawer({
             <div className="drawer-section">
               <h3>
                 {t("주 에이전트", "Primary agent")} ({shortProvider(thread.primary_provider)}, {thread.primary_model}
-                {thread.primary_provider !== "agy" ? `, ${thread.primary_effort || "high"}` : ""})
+                {thread.primary_provider !== "agy"
+                  ? `, ${thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")}`
+                  : ""})
               </h3>
               <div className="sid-line">{thread.primary_sid || t("(아직 시작되지 않음)", "(Not started yet)")}</div>
               <button type="button" className="action-link" onClick={() => onResetSession("primary")}>

@@ -27,6 +27,7 @@ import {
 } from "../notifications";
 import { useAppSettings, type DeviceSettings } from "../settingsStore";
 import { TERMINAL_FONTS, type TerminalLook } from "./terminalTheme";
+import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
 import type { AppSettings, AppSettingsPatch, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
 
 export type ThemePref = "system" | "light" | "dark";
@@ -543,12 +544,7 @@ function useSections(props: SettingsShellProps): Section[] {
               label="permMode"
               value={s.models.claudePermMode}
               onChange={(v) => patch({ models: { claudePermMode: v as AppSettings["models"]["claudePermMode"] } })}
-              options={[
-                { id: "auto", label: t("자동", "Auto") },
-                { id: "acceptEdits", label: t("편집은 허용", "Accept edits") },
-                { id: "plan", label: t("계획만", "Plan only") },
-                { id: "dontAsk", label: t("묻지 않음", "Don't ask") },
-              ]}
+              options={CLAUDE_PERM_MODE_OPTIONS.map((o) => ({ id: o.id, label: t(o.ko, o.en) }))}
             />
           ),
         },
@@ -605,6 +601,41 @@ function useSections(props: SettingsShellProps): Section[] {
             />
           ),
         },
+        {
+          id: "autoFallback",
+          label: t("한도 소진/오류 시 자동 전환", "Auto-fallback on quota or capacity error"),
+          desc: t("429, 한도 소진, 5xx 오류가 나면 잔여 한도가 남은 다른 제공자로 대화 맥락을 이어 재시도합니다.", "Retries on another provider with remaining quota when rate limits or capacity errors occur."),
+          control: (
+            <Toggle
+              label="autoFallback"
+              on={s.models.autoFallback ?? true}
+              onChange={(v) => patch({ models: { autoFallback: v } })}
+            />
+          ),
+        },
+        {
+          id: "fallbackOrder",
+          label: t("자동 전환 우선순위", "Fallback priority order"),
+          desc: t("자동 전환이 켜져 있을 때 대체 제공자를 고르는 순서입니다.", "Order used to pick a replacement provider when auto-fallback triggers."),
+          control: (
+            <Select
+              label="fallbackOrder"
+              value={(s.models.fallbackOrder ?? ["claude", "agy", "codex"]).join(",")}
+              onChange={(v) => {
+                const order = v.split(",").filter((x): x is Provider => x === "claude" || x === "agy" || x === "codex");
+                if (order.length > 0) patch({ models: { fallbackOrder: order } });
+              }}
+              options={[
+                { id: "claude,agy,codex", label: "Claude -> Antigravity -> Codex" },
+                { id: "agy,claude,codex", label: "Antigravity -> Claude -> Codex" },
+                { id: "claude,codex,agy", label: "Claude -> Codex -> Antigravity" },
+                { id: "agy,codex,claude", label: "Antigravity -> Codex -> Claude" },
+                { id: "codex,claude,agy", label: "Codex -> Claude -> Antigravity" },
+                { id: "codex,agy,claude", label: "Codex -> Antigravity -> Claude" },
+              ]}
+            />
+          ),
+        },
       ],
     },
     {
@@ -640,14 +671,14 @@ function useSections(props: SettingsShellProps): Section[] {
               <span className="set-unit">Claude</span>
               <NumberField label="minTokens" value={idle?.minTokens ?? 200000} onCommit={(v) => patchIdle({ minTokens: v })} min={50000} max={1000000} step={10000} width={92} />
               <span className="set-unit">AGY</span>
-              <NumberField label="agyMinTokens" value={idle?.agyMinTokens ?? 524288} onCommit={(v) => patchIdle({ agyMinTokens: v })} min={50000} max={1000000} step={10000} width={92} />
+              <NumberField label="agyMinTokens" value={idle?.agyMinTokens ?? 400000} onCommit={(v) => patchIdle({ agyMinTokens: v })} min={50000} max={1000000} step={10000} width={92} />
             </span>
           ),
         },
         {
           id: "agyCompact",
           label: t("Antigravity 자동 압축 기준", "Antigravity auto-compact at"),
-          desc: t("토큰 수, 512K 같은 표기, 50% 같은 비율. 비우면 AGY 기본값을 씁니다.", "Tokens, 512K, or a percentage. Empty uses the AGY default."),
+          desc: t("토큰 수, 400K 같은 표기, 50% 같은 비율. 비우면 AGY 기본값을 씁니다.", "Tokens, 400K, or a percentage. Empty uses the AGY default."),
           control: (
             <TextField
               label="agyCompact"

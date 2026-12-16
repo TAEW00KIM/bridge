@@ -3,17 +3,20 @@ import { SettingsModal } from "./components/SettingsPanel";
 import { useAppSettings } from "./settingsStore";
 import { currentPushSubscription, notificationPermission, playChime, showDesktopNotification } from "./notifications";
 import { shouldShowDesktopNotification } from "./utils/notifyRules";
-import { ChevronDown, ChevronUp, LayoutGrid, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, LayoutGrid, Minimize2, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
 import { api } from "./api";
 import { tr, useI18n } from "./i18n";
 import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
-import { Composer, type AgentBandItem, type SlashAction } from "./components/Composer";
+import { Composer, type SlashAction } from "./components/Composer";
 import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
 import { FileContextMenuHost } from "./components/FileContextMenu";
 import type { InlineArtifactPayload } from "./components/DocumentPreview";
 import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
 import { canStartSidebarSwipe, classifySwipe, computeViewportState, sidebarOpenAfterSwipe } from "./utils/mobileUi";
+import { shouldAbortOnGlobalEscape } from "./utils/composerShortcuts";
+import { buildAgentBandItems, type LiveToolItem } from "./utils/agentBand";
+import { getCmdDigitShortcut, mergeTurnsWithSnapshot, upsertTurn } from "./utils/threadSync";
 
 const LazyMissionBoard = React.lazy(() =>
   import("./components/MissionBoard").then((m) => ({ default: m.MissionBoard }))
@@ -22,6 +25,9 @@ const LazyGoPalette = React.lazy(() =>
   import("./components/GoPalette").then((m) => ({ default: m.GoPalette }))
 );
 import type {
+  CompactingInfo,
+  DecisionFlag,
+  DiagnosticsReport,
   GitSnapshot,
   HandoffRecord,
   HealthInfo,
@@ -34,9 +40,12 @@ import type {
   QueuedMessage,
   SessionLink,
   SubagentSummary,
+  SurfaceActionRequest,
+  SurfaceBlockRecord,
   ThreadRecord,
   ToolEventItem,
   TurnRecord,
+  WatchdogAlert,
 } from "./types";
 
 type ViewMode = "all" | "split" | "primary" | "verifier";
@@ -156,7 +165,18 @@ export default function App() {
     return Number.isFinite(saved) && saved >= 220 && saved <= 380 ? saved : 268;
   });
   const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [providers, setProviders] = useState<ProviderInfo[]>(() => {
+    try {
+      const raw = localStorage.getItem("bridge-providers-cache");
+      if (raw) {
+        const parsed = JSON.parse(raw) as ProviderInfo[];
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore malformed cache
+    }
+    return [];
+  });
   const [defaultProvider, setDefaultProvider] = useState<Provider>(() => {
     try {
       const saved = localStorage.getItem(DEFAULT_PROVIDER_STORAGE_KEY);
@@ -176,11 +196,20 @@ export default function App() {
   }, [chosenProvider]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(() => {
+    try {
+      const linked = new URLSearchParams(window.location.search).get("thread");
+      if (linked) return linked;
+      return localStorage.getItem("bridge-last-thread");
+    } catch {
+      return null;
+    }
+  });
   selectedThreadIdRef.current = selectedThreadId;
   const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
   const [turns, setTurns] = useState<TurnRecord[]>([]);
+  const [threadLoading, setThreadLoading] = useState(false);
   const [sessionLinks, setSessionLinks] = useState<SessionLink[]>([]);
   const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
   const [running, setRunning] = useState(false);
@@ -258,6 +287,10 @@ export default function App() {
   } | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<{ text: string; nonce: number } | null>(null);
   const [pendingPermissions, setPendingPermissions] = useState<PermissionRequestItem[]>([]);
+  const [decisionFlags, setDecisionFlags] = useState<DecisionFlag[]>([]);
+  const [surfaces, setSurfaces] = useState<SurfaceBlockRecord[]>([]);
+  const [watchdogAlert, setWatchdogAlert] = useState<WatchdogAlert | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [topbarEditingTitle, setTopbarEditingTitle] = useState(false);
@@ -269,13 +302,34 @@ export default function App() {
     query: "",
   });
 
-  // agent-band items (live tools + active runs, finished items linger 15s)
-  const [bandItems, setBandItems] = useState<AgentBandItem[]>([]);
+  // agent-band live tool items scoped strictly to selectedThreadId (finished items linger 15s)
+  const [bandItems, setBandItems] = useState<LiveToolItem[]>([]);
+  const runStartByThreadRef = useRef<Map<string, number>>(new Map());
   const [streamReconnectKey, setStreamReconnectKey] = useState(0);
   const wasRunningRef = useRef(false);
   const activeThreadTitleRef = useRef("");
   const drawerOpenRef = useRef(drawerOpen);
   const drawerTabRef = useRef(drawerTab);
+  const detailReqSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const loadedTurnsThreadIdRef = useRef<string | null>(null);
+  const inFlightSseTurnsRef = useRef<{ threadId: string; ids: Set<string> } | null>(null);
+  const threadDetailCacheRef = useRef<
+    Map<
+      string,
+      {
+        thread: ThreadRecord;
+        project: ProjectRecord;
+        turns: TurnRecord[];
+        handoffs: HandoffRecord[];
+        links: SessionLink[];
+        decisionFlags?: DecisionFlag[];
+        surfaces?: SurfaceBlockRecord[];
+      }
+    >
+  >(new Map());
+  const refreshGitRef = useRef<(projectId?: string, threadId?: string) => Promise<void>>(async () => {});
+  const refreshEnvRef = useRef<(projectId?: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
     drawerOpenRef.current = drawerOpen;
@@ -497,13 +551,18 @@ export default function App() {
   );
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key >= "1" && e.key <= "9") {
-        const target = orderedVisibleThreads[Number(e.key) - 1];
+    const onCaptureKey = (e: KeyboardEvent) => {
+      const digitShortcut = getCmdDigitShortcut(e);
+      if (digitShortcut !== null) {
+        if (e.repeat) {
+          e.preventDefault();
+          return;
+        }
+        const target = orderedVisibleThreads[digitShortcut - 1];
         if (target) {
           e.preventDefault();
-          setSelectedThreadId(target.id);
-          setViewMode("all");
+          e.stopPropagation();
+          stableHandlersRef.current.handleSelectThread(target.id, "all");
         }
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
@@ -535,26 +594,57 @@ export default function App() {
         const next =
           orderedVisibleThreads[(idx + dir + orderedVisibleThreads.length) % orderedVisibleThreads.length];
         if (next) {
-          setSelectedThreadId(next.id);
-          setViewMode("all");
+          stableHandlersRef.current.handleSelectThread(next.id, "all");
         }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [toggleDrawer, drawerTab, orderedVisibleThreads, selectedThreadId]);
+    const onBubbleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const targetEl = e.target as HTMLElement | null;
+        const tag = targetEl?.tagName?.toUpperCase() ?? "";
+        const insideTerminal = Boolean(targetEl?.closest(".xterm"));
+        const insideEditableInput =
+          tag === "INPUT" ||
+          tag === "SELECT" ||
+          Boolean(targetEl?.isContentEditable);
+        const hasOpenOverlay = Boolean(
+          goPalette.open || settingsOpen || threadSearchOpen || boardOpen
+        );
+        if (
+          shouldAbortOnGlobalEscape({
+            key: e.key,
+            defaultPrevented: e.defaultPrevented,
+            isComposing: e.isComposing,
+            running,
+            hasOpenOverlay,
+            insideTerminal,
+            insideEditableInput,
+          })
+        ) {
+          e.preventDefault();
+          void stableHandlersRef.current.handleAbort();
+        }
+      }
+    };
+    window.addEventListener("keydown", onCaptureKey, true);
+    window.addEventListener("keydown", onBubbleKey, false);
+    return () => {
+      window.removeEventListener("keydown", onCaptureKey, true);
+      window.removeEventListener("keydown", onBubbleKey, false);
+    };
+  }, [
+    toggleDrawer,
+    drawerTab,
+    orderedVisibleThreads,
+    selectedThreadId,
+    running,
+    goPalette.open,
+    settingsOpen,
+    threadSearchOpen,
+    boardOpen,
+  ]);
 
   const loadBootstrap = useCallback(async () => {
-    const [h, provRes, pRes, tRes, settingsRes] = await Promise.all([
-      api.health(),
-      api.listProviders(),
-      api.listProjects(),
-      api.listThreads(),
-      api.getSettings().catch(() => null),
-    ]);
-    setHealth(h);
-    setProviders(provRes.providers);
-    const installedIds = provRes.providers.filter((p) => p.installed).map((p) => p.id);
     let savedPref: Provider | null = null;
     try {
       const raw = localStorage.getItem(DEFAULT_PROVIDER_STORAGE_KEY);
@@ -562,7 +652,28 @@ export default function App() {
     } catch {
       // ignore
     }
-    const serverDefault = isProvider(provRes.defaultProvider) ? provRes.defaultProvider : null;
+
+    // Fetch slow CLI provider catalog independently so it never blocks initial sidebar/thread render
+    const providersPromise = api
+      .listProviders()
+      .then((provRes) => {
+        setProviders(provRes.providers);
+        try {
+          localStorage.setItem("bridge-providers-cache", JSON.stringify(provRes.providers));
+        } catch {
+          // ignore quota error
+        }
+        return provRes;
+      })
+      .catch(() => null);
+
+    const [h, pRes, tRes, settingsRes] = await Promise.all([
+      api.health(),
+      api.listProjects(),
+      api.listThreads(),
+      api.getSettings().catch(() => null),
+    ]);
+    setHealth(h);
     const chosen = settingsRes?.settings.general.defaultProvider;
     if (savedPref) {
       // One-time move of the old per-device choice into the shared settings; the key is then dropped so a
@@ -579,26 +690,37 @@ export default function App() {
       if (settingsRes?.settings.general.busySendMode === "steer") void updateServer({ general: { busySendMode: oldBusy } });
     }
     if (oldBusy) localStorage.removeItem("bridge-busy-send-mode");
-    const resolvedDefault: Provider =
-      chosen && chosen !== "auto"
-        ? chosen
-        : savedPref && (installedIds.length === 0 || installedIds.includes(savedPref))
-        ? savedPref
-        : serverDefault && (installedIds.length === 0 || installedIds.includes(serverDefault))
-          ? serverDefault
-          : installedIds[0] ?? serverDefault ?? savedPref ?? "claude";
-    setDefaultProvider(resolvedDefault);
+    if (chosen && chosen !== "auto") {
+      setDefaultProvider(chosen);
+    } else if (savedPref) {
+      setDefaultProvider(savedPref);
+    }
     setProjects(sortProjects(pRes.projects));
     const sorted = sortThreads(tRes.threads);
     setThreads(sorted);
     setSelectedThreadId((prev) => {
-      if (prev && sorted.some((t) => t.id === prev)) return prev;
+      if (prev && sorted.some((t) => t.id === prev && !t.archived)) return prev;
       // Opened from a push notification: /?thread=<id>
       const linked = new URLSearchParams(window.location.search).get("thread");
       if (linked && sorted.some((t) => t.id === linked)) return linked;
       const saved = localStorage.getItem("bridge-last-thread");
       if (saved && sorted.some((t) => t.id === saved && !t.archived)) return saved;
       return sorted.find((t) => !t.archived)?.id ?? sorted[0]?.id ?? null;
+    });
+
+    void providersPromise.then((provRes) => {
+      if (!provRes) return;
+      const installedIds = provRes.providers.filter((p) => p.installed).map((p) => p.id);
+      const serverDefault = isProvider(provRes.defaultProvider) ? provRes.defaultProvider : null;
+      const resolvedDefault: Provider =
+        chosen && chosen !== "auto"
+          ? chosen
+          : savedPref && (installedIds.length === 0 || installedIds.includes(savedPref))
+            ? savedPref
+            : serverDefault && (installedIds.length === 0 || installedIds.includes(serverDefault))
+              ? serverDefault
+              : installedIds[0] ?? serverDefault ?? savedPref ?? "claude";
+      setDefaultProvider(resolvedDefault);
     });
   }, [updateServer]);
 
@@ -625,6 +747,7 @@ export default function App() {
     es.addEventListener("threads_changed", refreshThreads);
     es.addEventListener("projects_changed", refreshProjects);
     es.addEventListener("run_state", refreshThreads);
+    es.addEventListener("compact_state", refreshThreads);
     es.addEventListener("permission_request", refreshThreads);
     es.addEventListener("permission_resolved", refreshThreads);
     es.addEventListener("settings_changed", () => window.dispatchEvent(new Event("bridge:settings-changed")));
@@ -694,16 +817,97 @@ export default function App() {
   }, [loadBootstrap]);
 
   const loadThreadDetail = useCallback(async (id: string) => {
-    const detail = await api.getThreadDetail(id);
+    detailAbortRef.current?.abort();
+    const ac = new AbortController();
+    detailAbortRef.current = ac;
+    const reqSeq = ++detailReqSeqRef.current;
+    const tracker = { threadId: id, ids: new Set<string>() };
+    inFlightSseTurnsRef.current = tracker;
+
+    let detail: Awaited<ReturnType<typeof api.getThreadDetail>>;
+    try {
+      detail = await api.getThreadDetail(id, ac.signal);
+    } catch (err) {
+      if (ac.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+      throw err;
+    }
+    // Discard stale responses from earlier thread switches or superseded refreshes
+    if (reqSeq !== detailReqSeqRef.current || selectedThreadIdRef.current !== id) return;
+
+    const sameThread = loadedTurnsThreadIdRef.current === id;
+    loadedTurnsThreadIdRef.current = id;
+    if (inFlightSseTurnsRef.current === tracker) {
+      inFlightSseTurnsRef.current = null;
+    }
+
+    setThreadLoading(false);
     setActiveThread(detail.thread);
     setActiveProject(detail.project);
-    setTurns(detail.turns);
+    let mergedSnapshot = detail.turns;
+    setTurns((prev) => {
+      mergedSnapshot = mergeTurnsWithSnapshot(prev, detail.turns, {
+        sameThread,
+        inFlightSseTurnIds: tracker.ids,
+      });
+      return mergedSnapshot;
+    });
+    const nextLinks = detail.links ?? [];
+    const nextFlags = detail.decisionFlags ?? [];
+    const nextSurfaces = detail.surfaces ?? [];
     setHandoffs(detail.handoffs);
-    setSessionLinks(detail.links ?? []);
+    setSessionLinks(nextLinks);
+    setDecisionFlags(nextFlags);
+    setSurfaces(nextSurfaces);
+    setWatchdogAlert(detail.watchdogAlert ?? null);
+    setDiagnostics(detail.diagnostics ?? null);
+    if (detail.pendingPermissions) {
+      setPendingPermissions(detail.pendingPermissions);
+    }
+    // Keep a bounded 16-entry LRU cache so Cmd+1..9 switching renders immediately with zero flash
+    const cache = threadDetailCacheRef.current;
+    cache.delete(id);
+    cache.set(id, {
+      thread: detail.thread,
+      project: detail.project,
+      turns: mergedSnapshot,
+      handoffs: detail.handoffs,
+      links: nextLinks,
+      decisionFlags: nextFlags,
+      surfaces: nextSurfaces,
+    });
+    if (cache.size > 16) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
     const isRun = Boolean(detail.thread.running);
     setRunning(isRun);
     wasRunningRef.current = isRun;
     setRunStage("");
+    if (isRun) {
+      const runningTurn = [...detail.turns].reverse().find((trItem) => trItem.status === "running");
+      if (runningTurn?.tool_events_json && runningTurn.tool_events_json !== "[]") {
+        try {
+          const parsed = JSON.parse(runningTurn.tool_events_json) as ToolEventItem[];
+          const fallbackStart = Date.parse(runningTurn.created_at) || Date.now();
+          const restored: LiveToolItem[] = parsed
+            .filter((tool) => tool.status === "running")
+            .map((tool) => ({
+              id: `tool:${runningTurn.id}:${tool.id}`,
+              threadId: id,
+              label: tool.summary,
+              startedAt: fallbackStart,
+              status: "running",
+            }));
+          setBandItems(restored);
+        } catch {
+          setBandItems([]);
+        }
+      } else {
+        setBandItems([]);
+      }
+    } else {
+      setBandItems([]);
+    }
   }, []);
 
   const refreshGit = useCallback(
@@ -727,15 +931,93 @@ export default function App() {
     [activeProject?.id]
   );
 
+  refreshGitRef.current = refreshGit;
+  refreshEnvRef.current = refreshEnv;
+
+  // Keep the active thread's cached turns synced with live SSE updates so returning to it is instant and fresh
+  useEffect(() => {
+    const id = loadedTurnsThreadIdRef.current;
+    if (!id || id !== selectedThreadId) return;
+    const entry = threadDetailCacheRef.current.get(id);
+    if (entry && entry.turns !== turns) {
+      entry.turns = turns;
+    }
+  }, [turns, selectedThreadId]);
+
+  // Warm the top 5 Cmd+1..5 threads sequentially in idle time so even the first shortcut switch is instant
+  const topWarmKey = orderedVisibleThreads
+    .slice(0, 5)
+    .map((th) => th.id)
+    .join("|");
+  useEffect(() => {
+    if (!topWarmKey) return;
+    let cancelled = false;
+    const ids = topWarmKey.split("|");
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const id of ids) {
+          if (cancelled) return;
+          if (id === selectedThreadIdRef.current) continue;
+          if (threadDetailCacheRef.current.has(id)) continue;
+          try {
+            const detail = await api.getThreadDetail(id);
+            if (cancelled) return;
+            const cache = threadDetailCacheRef.current;
+            if (!cache.has(id)) {
+              cache.set(id, {
+                thread: detail.thread,
+                project: detail.project,
+                turns: detail.turns,
+                handoffs: detail.handoffs,
+                links: detail.links ?? [],
+                decisionFlags: detail.decisionFlags ?? [],
+                surfaces: detail.surfaces ?? [],
+              });
+              if (cache.size > 16) {
+                const oldestKey = cache.keys().next().value;
+                if (oldestKey) cache.delete(oldestKey);
+              }
+            }
+          } catch {
+            // ignore background prewarm errors
+          }
+        }
+      })();
+    }, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [topWarmKey]);
+
   useEffect(() => {
     if (!selectedThreadId) {
+      detailAbortRef.current?.abort();
+      loadedTurnsThreadIdRef.current = null;
+      setThreadLoading(false);
       setActiveThread(null);
       setActiveProject(null);
       setTurns([]);
       setHandoffs([]);
       return;
     }
-    void loadThreadDetail(selectedThreadId);
+    if (loadedTurnsThreadIdRef.current !== selectedThreadId) {
+      const cached = threadDetailCacheRef.current.get(selectedThreadId);
+      if (cached) {
+        loadedTurnsThreadIdRef.current = selectedThreadId;
+        setThreadLoading(false);
+        setActiveThread(cached.thread);
+        setActiveProject(cached.project);
+        setTurns(cached.turns);
+        setHandoffs(cached.handoffs);
+        setSessionLinks(cached.links);
+      } else {
+        setThreadLoading(true);
+      }
+    }
+    void loadThreadDetail(selectedThreadId).catch(() => {
+      if (selectedThreadIdRef.current === selectedThreadId) setThreadLoading(false);
+    });
   }, [selectedThreadId, loadThreadDetail]);
 
   // iOS Safari / mobile wake-up: backfill missed SSE updates and recycle dropped sockets on foreground return
@@ -789,13 +1071,27 @@ export default function App() {
   }, [drawerOpen, drawerTab, activeProject?.id, activeThread?.id, refreshGit, refreshEnv]);
 
   useEffect(() => {
-    if (!selectedThreadId) return;
+    if (!selectedThreadId) {
+      setBandItems([]);
+      return;
+    }
+    setBandItems((prev) => prev.filter((item) => item.threadId === selectedThreadId));
     const es = new EventSource(`/api/threads/${selectedThreadId}/stream`);
 
     // Batch streaming delta / thinking_delta chunks at ~15fps (65ms) to cut full-tree markdown re-renders by ~75%
     const pendingDeltas = new Map<string, string>();
     const pendingThinking = new Map<string, string>();
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let missingTurnSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleMissingTurnSync = () => {
+      if (missingTurnSyncTimer !== null) return;
+      missingTurnSyncTimer = setTimeout(() => {
+        missingTurnSyncTimer = null;
+        if (selectedThreadIdRef.current === selectedThreadId) {
+          void loadThreadDetail(selectedThreadId).catch(() => {});
+        }
+      }, 250);
+    };
     const flushStreamBuffers = () => {
       flushTimer = null;
       if (pendingDeltas.size === 0 && pendingThinking.size === 0) return;
@@ -803,18 +1099,29 @@ export default function App() {
       const tSnap = new Map(pendingThinking);
       pendingDeltas.clear();
       pendingThinking.clear();
-      setTurns((prev) =>
-        prev.map((t) => {
+      let hadMissingTurn = false;
+      setTurns((prev) => {
+        const matched = new Set<string>();
+        const next = prev.map((t) => {
           const d = dSnap.get(t.id);
           const th = tSnap.get(t.id);
           if (!d && !th) return t;
+          matched.add(t.id);
           return {
             ...t,
             response: d ? t.response + d : t.response,
             thinking_text: th ? (t.thinking_text || "") + th : t.thinking_text,
           };
-        })
-      );
+        });
+        for (const id of dSnap.keys()) {
+          if (!matched.has(id)) hadMissingTurn = true;
+        }
+        for (const id of tSnap.keys()) {
+          if (!matched.has(id)) hadMissingTurn = true;
+        }
+        return next;
+      });
+      if (hadMissingTurn) scheduleMissingTurnSync();
     };
     const scheduleFlush = () => {
       if (flushTimer !== null) return;
@@ -823,10 +1130,10 @@ export default function App() {
 
     es.addEventListener("turn_start", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { turn: TurnRecord };
-      setTurns((prev) => {
-        if (prev.some((t) => t.id === data.turn.id)) return prev;
-        return [...prev, data.turn];
-      });
+      if (inFlightSseTurnsRef.current?.threadId === selectedThreadId) {
+        inFlightSseTurnsRef.current.ids.add(data.turn.id);
+      }
+      setTurns((prev) => upsertTurn(prev, data.turn, "start"));
     });
 
     es.addEventListener("delta", (ev) => {
@@ -888,9 +1195,12 @@ export default function App() {
           return prev.map((x, i) => (i === idx ? { ...x, label: data.tool.summary, status: "running" } : x));
         }
         return [
-          ...prev.filter((x) => x.status === "running" || (x.finishedAt && now - x.finishedAt < 10_000)),
+          ...prev.filter(
+            (x) => x.threadId === selectedThreadId && (x.status === "running" || (x.finishedAt && now - x.finishedAt < 10_000))
+          ),
           {
             id: bandId,
+            threadId: selectedThreadId,
             label: data.tool.summary,
             startedAt: now,
             status: "running",
@@ -903,7 +1213,10 @@ export default function App() {
       const data = JSON.parse((ev as MessageEvent).data) as { turn: TurnRecord };
       pendingDeltas.delete(data.turn.id);
       pendingThinking.delete(data.turn.id);
-      setTurns((prev) => prev.map((t) => (t.id === data.turn.id ? data.turn : t)));
+      if (inFlightSseTurnsRef.current?.threadId === selectedThreadId) {
+        inFlightSseTurnsRef.current.ids.add(data.turn.id);
+      }
+      setTurns((prev) => upsertTurn(prev, data.turn, "done"));
       // Clear finished turn's short tools from agent-band
       const now = Date.now();
       setBandItems((prev) =>
@@ -916,8 +1229,8 @@ export default function App() {
           )
       );
       if (drawerOpenRef.current) {
-        if (drawerTabRef.current === "diff") void refreshGit();
-        else if (drawerTabRef.current === "env") void refreshEnv();
+        if (drawerTabRef.current === "diff") void refreshGitRef.current();
+        else if (drawerTabRef.current === "env") void refreshEnvRef.current();
       }
     });
 
@@ -939,13 +1252,104 @@ export default function App() {
     es.addEventListener("thread_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { thread: ThreadRecord };
       setActiveThread((prev) =>
-        prev?.id === data.thread.id ? { ...data.thread, running: prev.running } : prev
+        prev?.id === data.thread.id ? { ...data.thread, running: prev.running, compacting: prev.compacting } : prev
       );
       setThreads((prev) =>
         sortThreads(
-          prev.map((t) => (t.id === data.thread.id ? { ...data.thread, running: t.running, queued: t.queued } : t))
+          prev.map((t) =>
+            t.id === data.thread.id
+              ? { ...data.thread, running: t.running, queued: t.queued, compacting: t.compacting }
+              : t
+          )
         )
       );
+    });
+
+    es.addEventListener("decision_flags", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        flags: DecisionFlag[];
+      };
+      if (data.threadId === selectedThreadId) {
+        setDecisionFlags(data.flags);
+      }
+      const cached = threadDetailCacheRef.current.get(data.threadId);
+      if (cached) {
+        cached.decisionFlags = data.flags;
+      }
+    });
+
+    es.addEventListener("surface_upsert", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        surface: SurfaceBlockRecord;
+      };
+      const upsertList = (list: SurfaceBlockRecord[]) => {
+        if (data.surface.status !== "active") {
+          return list.filter((s) => s.surface_id !== data.surface.surface_id);
+        }
+        return list.some((s) => s.surface_id === data.surface.surface_id)
+          ? list.map((s) => (s.surface_id === data.surface.surface_id ? data.surface : s))
+          : [...list, data.surface];
+      };
+      if (data.threadId === selectedThreadId) {
+        setSurfaces((prev) => upsertList(prev));
+      }
+      const cached = threadDetailCacheRef.current.get(data.threadId);
+      if (cached) {
+        cached.surfaces = upsertList(cached.surfaces ?? []);
+      }
+    });
+
+    es.addEventListener("surface_removed", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        surfaceId: string;
+      };
+      if (data.threadId === selectedThreadId) {
+        setSurfaces((prev) => prev.filter((s) => s.surface_id !== data.surfaceId));
+      }
+      const cached = threadDetailCacheRef.current.get(data.threadId);
+      if (cached) {
+        cached.surfaces = (cached.surfaces ?? []).filter((s) => s.surface_id !== data.surfaceId);
+      }
+    });
+
+    es.addEventListener("watchdog_alert", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        alert: WatchdogAlert | null;
+      };
+      if (data.threadId === selectedThreadId) {
+        setWatchdogAlert(data.alert);
+      }
+    });
+
+    es.addEventListener("diagnostics", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        report: DiagnosticsReport | null;
+      };
+      if (data.threadId === selectedThreadId) {
+        setDiagnostics(data.report);
+      }
+    });
+
+    es.addEventListener("compact_state", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        threadId: string;
+        compacting: CompactingInfo | null;
+      };
+      if (data.threadId === selectedThreadId) {
+        setActiveThread((prev) => (prev?.id === data.threadId ? { ...prev, compacting: data.compacting } : prev));
+      }
+      setThreads((prev) =>
+        prev.map((t) => (t.id === data.threadId ? { ...t, compacting: data.compacting } : t))
+      );
+      const cached = threadDetailCacheRef.current.get(data.threadId);
+      if (cached) {
+        cached.thread = { ...cached.thread, compacting: data.compacting };
+      }
     });
 
     es.addEventListener("run_state", (ev) => {
@@ -959,8 +1363,10 @@ export default function App() {
         // Desktop notifications come from the server "notify" event (settings: notifications)
         wasRunningRef.current = data.running;
         setRunning(data.running);
-        if (!data.running) setRunStage("");
-        else if (data.stage === "verifier") {
+        if (!data.running) {
+          setRunStage("");
+          setBandItems((prev) => prev.filter((item) => item.threadId !== data.threadId || item.status !== "running"));
+        } else if (data.stage === "verifier") {
           const r = data.round ? tr(`라운드 ${data.round} `, `Round ${data.round} `) : "";
           setRunStage(tr(`${r}교차 검증 중`, `${r}Cross-verifying`));
         } else {
@@ -971,11 +1377,36 @@ export default function App() {
     });
 
     return () => {
-      if (flushTimer !== null) clearTimeout(flushTimer);
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        if (selectedThreadIdRef.current === selectedThreadId) {
+          flushStreamBuffers();
+        }
+      }
+      if (missingTurnSyncTimer !== null) clearTimeout(missingTurnSyncTimer);
       es.close();
       setPendingPermissions([]);
     };
-  }, [selectedThreadId, streamReconnectKey, refreshGit, refreshEnv]);
+  }, [selectedThreadId, streamReconnectKey, loadThreadDetail]);
+
+  // Track client-side run start timestamps as fallback when server runStartedAt is absent
+  useEffect(() => {
+    const map = runStartByThreadRef.current;
+    const activeIds = new Set<string>();
+    const now = Date.now();
+    for (const th of threads) {
+      if (th.running || th.waitingApproval) {
+        activeIds.add(th.id);
+        if (!map.has(th.id)) {
+          const parsed = th.runStartedAt ? Date.parse(th.runStartedAt) : Date.parse(th.updated_at);
+          map.set(th.id, Number.isNaN(parsed) ? now : parsed);
+        }
+      }
+    }
+    for (const id of Array.from(map.keys())) {
+      if (!activeIds.has(id)) map.delete(id);
+    }
+  }, [threads]);
 
   // Combine active background threads with live tool events in agent-band
   const concurrentRuns = useMemo(() => {
@@ -985,27 +1416,18 @@ export default function App() {
     return ids.size;
   }, [threads, health?.activeThreadIds]);
 
-  const mergedBandItems = useMemo(() => {
-    const waitingOther: AgentBandItem[] = threads
-      .filter((th) => th.waitingApproval && th.id !== selectedThreadId)
-      .map((th) => ({
-        id: `wait:${th.id}`,
-        label: t(`승인 대기: ${th.title}`, `Approval needed: ${th.title}`),
-        startedAt: Date.parse(th.updated_at) || Date.now(),
-        status: "waiting",
-        threadId: th.id,
-      }));
-    const otherRunning: AgentBandItem[] = threads
-      .filter((th) => th.running && !th.waitingApproval && th.id !== selectedThreadId)
-      .map((th) => ({
-        id: `thread:${th.id}`,
-        label: t(`세션 실행 중: ${th.title}`, `Running: ${th.title}`),
-        startedAt: Date.parse(th.updated_at) || Date.now(),
-        status: "running",
-        threadId: th.id,
-      }));
-    return [...waitingOther, ...bandItems, ...otherRunning];
-  }, [bandItems, threads, selectedThreadId, t]);
+  const mergedBandItems = useMemo(
+    () =>
+      buildAgentBandItems({
+        threads,
+        projects,
+        selectedThreadId,
+        activeRunning: running,
+        currentTools: bandItems,
+        runStartByThread: runStartByThreadRef.current,
+      }),
+    [threads, projects, selectedThreadId, running, bandItems]
+  );
 
   // Latest context size, cumulative output tokens & idle >60m + context >300k nudge
   const { latestContextTokens, exactContextUsed, totalOutTokens, idleNudge } = useMemo(() => {
@@ -1050,9 +1472,53 @@ export default function App() {
   }, [turns, running]);
 
   const handleSelectThread = (id: string, nextView?: ViewMode) => {
+    const alreadySelected = selectedThreadIdRef.current === id;
+    const cachedDetail = threadDetailCacheRef.current.get(id);
+    const cachedThread = threads.find((th) => th.id === id) ?? cachedDetail?.thread;
+    const cachedProject =
+      (cachedThread ? projects.find((p) => p.id === cachedThread.project_id) : undefined) ??
+      cachedDetail?.project;
+    if (cachedThread && activeThread?.id !== id) {
+      setActiveThread(cachedThread);
+      if (cachedProject) setActiveProject(cachedProject);
+      setRunning(Boolean(cachedThread.running));
+      wasRunningRef.current = Boolean(cachedThread.running);
+      setRunStage("");
+    }
+    if (!alreadySelected) {
+      if (cachedDetail) {
+        // Move to MRU position and hydrate synchronously in 0ms
+        threadDetailCacheRef.current.delete(id);
+        threadDetailCacheRef.current.set(id, cachedDetail);
+        loadedTurnsThreadIdRef.current = id;
+        setThreadLoading(false);
+        setTurns(cachedDetail.turns);
+        setHandoffs(cachedDetail.handoffs);
+        setSessionLinks(cachedDetail.links);
+        setDecisionFlags(cachedDetail.decisionFlags ?? []);
+        setSurfaces(cachedDetail.surfaces ?? []);
+        setWatchdogAlert(null);
+        setDiagnostics(null);
+      } else {
+        loadedTurnsThreadIdRef.current = null;
+        setThreadLoading(true);
+        setTurns([]);
+        setHandoffs([]);
+        setSessionLinks([]);
+        setDecisionFlags([]);
+        setSurfaces([]);
+        setWatchdogAlert(null);
+        setDiagnostics(null);
+      }
+    }
+    selectedThreadIdRef.current = id;
     setSelectedThreadId(id);
     setViewMode(nextView ?? "all");
     setBoardOpen(false);
+    // Recover immediately if state desynced (selectedThreadId matched but activeThread/turns lagged)
+    if (alreadySelected && (activeThread?.id !== id || loadedTurnsThreadIdRef.current !== id)) {
+      void loadThreadDetail(id).catch(() => {});
+    }
     if (window.innerWidth <= 768 || window.matchMedia("(pointer: coarse)").matches) {
       setSidebarCollapsed(true);
       const activeEl = document.activeElement as HTMLElement | null;
@@ -1366,15 +1832,23 @@ export default function App() {
 
     if (action.type === "compact") {
       if (!activeThread) return;
+      const targetId = activeThread.id;
+      const optimistic: CompactingInfo = { reason: "manual", startedAt: new Date().toISOString() };
+      setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: optimistic } : prev));
+      setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: optimistic } : th)));
       setInfoBanner(t("세션 문맥을 압축하는 중입니다...", "Compacting session context..."));
       void api
-        .compactSession(activeThread.id, { role: "primary", focus: action.focus })
+        .compactSession(targetId, { role: "primary", focus: action.focus })
         .then((res) => {
           setInfoBanner(res.message);
         })
         .catch((ex) => {
           setInfoBanner("");
           setErrorBanner(ex instanceof Error ? ex.message : t("문맥 압축 실패", "Failed to compact context"));
+        })
+        .finally(() => {
+          setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: null } : prev));
+          setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: null } : th)));
         });
       return;
     }
@@ -1736,6 +2210,108 @@ export default function App() {
     }
   };
 
+  const handleAbortThread = async (threadId: string) => {
+    if (activeThread && threadId === activeThread.id) {
+      await handleAbort();
+      return;
+    }
+    try {
+      await api.abort(threadId);
+      setThreads((prev) => prev.map((th) => (th.id === threadId ? { ...th, running: false, waitingApproval: false } : th)));
+    } catch (ex) {
+      setErrorBanner(
+        ex instanceof Error ? ex.message : t("백그라운드 작업 중단 요청에 실패했습니다.", "Failed to stop the background task.")
+      );
+    }
+  };
+
+  // Stable callback proxies so memoized ThreadView and Composer skip re-renders on every 65ms stream tick
+  const stableHandlersRef = useRef({
+    handleHandoff,
+    handleRetry,
+    handleRewind,
+    handleSelectThread,
+    handleSend,
+    handleAbort,
+    handleAbortThread,
+    handleCancelQueued,
+    handleSendQueuedNow,
+    handleResolvePermission,
+    handleSlashAction,
+    handleCreateFreshFromCurrent,
+    handleUpdateThread,
+  });
+  stableHandlersRef.current = {
+    handleHandoff,
+    handleRetry,
+    handleRewind,
+    handleSelectThread,
+    handleSend,
+    handleAbort,
+    handleAbortThread,
+    handleCancelQueued,
+    handleSendQueuedNow,
+    handleResolvePermission,
+    handleSlashAction,
+    handleCreateFreshFromCurrent,
+    handleUpdateThread,
+  };
+
+  const stableOnHandoff = useCallback(
+    (fromTurnId: string, target: "primary" | "verifier") => {
+      void stableHandlersRef.current.handleHandoff(fromTurnId, target);
+    },
+    []
+  );
+  const stableOnRetry = useCallback((turnId: string) => {
+    void stableHandlersRef.current.handleRetry(turnId);
+  }, []);
+  const stableOnRewind = useCallback((turnId: string) => {
+    void stableHandlersRef.current.handleRewind(turnId);
+  }, []);
+  const stableOnSelectThread = useCallback((id: string) => {
+    stableHandlersRef.current.handleSelectThread(id);
+  }, []);
+  const stableOnSend = useCallback(
+    (
+      prompt: string,
+      target: "primary" | "verifier",
+      attachments: string[],
+      opts?: { steer?: boolean; interrupt?: boolean }
+    ) => stableHandlersRef.current.handleSend(prompt, target, attachments, opts),
+    []
+  );
+  const stableOnAbort = useCallback(() => {
+    void stableHandlersRef.current.handleAbort();
+  }, []);
+  const stableOnAbortThread = useCallback((threadId: string) => {
+    void stableHandlersRef.current.handleAbortThread(threadId);
+  }, []);
+  const stableOnCancelQueued = useCallback((qid: string) => {
+    void stableHandlersRef.current.handleCancelQueued(qid);
+  }, []);
+  const stableOnSendQueuedNow = useCallback((qid: string, mode?: "steer" | "interrupt") => {
+    void stableHandlersRef.current.handleSendQueuedNow(qid, mode);
+  }, []);
+  const stableOnResolvePermission = useCallback((reqId: string, optId: string | null) => {
+    void stableHandlersRef.current.handleResolvePermission(reqId, optId);
+  }, []);
+  const stableOnSlashAction = useCallback((action: SlashAction) => {
+    stableHandlersRef.current.handleSlashAction(action);
+  }, []);
+  const stableOnStartFreshSession = useCallback(() => {
+    void stableHandlersRef.current.handleCreateFreshFromCurrent();
+  }, []);
+  const stableOnUpdateThread = useCallback(
+    (patch: Parameters<typeof api.updateThread>[1]) => stableHandlersRef.current.handleUpdateThread(patch),
+    []
+  );
+
+  const activeQueuedItems = useMemo(
+    () => (activeThread ? threads.find((th) => th.id === activeThread.id)?.queued ?? EMPTY_QUEUE : EMPTY_QUEUE),
+    [threads, activeThread]
+  );
+
   const handleResetSession = async (role: "primary" | "verifier" | "both") => {
     if (!activeThread) return;
     const res = await api.resetSession(activeThread.id, role);
@@ -1856,10 +2432,19 @@ export default function App() {
 
   const activeSubagents = useMemo<SubagentSummary[]>(() => {
     const isSubagentTool = (name: string) => name === "invoke_subagent" || name === "Agent" || name === "Task";
-    // Find latest running turn or latest turn that spawned subagents
-    for (let i = turns.length - 1; i >= 0; i--) {
+    // Only inspect the most recent assistant turns and fast-check string presence before JSON.parse
+    let checked = 0;
+    for (let i = turns.length - 1; i >= 0 && checked < 8; i--) {
       const turn = turns[i];
       if (turn.role === "user" || !turn.tool_events_json || turn.tool_events_json === "[]") continue;
+      checked++;
+      if (
+        !turn.tool_events_json.includes("invoke_subagent") &&
+        !turn.tool_events_json.includes("\"Agent\"") &&
+        !turn.tool_events_json.includes("\"Task\"")
+      ) {
+        continue;
+      }
       let tools: ToolEventItem[] = [];
       try {
         tools = JSON.parse(turn.tool_events_json) as ToolEventItem[];
@@ -2110,9 +2695,11 @@ export default function App() {
                 >
                   <PanelLeft size={15} />
                 </button>
-                {(running || pendingPermissions.length > 0) && (
+                {(running || pendingPermissions.length > 0 || activeThread.compacting) && (
                   <span
-                    className={`dot mobile-status-dot ${pendingPermissions.length > 0 ? "waiting" : "running"}`}
+                    className={`dot mobile-status-dot ${
+                      pendingPermissions.length > 0 ? "waiting" : activeThread.compacting ? "compacting" : "running"
+                    }`}
                   />
                 )}
                 {topbarEditingTitle ? (
@@ -2154,6 +2741,20 @@ export default function App() {
                   <span className="topbar-meta">
                     {activeProject.name !== activeThread.title ? activeProject.name : ""}
                     {activeThread.worktree_branch ? ` (${activeThread.worktree_branch})` : ""}
+                  </span>
+                )}
+                {activeThread.compacting && (
+                  <span
+                    className="topbar-compact-pill"
+                    role="status"
+                    title={t("문맥 자동 압축이 진행 중입니다", "Context compaction is in progress")}
+                  >
+                    <Minimize2 size={11} className="compact-spin-icon" />
+                    <span>
+                      {activeThread.compacting.reason === "manual"
+                        ? t("압축 중", "Compacting")
+                        : t("자동 압축 중", "Auto-compacting")}
+                    </span>
                   </span>
                 )}
                 {topbarTokenLabel && (
@@ -2402,6 +3003,12 @@ export default function App() {
                   <LazyMissionBoard
                     projects={projects}
                     onSelectThread={(id) => handleSelectThread(id)}
+                    onOpenThreadDiff={(id) => {
+                      handleSelectThread(id);
+                      setDrawerOpen(true);
+                      setDrawerTab("diff");
+                      void refreshGit(undefined, id);
+                    }}
                     onClose={() => setBoardOpen(false)}
                   />
                 </Suspense>
@@ -2413,23 +3020,71 @@ export default function App() {
                     handoffs={handoffs}
                     viewMode={viewMode}
                     running={running}
+                    loading={threadLoading}
                     searchQuery={threadSearchOpen ? threadSearchQuery : ""}
                     activeSearchIndex={searchMatchIdx}
                     onSearchCountChange={setSearchMatchCount}
-                    onHandoff={handleHandoff}
-                    onRetry={handleRetry}
-                    onRewind={(turnId) => void handleRewind(turnId)}
+                    onHandoff={stableOnHandoff}
+                    onRetry={stableOnRetry}
+                    onRewind={stableOnRewind}
                     projectCwd={activeThread.worktree_path || activeProject.cwd}
                     onPreviewFile={handlePreviewFile}
                     onPreviewUrl={handlePreviewUrl}
                     onPreviewArtifact={handlePreviewArtifact}
                     sessionLinks={sessionLinks}
+                    decisionFlags={decisionFlags}
+                    watchdogAlert={watchdogAlert}
+                    onSteerWatchdog={(prompt) => {
+                      if (!activeThread) return;
+                      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
+                      setWatchdogAlert(null);
+                      void handleSend(prompt, "primary", []);
+                    }}
+                    onAbortWatchdog={() => {
+                      setWatchdogAlert(null);
+                      void stableOnAbort();
+                    }}
+                    onDismissWatchdog={() => {
+                      if (!activeThread) return;
+                      setWatchdogAlert(null);
+                      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
+                    }}
+                    surfaces={surfaces}
+                    onSurfaceAction={async (surfaceId: string, req: SurfaceActionRequest) => {
+                      if (!activeThread) return;
+                      const res = await api.sendSurfaceAction(activeThread.id, surfaceId, req);
+                      if (res.dismissed) {
+                        setSurfaces((prev) => prev.filter((s) => s.surface_id !== surfaceId));
+                      } else if (res.surface) {
+                        const updated = res.surface;
+                        setSurfaces((prev) =>
+                          prev.some((s) => s.surface_id === updated.surface_id)
+                            ? prev.map((s) => (s.surface_id === updated.surface_id ? updated : s))
+                            : [...prev, updated]
+                        );
+                      }
+                    }}
+                    onDismissDecisionFlag={(flagId) => {
+                      if (!activeThread) return;
+                      void api.dismissDecisionFlag(activeThread.id, flagId).then((res) => {
+                        setDecisionFlags(res.decisionFlags);
+                      }).catch(() => {});
+                    }}
+                    onRequestDecisionFix={(flag) => {
+                      if (!activeThread) return;
+                      void api.dismissDecisionFlag(activeThread.id, flag.id).then((res) => {
+                        setDecisionFlags(res.decisionFlags);
+                      }).catch(() => {});
+                      const prompt = `[결정 사항 재검토 요청] (${flag.label}) "${flag.excerpt}"\n임의 축소나 임시 우회, 검증 생략 없이 원래 요청대로 완결해 주세요. 구조상 어렵다면 이유와 대안을 먼저 설명해 주세요.`;
+                      void handleSend(prompt, "primary", []);
+                    }}
                     threads={threads}
-                    onSelectThread={(id) => handleSelectThread(id)}
+                    onSelectThread={stableOnSelectThread}
                   />
                   <Composer
                     thread={activeThread}
                     projectId={activeProject.id}
+                    projectName={activeProject.name}
                     providers={providers}
                     running={running}
                     runStage={runStage}
@@ -2438,17 +3093,18 @@ export default function App() {
                     concurrentRuns={concurrentRuns}
                     runLimit={runLimit}
                     idleNudge={idleNudge}
-                    onSend={handleSend}
+                    onSend={stableOnSend}
                     prefillRequest={composerPrefill}
-                    onAbort={handleAbort}
-                    queuedItems={threads.find((th) => th.id === activeThread.id)?.queued ?? EMPTY_QUEUE}
-                    onCancelQueued={(qid) => void handleCancelQueued(qid)}
-                    onSendQueuedNow={(qid, mode) => void handleSendQueuedNow(qid, mode)}
-                    onResolvePermission={(reqId, optId) => void handleResolvePermission(reqId, optId)}
-                    onSlashAction={handleSlashAction}
-                    onSelectThread={(id) => handleSelectThread(id)}
-                    onStartFreshSession={() => void handleCreateFreshFromCurrent()}
-                    onUpdateThread={handleUpdateThread}
+                    onAbort={stableOnAbort}
+                    onAbortThread={stableOnAbortThread}
+                    queuedItems={activeQueuedItems}
+                    onCancelQueued={stableOnCancelQueued}
+                    onSendQueuedNow={stableOnSendQueuedNow}
+                    onResolvePermission={stableOnResolvePermission}
+                    onSlashAction={stableOnSlashAction}
+                    onSelectThread={stableOnSelectThread}
+                    onStartFreshSession={stableOnStartFreshSession}
+                    onUpdateThread={stableOnUpdateThread}
                   />
                 </section>
               )}
@@ -2493,10 +3149,29 @@ export default function App() {
                   onRunSkill={(prompt) => {
                     void handleSend(prompt, "primary", []);
                   }}
+                  onPrefillPrompt={(prompt) => {
+                    setComposerPrefill({ text: prompt, nonce: Date.now() });
+                  }}
+                  decisionFlags={decisionFlags}
+                  diagnostics={diagnostics}
+                  onRunDiagnostics={async () => {
+                    if (!activeThread) return;
+                    const res = await api.runDiagnostics(activeThread.id);
+                    setDiagnostics(res.diagnostics);
+                  }}
                   onCompactSession={async () => {
                     if (!activeThread) return;
-                    const res = await api.compactSession(activeThread.id, { role: "primary" });
-                    setInfoBanner(res.message || t("컨텍스트 압축을 요청했습니다.", "Requested context compaction."));
+                    const targetId = activeThread.id;
+                    const optimistic: CompactingInfo = { reason: "manual", startedAt: new Date().toISOString() };
+                    setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: optimistic } : prev));
+                    setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: optimistic } : th)));
+                    try {
+                      const res = await api.compactSession(targetId, { role: "primary" });
+                      setInfoBanner(res.message || t("컨텍스트 압축을 요청했습니다.", "Requested context compaction."));
+                    } finally {
+                      setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: null } : prev));
+                      setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: null } : th)));
+                    }
                   }}
                   onForkClaude={handleForkClaude}
                   onClose={() => setDrawerOpen(false)}

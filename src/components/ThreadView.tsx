@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
@@ -13,11 +13,26 @@ import xml from "highlight.js/lib/languages/xml";
 import sql from "highlight.js/lib/languages/sql";
 import diff from "highlight.js/lib/languages/diff";
 import markdown from "highlight.js/lib/languages/markdown";
-import { ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw } from "lucide-react";
-import type { HandoffRecord, Provider, SessionLink, ThreadRecord, ToolEventItem, TurnRecord, TurnUsage } from "../types";
+import { AlertTriangle, ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Minimize2, Paperclip, RotateCcw, X } from "lucide-react";
+import type {
+  CompactingInfo,
+  DecisionFlag,
+  HandoffRecord,
+  Provider,
+  SessionLink,
+  SurfaceActionRequest,
+  SurfaceBlockRecord,
+  ThreadRecord,
+  ToolEventItem,
+  TurnRecord,
+  TurnUsage,
+  WatchdogAlert,
+} from "../types";
+import { SurfaceBlock } from "./SurfaceBlock";
 import type { InlineArtifactPayload } from "./DocumentPreview";
 import { openFileContextMenu } from "./FileContextMenu";
 import { ImageLightbox } from "./ImageLightbox";
+import { parseInlineCodeUrl } from "../utils/inlineLink";
 import { tr, useI18n, type Lang } from "../i18n";
 import { parseChildReport, type ChildReportDisplayStatus, type ParsedChildReport } from "../utils/childReport";
 import { mapInboxHosts } from "../utils/inboxHosts";
@@ -50,6 +65,7 @@ interface ThreadViewProps {
   handoffs: HandoffRecord[];
   viewMode: "all" | "split" | "primary" | "verifier";
   running: boolean;
+  loading?: boolean;
   searchQuery?: string;
   activeSearchIndex?: number;
   onSearchCountChange?: (count: number) => void;
@@ -61,6 +77,15 @@ interface ThreadViewProps {
   onPreviewUrl?: (url: string) => void;
   onPreviewArtifact?: (artifact: Omit<InlineArtifactPayload, "nonce">) => void;
   sessionLinks?: SessionLink[];
+  decisionFlags?: DecisionFlag[];
+  onDismissDecisionFlag?: (flagId?: string) => void;
+  onRequestDecisionFix?: (flag: DecisionFlag) => void;
+  watchdogAlert?: WatchdogAlert | null;
+  onSteerWatchdog?: (prompt: string) => void;
+  onAbortWatchdog?: () => void;
+  onDismissWatchdog?: () => void;
+  surfaces?: SurfaceBlockRecord[];
+  onSurfaceAction?: (surfaceId: string, req: SurfaceActionRequest) => Promise<void> | void;
   threads?: ThreadRecord[];
   onSelectThread?: (threadId: string) => void;
 }
@@ -225,13 +250,20 @@ function parseTools(jsonStr: string): ToolEventItem[] {
   }
 }
 
+const usageParseCache = new Map<string, TurnUsage | null>();
+
 export function parseUsage(jsonStr: string | null): TurnUsage | null {
   if (!jsonStr) return null;
+  if (usageParseCache.has(jsonStr)) return usageParseCache.get(jsonStr) ?? null;
+  let parsed: TurnUsage | null = null;
   try {
-    return JSON.parse(jsonStr) as TurnUsage;
+    parsed = JSON.parse(jsonStr) as TurnUsage;
   } catch {
-    return null;
+    parsed = null;
   }
+  if (usageParseCache.size >= 600) usageParseCache.clear();
+  usageParseCache.set(jsonStr, parsed);
+  return parsed;
 }
 
 export function formatTokenShort(n?: number): string {
@@ -394,64 +426,108 @@ function customUrlTransform(url: string): string {
 
 const MARKDOWN_PLUGINS = [remarkGfm];
 const TurnStreamingContext = React.createContext<boolean>(false);
+const InsidePreContext = React.createContext<boolean>(false);
+const InsideAnchorContext = React.createContext<boolean>(false);
 
-function MarkdownAnchor({ href, children }: { href?: string; children?: React.ReactNode }) {
+function MarkdownAnchor({
+  href,
+  className,
+  children,
+}: {
+  href?: string;
+  className?: string;
+  children?: React.ReactNode;
+}) {
   const { t } = useI18n();
   const { projectCwd, onPreviewFile, onPreviewUrl } = React.useContext(PreviewLinkContext);
   const local = parseLocalFileHref(href);
   if (local) {
     const resolved = resolveLocalFilePath(local.path, projectCwd);
     return (
-      <a
-        href={href}
-        title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
-        onContextMenu={(e) =>
-          openFileContextMenu(e, {
-            absPath: resolved,
-            relPath: local.path !== resolved ? local.path : undefined,
-            onPreview: onPreviewFile ? () => onPreviewFile(resolved, local.lineHint) : undefined,
-          })
-        }
-        onClick={(e) => {
-          e.preventDefault();
-          if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
-            void window.bridgeDesktop.openPath(resolved);
-            return;
+      <InsideAnchorContext.Provider value={true}>
+        <a
+          href={href}
+          className={className}
+          title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
+          onContextMenu={(e) =>
+            openFileContextMenu(e, {
+              absPath: resolved,
+              relPath: local.path !== resolved ? local.path : undefined,
+              onPreview: onPreviewFile ? () => onPreviewFile(resolved, local.lineHint) : undefined,
+            })
           }
-          if (onPreviewFile) {
-            onPreviewFile(resolved, local.lineHint);
-          } else if (window.bridgeDesktop?.openPath) {
-            void window.bridgeDesktop.openPath(resolved);
-          } else {
-            void navigator.clipboard.writeText(resolved).catch(() => {});
-          }
-        }}
-      >
-        {children}
-      </a>
+          onClick={(e) => {
+            e.preventDefault();
+            if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
+              void window.bridgeDesktop.openPath(resolved);
+              return;
+            }
+            if (onPreviewFile) {
+              onPreviewFile(resolved, local.lineHint);
+            } else if (window.bridgeDesktop?.openPath) {
+              void window.bridgeDesktop.openPath(resolved);
+            } else {
+              void navigator.clipboard.writeText(resolved).catch(() => {});
+            }
+          }}
+        >
+          {children}
+        </a>
+      </InsideAnchorContext.Provider>
     );
   }
   if (href && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(href) && onPreviewUrl) {
     return (
-      <a
-        href={href}
-        title={`${href} (${t("클릭: 사이드바 브라우저, Cmd+클릭: 외부 브라우저", "Click: sidebar browser, Cmd+click: external browser")})`}
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey) return;
-          e.preventDefault();
-          onPreviewUrl(href);
-        }}
-        target="_blank"
-        rel="noreferrer"
-      >
-        {children}
-      </a>
+      <InsideAnchorContext.Provider value={true}>
+        <a
+          href={href}
+          className={className}
+          title={`${href} (${t("클릭: 사이드바 브라우저, Cmd+클릭: 외부 브라우저", "Click: sidebar browser, Cmd+click: external browser")})`}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey) return;
+            e.preventDefault();
+            onPreviewUrl(href);
+          }}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {children}
+        </a>
+      </InsideAnchorContext.Provider>
     );
   }
   return (
-    <a href={href} target="_blank" rel="noreferrer">
+    <InsideAnchorContext.Provider value={true}>
+      <a href={href} className={className} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    </InsideAnchorContext.Provider>
+  );
+}
+
+function MarkdownCode({ className, children, ...props }: React.HTMLAttributes<HTMLElement>) {
+  const insidePre = React.useContext(InsidePreContext);
+  const insideAnchor = React.useContext(InsideAnchorContext);
+  if (!insidePre && !insideAnchor && !className) {
+    const raw =
+      typeof children === "string"
+        ? children
+        : Array.isArray(children) && children.every((c) => typeof c === "string")
+          ? children.join("")
+          : "";
+    const url = parseInlineCodeUrl(raw);
+    if (url) {
+      return (
+        <MarkdownAnchor href={url} className="md-code-link">
+          {url}
+        </MarkdownAnchor>
+      );
+    }
+  }
+  return (
+    <code className={className} {...props}>
       {children}
-    </a>
+    </code>
   );
 }
 
@@ -487,6 +563,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
 
 const MARKDOWN_COMPONENTS = {
   pre: ({ children }: { children?: React.ReactNode }) => <CodeBlockPre>{children}</CodeBlockPre>,
+  code: MarkdownCode,
   a: MarkdownAnchor,
   img: MarkdownImage,
 };
@@ -669,7 +746,9 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
           <code className="hljs" dangerouslySetInnerHTML={{ __html: highlightedHtml }} />
         </pre>
       ) : (
-        <pre>{children}</pre>
+        <InsidePreContext.Provider value={true}>
+          <pre>{children}</pre>
+        </InsidePreContext.Provider>
       )}
     </div>
   );
@@ -1049,7 +1128,7 @@ function parseUserMessageContent(turn: TurnRecord): { text: string; attachments:
   return { text: text.trim(), attachments };
 }
 
-function UserMessageBubble({
+const UserMessageBubble = React.memo(function UserMessageBubble({
   turn,
   onOpenFile,
 }: {
@@ -1132,14 +1211,88 @@ function UserMessageBubble({
       {report ? <ChildReportBody report={report} /> : text && <div className="user-bubble-text">{text}</div>}
     </div>
   );
+});
+
+function CompactingLiveCard({ info }: { info: CompactingInfo }) {
+  const { t, lang } = useI18n();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const startTs = Date.parse(info.startedAt) || nowMs;
+  const elapsedSec = Math.max(0, Math.floor((nowMs - startTs) / 1000));
+  const min = Math.floor(elapsedSec / 60);
+  const sec = elapsedSec % 60;
+  const elapsedText = `${min}:${String(sec).padStart(2, "0")}`;
+
+  const tokStr = info.contextTokens ? formatTokenShort(info.contextTokens) : "";
+  const thrStr = info.thresholdTokens ? formatTokenShort(info.thresholdTokens) : "";
+
+  let title: string;
+  let detail: string;
+  switch (info.reason) {
+    case "auto_idle":
+      title = t("유휴 자동 압축 중", "Idle auto-compacting");
+      detail = t(
+        `${info.idleMinutes ?? 0}분 유휴, 문맥 ${tokStr || "정리"} 요약 중입니다. 지금 메시지를 보내면 압축 완료 후 자동 전송됩니다.`,
+        `Idle ${info.idleMinutes ?? 0}m, summarizing ${tokStr || "context"}. Messages sent now will be queued until compaction finishes.`
+      );
+      break;
+    case "auto_threshold":
+      title = t("문맥 기준 자동 압축 중", "Threshold auto-compacting");
+      detail = t(
+        `문맥 ${tokStr} (기준 ${thrStr}) 도달로 대화를 요약하고 있습니다. 지금 보내는 메시지는 완료 후 자동 전송됩니다.`,
+        `Reached ${tokStr} / ${thrStr} context threshold. Summarizing conversation; new messages will queue automatically.`
+      );
+      break;
+    case "auto_cli":
+      title = t("자동 문맥 압축 중", "Auto-compacting context");
+      detail = t(
+        "긴 대화 문맥을 자동으로 요약해 컨텍스트 공간을 확보하고 있습니다.",
+        "Automatically summarizing conversation history to free up context space."
+      );
+      break;
+    case "manual":
+    default:
+      title = t("문맥 압축 중", "Compacting context");
+      detail = t(
+        "대화 문맥을 요약하고 있습니다. 지금 메시지를 보내면 압축이 끝난 뒤 자동 전송됩니다.",
+        "Summarizing session context. Messages sent now will run right after compaction completes."
+      );
+      break;
+  }
+
+  return (
+    <div className="compact-live-card" role="status" aria-live="polite">
+      <div className="compact-live-icon" aria-hidden="true">
+        <Minimize2 size={15} className="compact-spin-icon" />
+      </div>
+      <div className="compact-live-body">
+        <div className="compact-live-head">
+          <span className="compact-live-title">{title}</span>
+          <span className="compact-live-elapsed" title={lang === "ko" ? "경과 시간" : "Elapsed"}>
+            {elapsedText}
+          </span>
+        </div>
+        <div className="compact-live-detail">{detail}</div>
+      </div>
+    </div>
+  );
 }
 
-export function ThreadView({
+const INITIAL_RENDER_TURNS = 16;
+const LOAD_MORE_TURNS = 28;
+
+export const ThreadView = React.memo(function ThreadView({
   thread,
   turns,
   handoffs,
   viewMode,
   running,
+  loading = false,
   searchQuery = "",
   activeSearchIndex = 0,
   onSearchCountChange,
@@ -1151,6 +1304,15 @@ export function ThreadView({
   onPreviewUrl,
   onPreviewArtifact,
   sessionLinks,
+  decisionFlags = [],
+  onDismissDecisionFlag,
+  onRequestDecisionFix,
+  watchdogAlert = null,
+  onSteerWatchdog,
+  onAbortWatchdog,
+  onDismissWatchdog,
+  surfaces = [],
+  onSurfaceAction,
   threads,
   onSelectThread,
 }: ThreadViewProps) {
@@ -1159,9 +1321,13 @@ export function ThreadView({
     () => ({ projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
     [projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
   );
+  const assistantTurnIdsKey = useMemo(
+    () => turns.filter((tr) => tr.role !== "user").map((tr) => tr.id).join("|"),
+    [turns]
+  );
   const sessionNav = useMemo(() => {
     const titles = new Map((threads ?? []).map((th) => [th.id, th.title]));
-    const assistantIds = turns.filter((tr) => tr.role !== "user").map((tr) => tr.id);
+    const assistantIds = assistantTurnIdsKey ? assistantTurnIdsKey.split("|") : [];
     const known = new Set(assistantIds);
     const fallback = assistantIds[assistantIds.length - 1];
     const linksByTurn = new Map<string, SessionLink[]>();
@@ -1176,16 +1342,23 @@ export function ThreadView({
       linksByTurn.set(key, arr);
     }
     return { linksByTurn, titleOf: (id: string) => titles.get(id) ?? null, onSelectThread };
-  }, [threads, turns, sessionLinks, thread.id, onSelectThread]);
+  }, [threads, assistantTurnIdsKey, sessionLinks, thread.id, onSelectThread]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
   const touchDismissRef = useRef<{ y: number; dismissed: boolean } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
+  const lastScrollMetricsRef = useRef<{ top: number; height: number }>({ top: 0, height: 0 });
+  const scrollRafRef = useRef<number | null>(null);
+  const hadSearchRef = useRef(false);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
 
   // Zero-DOM-mutation search highlighting via CSS Custom Highlight API + smooth scroll to active match
   useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed && !hadSearchRef.current) return;
+
     type HighlightRegistryLike = {
       set: (name: string, highlight: unknown) => void;
       delete: (name: string) => void;
@@ -1203,11 +1376,12 @@ export function ThreadView({
     clearHighlights();
 
     const root = rootRef.current;
-    const trimmed = searchQuery.trim();
     if (!root || !trimmed) {
+      hadSearchRef.current = false;
       onSearchCountChange?.(0);
       return clearHighlights;
     }
+    hadSearchRef.current = true;
 
     const lower = trimmed.toLowerCase();
     const ranges: Range[] = [];
@@ -1292,21 +1466,75 @@ export function ThreadView({
     return { moved, byHost };
   };
   const [showClearedHistory, setShowClearedHistory] = useState(false);
+  const [windowState, setWindowState] = useState<{ threadId: string; limit: number }>({
+    threadId: thread.id,
+    limit: INITIAL_RENDER_TURNS,
+  });
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const prevRenderedCountRef = useRef(0);
+  const activeLimit = windowState.threadId === thread.id ? windowState.limit : INITIAL_RENDER_TURNS;
 
   useEffect(() => {
     setShowClearedHistory(false);
   }, [thread.id, lastClearTurnId]);
 
-  useEffect(() => {
+  const pinToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
+  };
+
+  useLayoutEffect(() => {
     stickRef.current = true;
     setShowJumpBtn(false);
-    endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    prependAnchorRef.current = null;
+    prevRenderedCountRef.current = turns.length;
+    pinToBottom();
+    const raf = requestAnimationFrame(() => {
+      if (stickRef.current) pinToBottom();
+    });
+    return () => cancelAnimationFrame(raf);
   }, [thread.id, viewMode]);
 
-  useEffect(() => {
-    if (stickRef.current) {
-      endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  // Keep viewport pinned to bottom before first paint when an uncached thread finishes loading (0 -> N turns)
+  useLayoutEffect(() => {
+    const prevCount = prevRenderedCountRef.current;
+    prevRenderedCountRef.current = turns.length;
+    const el = scrollRef.current;
+    if (prependAnchorRef.current && el) {
+      const anchor = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
+      return;
     }
+    if (prevCount === 0 && turns.length > 0 && el && stickRef.current) {
+      pinToBottom();
+    }
+  }, [turns.length, activeLimit]);
+
+  // Keep pinned to bottom as images / syntax blocks finish laying out after thread switch
+  useEffect(() => {
+    const inner = innerRef.current;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (prependAnchorRef.current) return;
+      if (stickRef.current) {
+        pinToBottom();
+      }
+    });
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [thread.id, viewMode, turns.length > 0]);
+
+  useEffect(() => {
+    if (!stickRef.current) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (stickRef.current) pinToBottom();
+    });
   }, [
     turns.length,
     turns[turns.length - 1]?.response.length,
@@ -1314,15 +1542,45 @@ export function ThreadView({
     turns[turns.length - 1]?.thinking_text?.length,
   ]);
 
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, []);
+
+  const expandOlderTurns = (el?: HTMLDivElement | null) => {
+    if (el) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    setWindowState((cur) => ({
+      threadId: thread.id,
+      limit: (cur.threadId === thread.id ? cur.limit : INITIAL_RENDER_TURNS) + LOAD_MORE_TURNS,
+    }));
+  };
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     // The transcript never scrolls sideways; undo any horizontal offset iOS applies (focus, selection, scrollIntoView).
     if (el.scrollLeft !== 0) el.scrollLeft = 0;
+    const prev = lastScrollMetricsRef.current;
+    const heightGrew = el.scrollHeight > prev.height + 2;
+    const userScrolledUp = el.scrollTop < prev.top - 2;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = dist < 90;
+
+    // If content grew (e.g. image finished loading) while stuck to bottom and user did not scroll up, stay pinned
+    if (stickRef.current && heightGrew && !userScrolledUp && !prependAnchorRef.current) {
+      pinToBottom();
+      return;
+    }
+
+    lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
     stickRef.current = nearBottom;
-    setShowJumpBtn(!nearBottom);
+    setShowJumpBtn((prevShow) => (prevShow === !nearBottom ? prevShow : !nearBottom));
+    if (el.scrollTop < 220 && !searchQuery.trim() && !prependAnchorRef.current && turns.length > activeLimit) {
+      expandOlderTurns(el);
+    }
   };
 
   const jumpToBottom = () => {
@@ -1341,8 +1599,36 @@ export function ThreadView({
       ? turns.slice(lastClearIdx + 1)
       : turns;
 
-  const handoffByToTurn = new Map<string, HandoffRecord>();
-  for (const h of handoffs) handoffByToTurn.set(h.to_turn_id, h);
+  const { surfacesByTurn, orphanSurfaces } = useMemo(() => {
+    const byTurn = new Map<string, SurfaceBlockRecord[]>();
+    const visibleTurnIds = new Set(
+      scopedTurns
+        .filter((t) => {
+          if (t.role === "user" || t.role === "system") return false;
+          if (viewMode === "all" || viewMode === "split") return true;
+          return t.role === viewMode;
+        })
+        .map((t) => t.id)
+    );
+    const orphans: SurfaceBlockRecord[] = [];
+    for (const surface of surfaces) {
+      if (surface.status !== "active") continue;
+      if (surface.turn_id && visibleTurnIds.has(surface.turn_id)) {
+        const list = byTurn.get(surface.turn_id);
+        if (list) list.push(surface);
+        else byTurn.set(surface.turn_id, [surface]);
+      } else {
+        orphans.push(surface);
+      }
+    }
+    return { surfacesByTurn: byTurn, orphanSurfaces: orphans };
+  }, [surfaces, scopedTurns, viewMode]);
+
+  const handoffByToTurn = useMemo(() => {
+    const map = new Map<string, HandoffRecord>();
+    for (const h of handoffs) map.set(h.to_turn_id, h);
+    return map;
+  }, [handoffs]);
 
   if (viewMode === "split" && thread.mode === "pair") {
     const primaryTurns = scopedTurns.filter((t) => t.role === "user" || t.role === "primary");
@@ -1444,9 +1730,14 @@ export function ThreadView({
     if (t.role === "user") return viewMode === "primary";
     return t.role === viewMode;
   });
-  const visibleHoist = hoistInbox(visibleTurns);
+  const hiddenWindowCount = !q && visibleTurns.length > activeLimit ? visibleTurns.length - activeLimit : 0;
+  const renderedTurns = hiddenWindowCount > 0 ? visibleTurns.slice(hiddenWindowCount) : visibleTurns;
+  const visibleHoist = hoistInbox(renderedTurns);
 
   if (visibleTurns.length === 0) {
+    if (loading) {
+      return <div className="messages-scroll" ref={scrollRef} aria-busy="true" />;
+    }
     return (
       <div className="messages-scroll">
         <div className="empty-state">
@@ -1526,8 +1817,7 @@ export function ThreadView({
       <SessionNavContext.Provider value={sessionNav}>
       <div className="messages-wrap" ref={rootRef}>
       <div
-        key={thread.id}
-        className="messages-scroll thread-enter"
+        className="messages-scroll"
         ref={scrollRef}
         onScroll={handleScroll}
         onTouchStart={handleMessagesTouchStart}
@@ -1535,7 +1825,22 @@ export function ThreadView({
         onTouchEnd={handleMessagesTouchEnd}
         onTouchCancel={handleMessagesTouchEnd}
       >
-        {lastClearIdx >= 0 && hiddenPriorCount > 0 && !q && (
+        <div className="messages-inner" ref={innerRef}>
+        {hiddenWindowCount > 0 && !q && (
+          <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}>
+            <button
+              type="button"
+              className="action-link"
+              onClick={() => expandOlderTurns(scrollRef.current)}
+            >
+              {t(
+                `이전 대화 ${hiddenWindowCount}개 더 보기`,
+                `Show ${hiddenWindowCount} earlier ${hiddenWindowCount === 1 ? "message" : "messages"}`
+              )}
+            </button>
+          </div>
+        )}
+        {lastClearIdx >= 0 && hiddenPriorCount > 0 && !q && hiddenWindowCount === 0 && (
           <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}>
             <button
               type="button"
@@ -1551,7 +1856,7 @@ export function ThreadView({
             </button>
           </div>
         )}
-        {visibleTurns.map((turn) => {
+        {renderedTurns.map((turn) => {
           if (visibleHoist.moved.has(turn.id)) return null;
           const isHit = Boolean(
             q &&
@@ -1560,9 +1865,17 @@ export function ThreadView({
 
           if (turn.role === "system") {
             prevAgentProvider = null;
+            const isCompactDone = turn.prompt === "/compact";
             return (
-              <div key={turn.id} className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}`} role="separator">
-                <span>{turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}</span>
+              <div
+                key={turn.id}
+                className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}${isCompactDone ? " is-compact" : ""}`}
+                role="separator"
+              >
+                <span>
+                  {isCompactDone && <Minimize2 size={11} className="clear-divider-icon" />}
+                  {turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
+                </span>
               </div>
             );
           }
@@ -1619,10 +1932,116 @@ export function ThreadView({
                 inboxTurns={visibleHoist.byHost.get(turn.id)}
                 onOpenFile={onPreviewFile}
               />
+              {onSurfaceAction &&
+                (surfacesByTurn.get(turn.id) ?? []).map((surface) => (
+                  <SurfaceBlock
+                    key={surface.surface_id}
+                    surface={surface}
+                    onAction={onSurfaceAction}
+                    onOpenFile={onPreviewFile}
+                  />
+                ))}
             </React.Fragment>
           );
         })}
+        {thread.compacting && <CompactingLiveCard info={thread.compacting} />}
+        {running && watchdogAlert && (
+          <div className="watchdog-alert-card" role="alert">
+            <div className="watchdog-alert-head">
+              <span className="watchdog-alert-title">
+                <AlertTriangle size={14} />
+                <span>{watchdogAlert.title}</span>
+              </span>
+              {onDismissWatchdog && (
+                <button
+                  type="button"
+                  className="decision-flag-close"
+                  title={t("무시", "Dismiss")}
+                  aria-label={t("무시", "Dismiss")}
+                  onClick={onDismissWatchdog}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+            <div className="watchdog-alert-detail">{watchdogAlert.detail}</div>
+            <div className="watchdog-alert-actions">
+              {onSteerWatchdog && (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  onClick={() => onSteerWatchdog(watchdogAlert.suggestedSteer)}
+                >
+                  <span>{t("방향 전환 보내기", "Send steering guidance")}</span>
+                </button>
+              )}
+              {onAbortWatchdog && (
+                <button type="button" className="perm-deny-btn" onClick={onAbortWatchdog}>
+                  <span>{t("작업 중단", "Stop run")}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {onSurfaceAction &&
+          orphanSurfaces.map((surface) => (
+            <SurfaceBlock
+              key={surface.surface_id}
+              surface={surface}
+              onAction={onSurfaceAction}
+              onOpenFile={onPreviewFile}
+            />
+          ))}
+        {!running && decisionFlags.length > 0 && (
+          <div className="decision-flags-card" role="region" aria-label={t("턴 종료 결정 검토", "Turn decision review")}>
+            <div className="decision-flags-head">
+              <span className="decision-flags-title">
+                <AlertTriangle size={14} />
+                <span>{t(`결정/주의 사항 ${decisionFlags.length}건 감지`, `${decisionFlags.length} decision flag(s) detected`)}</span>
+              </span>
+              {onDismissDecisionFlag && (
+                <button
+                  type="button"
+                  className="decision-flags-dismiss-all"
+                  onClick={() => onDismissDecisionFlag()}
+                >
+                  {t("모두 확인", "Dismiss all")}
+                </button>
+              )}
+            </div>
+            <ul className="decision-flags-list">
+              {decisionFlags.map((flag) => (
+                <li key={flag.id} className={`decision-flag-row is-${flag.severity}`}>
+                  <span className="decision-flag-label">{flag.label}</span>
+                  <span className="decision-flag-excerpt">{flag.excerpt}</span>
+                  {onRequestDecisionFix && (
+                    <button
+                      type="button"
+                      className="decision-flag-fix"
+                      title={t("이 항목을 원래 요구사항대로 수정 지시", "Ask the agent to address this flag")}
+                      onClick={() => onRequestDecisionFix(flag)}
+                    >
+                      {t("수정 지시", "Fix")}
+                    </button>
+                  )}
+                  {onDismissDecisionFlag && (
+                    <button
+                      type="button"
+                      className="decision-flag-close"
+                      title={t("확인", "Dismiss")}
+                      aria-label={t("확인", "Dismiss")}
+                      onClick={() => onDismissDecisionFlag(flag.id)}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div ref={endRef} />
+        </div>
       </div>
 
       <button
@@ -1640,4 +2059,4 @@ export function ThreadView({
           </SessionNavContext.Provider>
     </PreviewLinkContext.Provider>
   );
-}
+});

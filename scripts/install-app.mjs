@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { signWithPlan } from "./codesign-plan.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -389,20 +390,29 @@ function main() {
   for (const [cmd, val] of plistSets) {
     spawnSync("/usr/libexec/PlistBuddy", ["-c", `${cmd} ${val}`, plist], { stdio: "ignore" });
   }
+  const urlSchemeOps = [
+    "Delete :CFBundleURLTypes",
+    "Add :CFBundleURLTypes array",
+    "Add :CFBundleURLTypes:0 dict",
+    `Add :CFBundleURLTypes:0:CFBundleURLName string ${BUNDLE_ID}`,
+    "Add :CFBundleURLTypes:0:CFBundleURLSchemes array",
+    "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string bridge",
+  ];
+  for (const cmd of urlSchemeOps) {
+    spawnSync("/usr/libexec/PlistBuddy", ["-c", cmd, plist], { stdio: "ignore" });
+  }
 
   // Sign with stable Apple Development / Developer ID cert when available so macOS TCC Desktop permission persists across updates
   const signer = detectSigningIdentity();
   console.log(`[install-app] Signing Bridge.app (${signer.label})...`);
-  const signRes = spawnSync("codesign", ["--force", "--deep", "--sign", signer.id, STAGING_APP], {
-    cwd: ROOT,
-    stdio: "inherit",
+  const signed = signWithPlan({
+    identityId: signer.id,
+    appPath: STAGING_APP,
+    runCodesign: (codesignArgs) => spawnSync("codesign", codesignArgs, { cwd: ROOT, stdio: "inherit" }).status,
+    sleep: sleepMs,
+    log: (msg) => console.warn(`[install-app] ${msg}`),
   });
-  if (signRes.status !== 0 && signer.id !== "-") {
-    console.warn("[install-app] Certificate signing failed, falling back to ad-hoc...");
-    run("codesign", ["--force", "--deep", "--sign", "-", STAGING_APP]);
-  } else if (signRes.status !== 0) {
-    throw new Error(`Command failed (${signRes.status}): codesign --force --deep --sign - ${STAGING_APP}`);
-  }
+  if (signed.tries > 1) console.log(`[install-app] Signed (${signed.label}) on try ${signed.tries}`);
 
   // Swap into /Applications/Bridge.app safely with backup
   if (waitMode) {

@@ -1,6 +1,6 @@
 {
   "name": "bridge-agent-orchestration",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local-first macOS desktop and Tailscale mobile PWA orchestrator for Claude Code, Antigravity (AGY), and Codex CLIs",
   "license": "MIT",
   "author": "Taewoo Kim <twkk0819@hufs.ac.kr>",
@@ -29,6 +29,7 @@
     "app": "npm run build:web && electron .",
     "install:app": "node scripts/install-app.mjs",
     "update:app": "node scripts/install-app.mjs --relaunch",
+    "install:live": "zsh live-activity/scripts/install-live.sh",
     "build:dmg": "node scripts/build-dmg.mjs",
     "release:dmg": "node scripts/build-dmg.mjs --notarize",
     "typecheck": "tsc --noEmit",

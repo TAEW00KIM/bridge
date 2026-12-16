@@ -186,8 +186,17 @@ describe("settings store", () => {
         assert.equal(d.advanced.phoneHttps, false);
         assert.equal(d.general.defaultProvider, "auto");
         assert.equal(d.models.claude, "opus");
+        assert.equal(d.models.primaryEffort, "medium");
+        assert.equal(d.models.claudePermMode, "auto");
       }
     );
+  });
+
+  it("accepts every Claude permission mode, including bypassPermissions, and rejects others", () => {
+    for (const mode of ["auto", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]) {
+      assert.deepEqual(sanitizePatch({ models: { claudePermMode: mode } }), { models: { claudePermMode: mode } });
+    }
+    assert.deepEqual(sanitizePatch({ models: { claudePermMode: "yolo" } }), {});
   });
 });
 

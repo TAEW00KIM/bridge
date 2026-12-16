@@ -184,75 +184,89 @@ export function defaultModelForProvider(p: Provider): string {
   return models.agy || "gemini-4-neon-high";
 }
 
+let inflightProvidersRefresh: Promise<ProviderInfo[]> | null = null;
+
+async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
+  if (inflightProvidersRefresh) return inflightProvidersRefresh;
+  inflightProvidersRefresh = (async () => {
+    const home = os.homedir();
+    const claudeBin = path.join(home, ".local/bin/claude");
+    const agyBin = path.join(home, ".local/bin/agy");
+    const codexBin = process.env.CODEX_BIN || "codex";
+
+    const [claudeVer, agyVer, codexVer] = await Promise.all([
+      fs.existsSync(claudeBin) ? checkVersion(claudeBin) : checkVersion("claude"),
+      fs.existsSync(agyBin) ? checkVersion(agyBin) : checkVersion("agy"),
+      checkVersion(codexBin),
+    ]);
+
+    const codexModels = codexVer.ok ? await loadCodexModels(codexBin) : FALLBACK_CODEX_MODELS;
+    codexDefaultModel = pickDefaultCodexModel(codexModels);
+
+    let agyModels = FALLBACK_AGY_MODELS;
+    if (agyVer.ok) {
+      try {
+        const bin = fs.existsSync(agyBin) ? agyBin : "agy";
+        const { stdout } = await execFileAsync(bin, ["models"], { timeout: 8000 });
+        const parsed: ModelOption[] = [];
+        for (const line of stdout.split("\n")) {
+          const m = line.match(/^([a-z0-9._-]+)\t+(.+)$/i);
+          if (m) {
+            parsed.push({
+              id: m[1].trim(),
+              label: m[2].trim(),
+              desc: describeAgyModel(m[1].trim()),
+            });
+          }
+        }
+        if (parsed.length > 0) agyModels = parsed;
+      } catch {
+        // fallback 유지
+      }
+    }
+
+    const data: ProviderInfo[] = [
+      {
+        id: "claude",
+        name: "Claude Code",
+        installed: claudeVer.ok,
+        version: claudeVer.version,
+        desc: "Uses your local CLAUDE.md, MEMORY.md, skills, and MCP servers.",
+        models: CLAUDE_MODELS,
+      },
+      {
+        id: "agy",
+        name: "Antigravity (AGY)",
+        installed: agyVer.ok,
+        version: agyVer.version,
+        desc: "Uses your local ~/.gemini rules, skills, and MCP servers via persistent ACP daemon.",
+        models: agyModels,
+      },
+      {
+        id: "codex",
+        name: "Codex CLI",
+        installed: codexVer.ok,
+        version: codexVer.version,
+        desc: "Uses your ~/.codex/config.toml for independent review and implementation.",
+        models: codexModels,
+        defaultModel: codexDefaultModel,
+      },
+    ];
+    cachedProviders = { at: Date.now(), data };
+    return data;
+  })().finally(() => {
+    inflightProvidersRefresh = null;
+  });
+  return inflightProvidersRefresh;
+}
+
 export async function getProvidersCatalog(force = false): Promise<ProviderInfo[]> {
-  if (!force && cachedProviders && Date.now() - cachedProviders.at < 5 * 60_000) {
+  if (!force && cachedProviders) {
+    if (Date.now() - cachedProviders.at >= 5 * 60_000) {
+      // Stale-while-revalidate: serve immediately and refresh in background
+      void refreshProvidersCatalogNow();
+    }
     return cachedProviders.data;
   }
-
-  const home = os.homedir();
-  const claudeBin = path.join(home, ".local/bin/claude");
-  const agyBin = path.join(home, ".local/bin/agy");
-  const codexBin = process.env.CODEX_BIN || "codex";
-
-  const [claudeVer, agyVer, codexVer] = await Promise.all([
-    fs.existsSync(claudeBin) ? checkVersion(claudeBin) : checkVersion("claude"),
-    fs.existsSync(agyBin) ? checkVersion(agyBin) : checkVersion("agy"),
-    checkVersion(codexBin),
-  ]);
-
-  const codexModels = codexVer.ok ? await loadCodexModels(codexBin) : FALLBACK_CODEX_MODELS;
-  codexDefaultModel = pickDefaultCodexModel(codexModels);
-
-  let agyModels = FALLBACK_AGY_MODELS;
-  if (agyVer.ok) {
-    try {
-      const bin = fs.existsSync(agyBin) ? agyBin : "agy";
-      const { stdout } = await execFileAsync(bin, ["models"], { timeout: 8000 });
-      const parsed: ModelOption[] = [];
-      for (const line of stdout.split("\n")) {
-        const m = line.match(/^([a-z0-9._-]+)\t+(.+)$/i);
-        if (m) {
-          parsed.push({
-            id: m[1].trim(),
-            label: m[2].trim(),
-            desc: describeAgyModel(m[1].trim()),
-          });
-        }
-      }
-      if (parsed.length > 0) agyModels = parsed;
-    } catch {
-      // fallback 유지
-    }
-  }
-
-  const data: ProviderInfo[] = [
-    {
-      id: "claude",
-      name: "Claude Code",
-      installed: claudeVer.ok,
-      version: claudeVer.version,
-      desc: "Uses your local CLAUDE.md, MEMORY.md, skills, and MCP servers.",
-      models: CLAUDE_MODELS,
-    },
-    {
-      id: "agy",
-      name: "Antigravity (AGY)",
-      installed: agyVer.ok,
-      version: agyVer.version,
-      desc: "Uses your local ~/.gemini rules, skills, and MCP servers via persistent ACP daemon.",
-      models: agyModels,
-    },
-    {
-      id: "codex",
-      name: "Codex CLI",
-      installed: codexVer.ok,
-      version: codexVer.version,
-      desc: "Uses your ~/.codex/config.toml for independent review and implementation.",
-      models: codexModels,
-      defaultModel: codexDefaultModel,
-    },
-  ];
-
-  cachedProviders = { at: Date.now(), data };
-  return data;
+  return refreshProvidersCatalogNow();
 }

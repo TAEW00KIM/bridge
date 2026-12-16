@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { decideSessionClose, isDescendantThread, type ProjectLink, type ThreadLink } from "./session-permissions.js";
+import { claudePermissionArgs } from "./adapters/claude.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-session-perm-"));
@@ -267,6 +268,29 @@ rl.on("line", (line) => {
       server.close();
       db.close();
       delete process.env.CLAUDE_BIN;
+    }
+  });
+});
+
+describe("Claude permission flags", () => {
+  it("passes the thread's mode to primary runs, including bypassPermissions", () => {
+    assert.deepEqual(claudePermissionArgs({ role: "primary", claudePermMode: "bypassPermissions" }), [
+      "--permission-mode",
+      "bypassPermissions",
+      "--permission-prompt-tool",
+      "stdio",
+    ]);
+    assert.deepEqual(claudePermissionArgs({ role: "primary" }).slice(0, 2), ["--permission-mode", "auto"]);
+  });
+
+  it("keeps the verifier and read-only runs on the allow list whatever the thread's mode", () => {
+    for (const opts of [
+      { role: "verifier" as const, claudePermMode: "bypassPermissions" as const },
+      { role: "primary" as const, readOnly: true, claudePermMode: "bypassPermissions" as const },
+    ]) {
+      const args = claudePermissionArgs(opts);
+      assert.deepEqual(args.slice(0, 4), ["--permission-mode", "dontAsk", "--disallowedTools", "Write,Edit,NotebookEdit"]);
+      assert.ok(!args.includes("bypassPermissions"));
     }
   });
 });

@@ -8,3 +8,7 @@ release/
 *.sqlite
 *.sqlite-*
 .DS_Store
+live-activity/build/
+live-activity/*.xcodeproj/
+live-activity/App/Info.plist
+live-activity/Widget/Info.plist

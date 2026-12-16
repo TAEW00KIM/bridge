@@ -45,29 +45,36 @@ describe("AGY compaction threshold policy", () => {
 });
 
 describe("Idle compaction minimum per provider", () => {
-  it("uses 524288 for AGY and 200k for Claude by default, both configurable", async () => {
+  it("uses 400000 for AGY and 200k for Claude by default, both configurable, and skips child or expired threads", async () => {
     const { BridgeDB } = await import("./db.js");
     const { findIdleCompactCandidate } = await import("./index.js");
     const db = new BridgeDB(path.join(tmpRoot, "idle.sqlite"));
     try {
       const defaults = db.getIdleCompactSettings();
       assert.equal(defaults.minTokens, 200_000);
-      assert.equal(defaults.agyMinTokens, 524_288);
-      // settings saved before the split (no agyMinTokens) keep the 512k AGY default
+      assert.equal(defaults.agyMinTokens, 400_000);
+      // settings saved before the split (no agyMinTokens) keep the 400k AGY default
       db.setSetting("idle_compact", JSON.stringify({ enabled: true, idleMinutes: 54, minTokens: 200_000 }));
-      assert.equal(db.getIdleCompactSettings().agyMinTokens, 524_288);
+      assert.equal(db.getIdleCompactSettings().agyMinTokens, 400_000);
 
       const projDir = path.join(tmpRoot, "idle-proj");
       fs.mkdirSync(projDir, { recursive: true });
       const project = db.createProject({ name: "idle", cwd: projDir, default_mode: "single", default_provider: "agy" });
-      const mk = (provider: "agy" | "claude", used: number) => {
-        const t = db.createThread({ project_id: project.id, title: `${provider}-${used}`, mode: "single", primary_provider: provider, primary_model: "m" });
+      const mk = (provider: "agy" | "claude", used: number, parentThreadId?: string) => {
+        const t = db.createThread({
+          project_id: project.id,
+          title: `${provider}-${used}${parentThreadId ? "-child" : ""}`,
+          mode: "single",
+          primary_provider: provider,
+          primary_model: "m",
+          parent_thread_id: parentThreadId ?? null,
+        });
         db.updateThread(t.id, { primary_sid: `sid-${t.id}` });
         const turn = db.createTurn({ thread_id: t.id, role: "primary", provider, model: "m", prompt: "x", response: "y", status: "done", round: 0 });
         db.updateTurn(turn.id, { usage_json: JSON.stringify({ context_used: used }) });
         return { thread: t, turn };
       };
-      const pick = (settings = db.getIdleCompactSettings(), nowOffsetMin = 60) => {
+      const pick = (settings = db.getIdleCompactSettings(), nowOffsetMin = 56) => {
         const attempted = new Map<string, string>();
         const picked: string[] = [];
         for (;;) {
@@ -84,15 +91,20 @@ describe("Idle compaction minimum per provider", () => {
         }
       };
       mk("agy", 300_000);
-      mk("agy", 530_000);
-      mk("claude", 260_000);
+      const bigAgy = mk("agy", 430_000);
+      const bigClaude = mk("claude", 260_000);
       mk("claude", 150_000);
-      assert.deepEqual(pick().sort(), ["agy-530000", "claude-260000"]);
+      // Spawned child threads must never be idle-compacted
+      mk("claude", 450_000, bigClaude.thread.id);
+      mk("agy", 480_000, bigAgy.thread.id);
+      assert.deepEqual(pick().sort(), ["agy-430000", "claude-260000"]);
+      // Past 1h cache expiry (60m > 59m cap) -> skipped to avoid cold cache rebuild
+      assert.deepEqual(pick(db.getIdleCompactSettings(), 60), []);
 
       const updated = db.updateIdleCompactSettings({ agyMinTokens: 250_000 });
       assert.equal(updated.agyMinTokens, 250_000);
       assert.equal(updated.minTokens, 200_000, "Claude minimum unchanged");
-      assert.deepEqual(pick(updated).sort(), ["agy-300000", "agy-530000", "claude-260000"]);
+      assert.deepEqual(pick(updated).sort(), ["agy-300000", "agy-430000", "claude-260000"]);
       assert.equal(db.updateIdleCompactSettings({ agyMinTokens: 10 }).agyMinTokens, 50_000, "clamped");
     } finally {
       db.close();
@@ -187,9 +199,25 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await new Promise((r) => setTimeout(r, 100));
       assert.equal(systemCompacts().length, 0);
 
+      const compactEvents: Array<unknown> = [];
+      const unsubCompact = orchestrator.subscribe(thread.id, (ev) => {
+        if (ev.type === "compact_state") compactEvents.push(ev.compacting);
+      });
       // 2) big turn crosses 524288 -> /compact is sent over ACP right after the run ends
       assert.equal((await post("big read")).status, 202);
       await waitFor(() => prompts().some((p) => p.prompt === "/compact"), "compact prompt sent");
+      // While compact runs, /api/threads, /api/threads/:id, and /api/health all expose compacting state
+      const listRes = await app.request("/api/threads");
+      const listBody = (await listRes.json()) as { threads: Array<{ id: string; compacting?: { reason: string; contextTokens?: number } | null }> };
+      const listed = listBody.threads.find((t) => t.id === thread.id);
+      assert.equal(listed?.compacting?.reason, "auto_threshold");
+      assert.equal(listed?.compacting?.contextTokens, 601000);
+      const detailRes = await app.request(`/api/threads/${thread.id}`);
+      const detailBody = (await detailRes.json()) as { thread: { compacting?: { reason: string } | null } };
+      assert.equal(detailBody.thread.compacting?.reason, "auto_threshold");
+      const healthRes = await app.request("/api/health");
+      const healthBody = (await healthRes.json()) as { compactingThreadIds?: string[] };
+      assert.ok(healthBody.compactingThreadIds?.includes(thread.id));
       // 3) message sent while the compaction runs waits for it instead of racing it
       const queued = await post("small after");
       assert.equal(queued.status, 202);
@@ -209,7 +237,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       assert.deepEqual(order, ["small hello", "big read", "/compact", "small after", "small second"]);
       const compacts = systemCompacts();
       assert.equal(compacts.length, 1);
-      assert.match(compacts[0].response, /문맥 기준 자동 압축 완료 \(문맥 601k 토큰, 기준 524k\)/);
+      assert.match(compacts[0].response, /문맥 기준 자동 압축 완료 \(문맥 601k 토큰, 기준 400k\)/);
       const primaries = db.listTurns(thread.id).filter((t) => t.role === "primary");
       const usedOf = (i: number) => (JSON.parse(primaries[i].usage_json || "{}") as { context_used?: number }).context_used;
       assert.equal(usedOf(1), 601000, "before compaction");
@@ -220,6 +248,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       assert.equal(manual.status, 200);
       assert.equal(prompts().filter((p) => p.prompt === "/compact").length, 2);
       assert.equal(orchestrator.isRunning(thread.id), false);
+      unsubCompact();
+      assert.ok(compactEvents.length >= 4, "expected start/end compact_state events for auto and manual compact");
+      assert.equal(compactEvents[compactEvents.length - 1], null);
+      const healthAfter = (await (await app.request("/api/health")).json()) as { compactingThreadIds?: string[] };
+      assert.equal(healthAfter.compactingThreadIds?.length, 0);
     } finally {
       orchestrator.abortAll();
       killAllTrackedChildren();

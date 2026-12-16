@@ -1,0 +1,93 @@
+name: BridgeLive
+options:
+  bundleIdPrefix: com.bridge.live
+  deploymentTarget:
+    macOS: "27.3"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "1.4.1"
+    CURRENT_PROJECT_VERSION: "7"
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  BridgeLive:
+    type: application
+    platform: macOS
+    deploymentTarget: "27.3"
+    sources:
+      - path: App
+      - path: Shared
+    dependencies:
+      - target: BridgeLiveWidget
+        embed: true
+      - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Bridge Live
+        CFBundleName: BridgeLive
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true
+        NSSupportsLiveActivities: true
+        NSPrincipalClass: NSApplication
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes:
+              - bridgelive
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BRIDGE_LIVE_BUNDLE_ID)
+        PRODUCT_NAME: BridgeLive
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: NO
+        BRIDGE_LIVE_BUNDLE_ID: com.twkk0.bridgelive
+
+  BridgeLiveWidget:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "27.3"
+    sources:
+      - path: Widget
+        excludes:
+          - "*.entitlements"
+      - path: Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: ActivityKit.framework
+      - sdk: AppIntents.framework
+      - sdk: SwiftUI.framework
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Bridge Live Widget
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BRIDGE_LIVE_BUNDLE_ID).widget
+        PRODUCT_NAME: BridgeLiveWidget
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
+        SKIP_INSTALL: YES
+        BRIDGE_LIVE_BUNDLE_ID: com.twkk0.bridgelive
+
+schemes:
+  BridgeLive:
+    build:
+      targets:
+        BridgeLive: all
+    run:
+      config: Release

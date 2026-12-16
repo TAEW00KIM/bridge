@@ -258,16 +258,16 @@ describe("AGY auto-compaction threshold", () => {
     assert.equal(normalizeAgyAutoCompactValue(""), null);
   });
 
-  it("passes 524288 to the ACP daemon env by default and can be turned off", () => {
-    assert.equal(getAgyAutoCompactOverride(), "524288");
-    assert.equal(buildAgyDaemonEnv({})[AGY_AUTO_COMPACT_ENV], "524288");
+  it("passes 400000 to the ACP daemon env by default and can be turned off", () => {
+    assert.equal(getAgyAutoCompactOverride(), "400000");
+    assert.equal(buildAgyDaemonEnv({})[AGY_AUTO_COMPACT_ENV], "400000");
     setAgyAutoCompactOverride("600K");
     assert.equal(buildAgyDaemonEnv({})[AGY_AUTO_COMPACT_ENV], "600K");
     setAgyAutoCompactOverride(null);
     assert.equal(buildAgyDaemonEnv({ [AGY_AUTO_COMPACT_ENV]: "70%" })[AGY_AUTO_COMPACT_ENV], "70%", "off keeps the user's own env");
     assert.equal(AGY_AUTO_COMPACT_ENV in buildAgyDaemonEnv({}), false);
     assert.throws(() => setAgyAutoCompactOverride("abc"));
-    setAgyAutoCompactOverride("524288");
+    setAgyAutoCompactOverride("400000");
   });
 
   it("recycles the ACP process only when idle and defers while a turn runs", async () => {

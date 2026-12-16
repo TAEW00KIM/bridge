@@ -130,7 +130,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     const { projects } = (await projRes.json()) as { projects: Array<{ id: string; cwd: string }> };
     assert.equal(projects.length, 1);
 
-    // POST에서 허용되지 않은 bypassPermissions는 차단되고 auto로 폴백
+    // POST에서 허용 목록에 없는 권한 모드는 차단되고 auto로 폴백
     const threadRes = await app.request("/api/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -140,7 +140,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
         mode: "pair",
         primary_provider: "agy",
         verifier_provider: "claude",
-        claude_perm_mode: "bypassPermissions",
+        claude_perm_mode: "yolo",
         auto_verify: true,
       }),
     });
@@ -149,6 +149,20 @@ describe("Bridge server security, API, and orchestration regressions", () => {
       thread: { id: string; claude_perm_mode: string; verifier_sid: string | null };
     };
     assert.equal(thread.claude_perm_mode, "auto");
+
+    // "권한 무시"(bypassPermissions)는 사용자가 고르는 모드라 PATCH로 저장되고, 되돌릴 수 있음
+    for (const mode of ["bypassPermissions", "auto"]) {
+      const permPatch = await app.request(`/api/threads/${thread.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claude_perm_mode: mode }),
+      });
+      assert.equal(permPatch.status, 200);
+      const patched = (await (await app.request(`/api/threads/${thread.id}`)).json()) as {
+        thread: { claude_perm_mode: string };
+      };
+      assert.equal(patched.thread.claude_perm_mode, mode);
+    }
 
     // fork-claude 예약은 원본 세션 ID를 DB verifier_sid에 미리 덮어쓰지 않아야 함
     const forkRes = await app.request(`/api/threads/${thread.id}/fork-claude`, {
@@ -998,7 +1012,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     assert.equal(defSettings.enabled, true);
     assert.equal(defSettings.idleMinutes, 54);
     assert.equal(defSettings.minTokens, 200_000);
-    assert.equal((defSettings as { agyMinTokens?: number }).agyMinTokens, 524_288);
+    assert.equal((defSettings as { agyMinTokens?: number }).agyMinTokens, 400_000);
 
     const patchRes = await app.request("/api/settings/idle-compact", {
       method: "PATCH",
@@ -1050,7 +1064,19 @@ describe("Bridge server security, API, and orchestration regressions", () => {
       null
     );
 
-    // Stale dormant session (10h idle, > 4h safety cap) -> skip
+    // Past 1h prompt-cache expiry (60m > 59m cap) -> skip
+    assert.equal(
+      findIdleCompactCandidate({
+        db,
+        settings,
+        isThreadBusy: () => false,
+        attemptedTurnByThread: attempted,
+        nowMs: createdMs + 60 * 60_000,
+      }),
+      null
+    );
+
+    // Stale dormant session (10h idle) -> skip
     assert.equal(
       findIdleCompactCandidate({
         db,
@@ -1304,5 +1330,51 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     );
     assert.deepEqual(agyContent, { q1: "2", q2: ["1", "2"], q2_other: "Z" });
     assert.equal(shouldAutoAllowAgyToolCall({ name: "ask_question" }), false);
+  });
+
+  it("includes pendingPermissions & decisionFlags in thread detail and reads worktree files via threadId", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-wt-test-"));
+    const mainDir = path.join(tmpDir, "main");
+    const wtDir = path.join(tmpDir, "wt");
+    fs.mkdirSync(mainDir, { recursive: true });
+    fs.mkdirSync(wtDir, { recursive: true });
+    fs.writeFileSync(path.join(mainDir, "sample.txt"), "MAIN_CONTENT", "utf8");
+    fs.writeFileSync(path.join(wtDir, "sample.txt"), "WORKTREE_CONTENT", "utf8");
+    try {
+      const dbPath = path.join(tmpDir, "bridge.sqlite");
+      const { app, db } = createApp(dbPath);
+      const proj = db.createProject({ name: "wt-proj", cwd: mainDir });
+      const thread = db.createThread({
+        project_id: proj.id,
+        title: "wt-thread",
+        worktree_path: wtDir,
+        worktree_branch: "bridge/test",
+      });
+
+      const detailRes = await app.request(`/api/threads/${thread.id}`);
+      assert.equal(detailRes.status, 200);
+      const detail = (await detailRes.json()) as { pendingPermissions?: unknown[]; decisionFlags?: unknown[] };
+      assert.ok(Array.isArray(detail.pendingPermissions));
+      assert.ok(Array.isArray(detail.decisionFlags));
+
+      const mainFileRes = await app.request(`/api/projects/${proj.id}/file?path=sample.txt`);
+      assert.equal(mainFileRes.status, 200);
+      const mainFile = (await mainFileRes.json()) as { content: string };
+      assert.equal(mainFile.content, "MAIN_CONTENT");
+
+      const wtFileRes = await app.request(`/api/projects/${proj.id}/file?path=sample.txt&threadId=${thread.id}`);
+      assert.equal(wtFileRes.status, 200);
+      const wtFile = (await wtFileRes.json()) as { content: string };
+      assert.equal(wtFile.content, "WORKTREE_CONTENT");
+
+      const dismissRes = await app.request(`/api/threads/${thread.id}/decision-flags/dismiss`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(dismissRes.status, 200);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -181,6 +181,48 @@ const BRIDGE_TOOLS = [
       required: ["threadId"],
     },
   },
+  {
+    name: "bridge_render_surface",
+    description:
+      "현재 Bridge 대화 스레드 안에 선언적 리치 UI 블록(표, 핵심 지표, 키-값, 체크리스트, 경고/안내 콜아웃, 코드/Mermaid, Diff 카드, 클릭 액션 버튼)을 렌더링하거나 같은 surfaceId로 제자리 업데이트/제거합니다. 사용자가 액션 버튼을 누르면 구조화된 응답이 이 세션으로 돌아옵니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        surfaceId: {
+          type: "string",
+          description: "스레드 내 고유 Surface ID (영문, 숫자, ., _, :, - 조합, 같은 ID로 다시 호출하면 제자리 갱신)",
+        },
+        mode: {
+          type: "string",
+          enum: ["upsert", "patch", "remove"],
+          description: "동작 모드 (기본: upsert. patch는 기존 노드 보존/appendNodes 추가, remove는 카드 제거)",
+        },
+        title: { type: "string", description: "Surface 카드 제목" },
+        kind: {
+          type: "string",
+          enum: ["card", "status", "decision", "review", "checklist", "report"],
+          description: "카드 성격 힌트 (기본: card)",
+        },
+        fallbackText: { type: "string", description: "리치 렌더링이 불가능한 환경용 평문 요약(선택)" },
+        nodes: {
+          type: "array",
+          description:
+            "렌더링할 노드 배열. 지원 type: text, kv, metric, table, checklist, callout, code, diff, actions, section",
+          items: { type: "object" },
+        },
+        appendNodes: {
+          type: "array",
+          description: "mode='patch'일 때 기존 노드 뒤에 덧붙일 노드 배열",
+          items: { type: "object" },
+        },
+        threadId: {
+          type: "string",
+          description: "대상 세션 ID (생략 시 현재 이 도구를 호출한 Bridge 세션에 렌더링)",
+        },
+      },
+      required: ["surfaceId"],
+    },
+  },
 ];
 
 const COMPUTER_TOOLS = [
@@ -486,6 +528,39 @@ async function callTool(name: string, args: Record<string, unknown>) {
       };
     }
     return { ok: true, threadId: String(args.threadId).trim(), status: "sent", queued: false };
+  }
+
+  if (name === "bridge_render_surface") {
+    const targetRaw =
+      typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : CALLER_THREAD_ID;
+    if (!targetRaw) {
+      throw new Error("threadId를 확인할 수 없습니다(BRIDGE_THREAD_ID 미설정). threadId를 명시해 주세요.");
+    }
+    const safeId = assertValidThreadId(targetRaw);
+    const surfaceId = String(args.surfaceId || "").trim();
+    if (!surfaceId) throw new Error("surfaceId가 필요합니다.");
+    const mode = args.mode === "patch" || args.mode === "remove" ? args.mode : "upsert";
+    const res = await bridgeApi<{ ok: boolean; removed?: boolean; surface?: { surface_id: string; title: string; updated_at: string } }>(
+      `/api/threads/${safeId}/surfaces`,
+      "POST",
+      {
+        surfaceId,
+        mode,
+        ...(typeof args.title === "string" ? { title: args.title } : {}),
+        ...(typeof args.kind === "string" ? { kind: args.kind } : {}),
+        ...(typeof args.fallbackText === "string" ? { fallbackText: args.fallbackText } : {}),
+        ...(Array.isArray(args.nodes) ? { nodes: args.nodes } : {}),
+        ...(Array.isArray(args.appendNodes) ? { appendNodes: args.appendNodes } : {}),
+      }
+    );
+    return {
+      ok: true,
+      threadId: targetRaw,
+      surfaceId,
+      mode,
+      ...(res.removed ? { removed: true } : {}),
+      ...(res.surface ? { title: res.surface.title, updatedAt: res.surface.updated_at } : {}),
+    };
   }
 
   if (name === "bridge_close_session") {

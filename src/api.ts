@@ -2,6 +2,8 @@ import type {
   BoardItem,
   ClaudeCodeImportPreview,
   ClaudePermMode,
+  DecisionFlag,
+  DiagnosticsReport,
   DirectoryListing,
   EffortLevel,
   GitSnapshot,
@@ -10,15 +12,19 @@ import type {
   IdleCompactSettings,
   AppSettings,
   AppSettingsPatch,
+  PermissionRequestItem,
   PushStatus,
   LocalClaudeSessionSummary,
   ProjectEnvReport,
   ProjectGroup,
   ProjectRecord,
   SessionLink,
+  SurfaceActionRequest,
+  SurfaceBlockRecord,
   ProjectWorkspaceDetails,
   Provider,
   ProviderInfo,
+  ReviewQueueItem,
   ScheduleRecord,
   ThreadArtifactItem,
   ThreadContextReport,
@@ -29,6 +35,9 @@ import type {
   UsageReport,
   UsageLimitsReport,
   CliVersionsReport,
+  WatchdogAlert,
+  WorktreeMergePreview,
+  WorktreeMergeResult,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -205,14 +214,49 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  getThreadDetail: (id: string) =>
+  getThreadDetail: (id: string, signal?: AbortSignal) =>
     req<{
       thread: ThreadRecord;
       project: ProjectRecord;
       turns: TurnRecord[];
       handoffs: HandoffRecord[];
       links?: SessionLink[];
-    }>(`/api/threads/${id}`),
+      pendingPermissions?: PermissionRequestItem[];
+      decisionFlags?: DecisionFlag[];
+      surfaces?: SurfaceBlockRecord[];
+      watchdogAlert?: WatchdogAlert | null;
+      diagnostics?: DiagnosticsReport | null;
+    }>(`/api/threads/${id}`, signal ? { signal } : undefined),
+
+  runDiagnostics: (threadId: string) =>
+    req<{ ok: boolean; diagnostics: DiagnosticsReport | null }>(`/api/threads/${threadId}/diagnostics/run`, {
+      method: "POST",
+    }),
+
+  dismissWatchdogAlert: (threadId: string) =>
+    req<{ ok: boolean }>(`/api/threads/${threadId}/watchdog/dismiss`, {
+      method: "POST",
+    }),
+
+  dismissDecisionFlag: (threadId: string, flagId?: string) =>
+    req<{ ok: boolean; decisionFlags: DecisionFlag[] }>(`/api/threads/${threadId}/decision-flags/dismiss`, {
+      method: "POST",
+      body: JSON.stringify(flagId ? { flagId } : {}),
+    }),
+
+  sendSurfaceAction: (threadId: string, surfaceId: string, body: SurfaceActionRequest) =>
+    req<{
+      ok: boolean;
+      surface?: SurfaceBlockRecord;
+      dismissed?: boolean;
+      dispatched?: boolean;
+      queued?: boolean;
+      position?: number;
+      steered?: boolean;
+    }>(`/api/threads/${threadId}/surfaces/${encodeURIComponent(surfaceId)}/action`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   updateThread: (
     id: string,
@@ -366,8 +410,24 @@ export const api = {
 
   getBoard: () => req<{ items: BoardItem[]; schedules: ScheduleRecord[] }>("/api/board"),
 
-  getProjectFile: (projectId: string, filePath: string) =>
-    req<{
+  getReviewQueue: () => req<{ items: ReviewQueueItem[] }>("/api/review-queue"),
+
+  getWorktreeMergePreview: (threadId: string) =>
+    req<{ preview: WorktreeMergePreview }>(`/api/threads/${threadId}/worktree/merge-preview`),
+
+  mergeWorktree: (
+    threadId: string,
+    body: { mode?: "merge" | "squash"; cleanup?: boolean; commitMessage?: string }
+  ) =>
+    req<WorktreeMergeResult>(`/api/threads/${threadId}/worktree/merge`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  getProjectFile: (projectId: string, filePath: string, threadId?: string) => {
+    const params = new URLSearchParams({ path: filePath });
+    if (threadId) params.set("threadId", threadId);
+    return req<{
       path: string;
       absPath?: string;
       size?: number;
@@ -376,7 +436,8 @@ export const api = {
       redacted?: boolean;
       content: string;
       rawUrl?: string;
-    }>(`/api/projects/${projectId}/file?path=${encodeURIComponent(filePath)}`),
+    }>(`/api/projects/${projectId}/file?${params.toString()}`);
+  },
 
   readLocalFile: (absPath: string) =>
     req<{

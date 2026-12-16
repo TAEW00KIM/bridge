@@ -345,6 +345,7 @@ interface TurnAttachOptions {
   onDelta?: AdapterRunOptions["onDelta"];
   onThinking?: AdapterRunOptions["onThinking"];
   onTool?: AdapterRunOptions["onTool"];
+  onCompactState?: AdapterRunOptions["onCompactState"];
   onPermissionRequest?: AdapterRunOptions["onPermissionRequest"];
   onSettled: (result: AdapterRunResult) => void;
 }
@@ -470,11 +471,19 @@ function attachTurnHandler(
   let aborted = false;
   let errorMessage = "";
   let usage: TurnUsage = {};
+  let isCompacting = false;
   let settled = false;
+
+  const clearCompacting = (meta?: { trigger?: string; preTokens?: number }) => {
+    if (!isCompacting) return;
+    isCompacting = false;
+    turnOpts.onCompactState?.(false, meta);
+  };
 
   const completeTurn = (keepAlive: boolean) => {
     if (settled) return;
     settled = true;
+    clearCompacting();
     clearTimeout(timeoutTimer);
     if (turnOpts.signal) turnOpts.signal.removeEventListener("abort", onAbort);
     activeWorker.activeTurn = null;
@@ -591,6 +600,37 @@ function attachTurnHandler(
           updatedAt: new Date().toISOString(),
         });
         return;
+      }
+
+      if (type === "system" && obj.subtype === "status") {
+        const st = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+        if (st === "compacting") {
+          if (!isCompacting) {
+            isCompacting = true;
+            turnOpts.onCompactState?.(true, { trigger: "auto" });
+          }
+        } else {
+          clearCompacting();
+        }
+        return;
+      }
+
+      if (type === "system" && obj.subtype === "compact_boundary") {
+        const meta = (obj.compact_metadata && typeof obj.compact_metadata === "object"
+          ? obj.compact_metadata
+          : {}) as Record<string, unknown>;
+        const trigger = typeof meta.trigger === "string" ? meta.trigger : undefined;
+        const preTokens = typeof meta.pre_tokens === "number" ? meta.pre_tokens : undefined;
+        if (isCompacting) {
+          clearCompacting({ trigger, preTokens });
+        } else {
+          turnOpts.onCompactState?.(false, { trigger, preTokens });
+        }
+        return;
+      }
+
+      if (isCompacting && (type === "stream_event" || type === "assistant")) {
+        clearCompacting();
       }
 
       if (type === "control_request") {
@@ -884,6 +924,19 @@ function buildClaudeUserContent(prompt: string, images?: string[]) {
   return blocks;
 }
 
+/** Permission flags: the verifier and read-only runs stay on an allow list; primary runs use the thread's mode. */
+export function claudePermissionArgs(
+  opts: Pick<AdapterRunOptions, "role" | "readOnly" | "allowTests" | "claudePermMode">
+): string[] {
+  if (opts.role === "verifier" || opts.readOnly) {
+    const args = ["--permission-mode", "dontAsk", "--disallowedTools", "Write,Edit,NotebookEdit"];
+    const allowList = opts.allowTests ? [...VERIFIER_BASE_TOOLS, ...VERIFIER_TEST_TOOLS] : VERIFIER_BASE_TOOLS;
+    for (const tool of allowList) args.push("--allowedTools", tool);
+    return args;
+  }
+  return ["--permission-mode", opts.claudePermMode || "auto", "--permission-prompt-tool", "stdio"];
+}
+
 function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): WarmClaudeWorker {
   evictIdleWorkersIfNeeded();
   const localClaude = path.join(os.homedir(), ".local/bin/claude");
@@ -914,18 +967,8 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
     args.push("--append-system-prompt", opts.projectInstructions.trim());
   }
 
-  if (opts.role === "verifier" || opts.readOnly) {
-    args.push("--permission-mode", "dontAsk");
-    args.push("--disallowedTools", "Write,Edit,NotebookEdit");
-    const allowList = opts.allowTests
-      ? [...VERIFIER_BASE_TOOLS, ...VERIFIER_TEST_TOOLS]
-      : VERIFIER_BASE_TOOLS;
-    for (const tool of allowList) {
-      args.push("--allowedTools", tool);
-    }
-  } else {
-    args.push("--permission-mode", opts.claudePermMode || "auto");
-    args.push("--permission-prompt-tool", "stdio");
+  args.push(...claudePermissionArgs(opts));
+  if (!(opts.role === "verifier" || opts.readOnly)) {
     const bridgeMcpCfg = ensureBridgeMcpConfig(opts.threadId);
     if (bridgeMcpCfg) {
       args.push("--mcp-config", bridgeMcpCfg);
@@ -941,9 +984,9 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
 
   const cleanEnv = { ...process.env };
   delete cleanEnv.ANTHROPIC_API_KEY;
-  // Pin Claude to 1M context window with 70% (~700k) autocompact threshold
+  // Pin Claude to 1M context window with 50% (~500k) autocompact threshold
   cleanEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT = "0";
-  cleanEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = "70";
+  cleanEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = "50";
 
   const child = spawn(claudeBin, args, {
     cwd: opts.cwd,
@@ -1060,7 +1103,7 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
       obj.type === "assistant" ||
       obj.type === "control_request" ||
       obj.type === "result" ||
-      (obj.type === "system" && obj.subtype === "status" && obj.status === "requesting");
+      (obj.type === "system" && obj.subtype === "status" && (obj.status === "requesting" || obj.status === "compacting"));
 
     if (isAsyncTurnEvent) {
       const note = worker.lastBgNotification;
@@ -1088,6 +1131,7 @@ function spawnWarmClaudeWorker(opts: AdapterRunOptions, configKey: string): Warm
           onDelta: sink.onDelta,
           onThinking: sink.onThinking,
           onTool: sink.onTool,
+          onCompactState: sink.onCompactState,
           onPermissionRequest: sink.onPermissionRequest,
           onSettled: sink.onComplete,
         });
@@ -1262,6 +1306,7 @@ export async function runClaudeAdapter(opts: AdapterRunOptions): Promise<Adapter
       onDelta: opts.onDelta,
       onThinking: opts.onThinking,
       onTool: opts.onTool,
+      onCompactState: opts.onCompactState,
       onPermissionRequest: opts.onPermissionRequest,
       onSettled: resolve,
     });

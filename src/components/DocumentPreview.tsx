@@ -4,7 +4,11 @@ import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import { ArrowLeft, Check, Code2, Copy, Download, ExternalLink, Eye, FileCode2, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import { useI18n } from "../i18n";
+import { parseInlineCodeUrl } from "../utils/inlineLink";
 import { openFileContextMenu } from "./FileContextMenu";
+
+const InsideDocPreContext = React.createContext<boolean>(false);
+const InsideDocAnchorContext = React.createContext<boolean>(false);
 
 export interface PreviewFileData {
   path: string;
@@ -392,6 +396,11 @@ export function DocumentPreview({
 
   const mdComponents = useMemo(
     () => ({
+      pre: ({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) => (
+        <InsideDocPreContext.Provider value={true}>
+          <pre {...props}>{children}</pre>
+        </InsideDocPreContext.Provider>
+      ),
       a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
         if (!href) return <a>{children}</a>;
         if (!href.startsWith("#") && !/^(https?:|mailto:|tel:|data:|javascript:|conversation:)/i.test(href)) {
@@ -403,37 +412,45 @@ export function DocumentPreview({
             // keep raw
           }
           return (
-            <a
-              href={href}
-              onClick={(e) => {
-                e.preventDefault();
-                onOpenFilePath?.(clean);
-              }}
-            >
-              {children}
-            </a>
+            <InsideDocAnchorContext.Provider value={true}>
+              <a
+                href={href}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenFilePath?.(clean);
+                }}
+              >
+                {children}
+              </a>
+            </InsideDocAnchorContext.Provider>
           );
         }
         if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(href) && onOpenBrowserUrl) {
           return (
-            <a
-              href={href}
-              onClick={(e) => {
-                e.preventDefault();
-                onOpenBrowserUrl(href);
-              }}
-            >
-              {children}
-            </a>
+            <InsideDocAnchorContext.Provider value={true}>
+              <a
+                href={href}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenBrowserUrl(href);
+                }}
+              >
+                {children}
+              </a>
+            </InsideDocAnchorContext.Provider>
           );
         }
         return (
-          <a href={href} target="_blank" rel="noreferrer">
-            {children}
-          </a>
+          <InsideDocAnchorContext.Provider value={true}>
+            <a href={href} target="_blank" rel="noreferrer">
+              {children}
+            </a>
+          </InsideDocAnchorContext.Provider>
         );
       },
       code: ({ className, children, ...props }: React.HTMLAttributes<HTMLElement>) => {
+        const insidePre = React.useContext(InsideDocPreContext);
+        const insideAnchor = React.useContext(InsideDocAnchorContext);
         const match = /language-([\w-]+)/.exec(className || "");
         const text = String(children ?? "").replace(/\n$/, "");
         if (match && hljs.getLanguage(match[1])) {
@@ -442,6 +459,36 @@ export function DocumentPreview({
             return <code className={`hljs ${className || ""}`} dangerouslySetInnerHTML={{ __html: html }} />;
           } catch {
             // fallback
+          }
+        }
+        if (!insidePre && !insideAnchor && !className) {
+          const raw =
+            typeof children === "string"
+              ? children
+              : Array.isArray(children) && children.every((c) => typeof c === "string")
+                ? children.join("")
+                : "";
+          const url = parseInlineCodeUrl(raw);
+          if (url) {
+            if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(url) && onOpenBrowserUrl) {
+              return (
+                <a
+                  href={url}
+                  className="md-code-link"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onOpenBrowserUrl(url);
+                  }}
+                >
+                  {url}
+                </a>
+              );
+            }
+            return (
+              <a href={url} className="md-code-link" target="_blank" rel="noreferrer">
+                {url}
+              </a>
+            );
           }
         }
         return (

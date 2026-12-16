@@ -9,16 +9,24 @@ import { runCodexAdapter } from "./adapters/codex.js";
 import { emitLocalNotification, notify, sendPushNotification } from "./notify.js";
 import { buildFallbackTitle, generateSmartSessionTitle } from "./title-gen.js";
 import { ParentReportQueue, STATUS_LABEL, type ChildReportStatus } from "./parent-report.js";
+import { formatDiagnosticsForVerify, runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
+import { evaluateTurnWatchdog, type WatchdogAlert } from "./watchdog.js";
+import { isRetryableProviderFailure, pickFallbackTarget } from "./fallback.js";
+import { getSettings } from "./settings.js";
+import type { DecisionFlag } from "./decision-flags.js";
+import type { UsageLimitsReport } from "./usage-limits.js";
 import type {
   AdapterRunOptions,
   AdapterRunResult,
   AsyncTurnSink,
+  CompactingInfo,
   PermissionRequestItem,
   Provider,
   RuntimeInitMeta,
   SessionLinkRecord,
   StreamEvent,
   SubagentSummary,
+  SurfaceBlockRecord,
   ThreadRecord,
   ToolEventItem,
   TurnRecord,
@@ -128,7 +136,15 @@ export class Orchestrator {
   private activeRuns = new Map<string, Promise<void>>();
   private liveTurnStates = new Map<
     string,
-    { threadId: string; response: string; thinking_text: string; tool_events_json: string; subagents: SubagentSummary[] }
+    {
+      threadId: string;
+      startedAt: number;
+      response: string;
+      thinking_text: string;
+      tool_events_json: string;
+      subagents: SubagentSummary[];
+      liveTool: { id: string; name: string; summary: string; startedAt: string } | null;
+    }
   >();
   private pendingForks = new Map<string, { role: "primary" | "verifier"; sourceSid: string }>();
   private runtimeMetas = new Map<string, Partial<Record<Provider, RuntimeInitMeta>>>();
@@ -144,7 +160,11 @@ export class Orchestrator {
 
   private runLastTurn = new Map<AbortSignal, TurnRecord>();
   private runOrigins = new Map<AbortController, RunOrigin>();
+  private inTurnCompacting = new Map<string, CompactingInfo>();
+  private activeWatchdogAlerts = new Map<string, WatchdogAlert>();
+  private dismissedWatchdogIds = new Set<string>();
   private extraBusyCheck: ((threadId: string) => boolean) | null = null;
+  private usageLimitsProvider: (() => UsageLimitsReport | null) | null = null;
   readonly parentReports: ParentReportQueue;
 
   constructor(private db: BridgeDB) {
@@ -197,6 +217,11 @@ export class Orchestrator {
     this.extraBusyCheck = fn;
   }
 
+  /** Supplies cached provider usage limits for quota-aware fallback routing. */
+  setUsageLimitsProvider(fn: (() => UsageLimitsReport | null) | null) {
+    this.usageLimitsProvider = fn;
+  }
+
   flushParentReports(threadId: string) {
     void this.parentReports.flush(threadId);
   }
@@ -226,6 +251,8 @@ export class Orchestrator {
    * and reports this run's outcome upward. Runs started by a child report never report upward (loop guard).
    */
   private onRunFinished(threadId: string, ctrl: AbortController, lastTurn?: TurnRecord | null) {
+    this.setInTurnCompacting(threadId, false);
+    this.clearWatchdogAlert(threadId);
     const origin = this.runOrigins.get(ctrl) ?? "user";
     this.runOrigins.delete(ctrl);
     const turn = lastTurn ?? this.runLastTurn.get(ctrl.signal) ?? null;
@@ -377,6 +404,29 @@ export class Orchestrator {
     return [];
   }
 
+  getLiveRunMeta(threadId: string): {
+    runStartedAt: string | null;
+    liveTool: { name: string; summary: string; startedAt: string } | null;
+  } {
+    let earliest: number | null = null;
+    let liveTool: { name: string; summary: string; startedAt: string } | null = null;
+    for (const entry of this.liveTurnStates.values()) {
+      if (entry.threadId !== threadId) continue;
+      if (earliest === null || entry.startedAt < earliest) earliest = entry.startedAt;
+      if (entry.liveTool) {
+        liveTool = {
+          name: entry.liveTool.name,
+          summary: entry.liveTool.summary,
+          startedAt: entry.liveTool.startedAt,
+        };
+      }
+    }
+    return {
+      runStartedAt: earliest !== null ? new Date(earliest).toISOString() : null,
+      liveTool,
+    };
+  }
+
   getPendingPermissions(threadId: string): PermissionRequestItem[] {
     const out: PermissionRequestItem[] = [];
     for (const p of this.pendingPermissions.values()) {
@@ -488,9 +538,86 @@ export class Orchestrator {
     this.emit(threadId, { type: "turn_done", threadId, turn });
   }
 
+  getCompactingInfo(threadId: string): CompactingInfo | null {
+    return this.inTurnCompacting.get(threadId) ?? null;
+  }
+
+  getCompactingThreadIds(): string[] {
+    return Array.from(this.inTurnCompacting.keys());
+  }
+
+  emitCompactState(threadId: string, compacting: CompactingInfo | null) {
+    this.emit(threadId, { type: "compact_state", threadId, compacting });
+  }
+
+  emitDecisionFlags(threadId: string, flags: DecisionFlag[]) {
+    this.emit(threadId, { type: "decision_flags", threadId, flags });
+  }
+
+  emitSurfaceUpsert(threadId: string, surface: SurfaceBlockRecord) {
+    this.emit(threadId, { type: "surface_upsert", threadId, surface });
+  }
+
+  emitSurfaceRemoved(threadId: string, surfaceId: string) {
+    this.emit(threadId, { type: "surface_removed", threadId, surfaceId });
+  }
+
+  emitDiagnostics(threadId: string, report: DiagnosticsReport | null) {
+    this.emit(threadId, { type: "diagnostics", threadId, report });
+  }
+
+  getWatchdogAlert(threadId: string): WatchdogAlert | null {
+    return this.activeWatchdogAlerts.get(threadId) ?? null;
+  }
+
+  dismissWatchdogAlert(threadId: string) {
+    const cur = this.activeWatchdogAlerts.get(threadId);
+    if (cur) {
+      this.dismissedWatchdogIds.add(cur.id);
+      if (this.dismissedWatchdogIds.size > 300) {
+        const oldest = this.dismissedWatchdogIds.values().next().value;
+        if (oldest !== undefined) this.dismissedWatchdogIds.delete(oldest);
+      }
+      this.activeWatchdogAlerts.delete(threadId);
+      this.emit(threadId, { type: "watchdog_alert", threadId, alert: null });
+    }
+  }
+
+  clearWatchdogAlert(threadId: string) {
+    if (this.activeWatchdogAlerts.delete(threadId)) {
+      this.emit(threadId, { type: "watchdog_alert", threadId, alert: null });
+    }
+  }
+
+  private checkWatchdog(threadId: string, turnId: string, tools: ToolEventItem[]) {
+    const alert = evaluateTurnWatchdog({ threadId, turnId, tools });
+    if (!alert) return;
+    if (this.dismissedWatchdogIds.has(alert.id)) return;
+    const prev = this.activeWatchdogAlerts.get(threadId);
+    if (prev && prev.id === alert.id && prev.toolCount === alert.toolCount) return;
+    this.activeWatchdogAlerts.set(threadId, alert);
+    this.emit(threadId, { type: "watchdog_alert", threadId, alert });
+  }
+
+  private setInTurnCompacting(threadId: string, compacting: boolean, meta?: { trigger?: string; preTokens?: number }) {
+    if (compacting) {
+      const existing = this.inTurnCompacting.get(threadId);
+      const next: CompactingInfo = {
+        reason: meta?.trigger === "manual" ? "manual" : "auto_cli",
+        startedAt: existing?.startedAt ?? new Date().toISOString(),
+        contextTokens: meta?.preTokens ?? existing?.contextTokens,
+      };
+      this.inTurnCompacting.set(threadId, next);
+      this.emitCompactState(threadId, next);
+    } else if (this.inTurnCompacting.delete(threadId)) {
+      this.emitCompactState(threadId, null);
+    }
+  }
+
   private emit(threadId: string, event: StreamEvent) {
     if (
       event.type === "run_state" ||
+      event.type === "compact_state" ||
       event.type === "thread_updated" ||
       event.type === "permission_request" ||
       event.type === "permission_resolved"
@@ -688,15 +815,29 @@ export class Orchestrator {
       let liveThinking = "";
       const liveEntry = {
         threadId: thread.id,
+        startedAt: Date.now(),
         response: "",
         thinking_text: "",
         tool_events_json: "[]",
         subagents: [] as SubagentSummary[],
+        liveTool: null as { id: string; name: string; summary: string; startedAt: string } | null,
       };
       this.liveTurnStates.set(turn.id, liveEntry);
       const syncLiveTools = () => {
         liveEntry.tool_events_json = JSON.stringify(liveTools);
         liveEntry.subagents = extractSubagentsFromTools(liveTools, true);
+        const lastRunning = [...liveTools].reverse().find((t) => t.status === "running");
+        if (lastRunning) {
+          const prevSame = liveEntry.liveTool?.id === lastRunning.id;
+          liveEntry.liveTool = {
+            id: lastRunning.id,
+            name: lastRunning.name,
+            summary: lastRunning.summary,
+            startedAt: prevSame ? liveEntry.liveTool!.startedAt : new Date().toISOString(),
+          };
+        } else {
+          liveEntry.liveTool = null;
+        }
       };
 
       const turnAllowedScopes = new Set<string>();
@@ -741,10 +882,14 @@ export class Orchestrator {
             this.emitGlobal({ type: "threads_changed", threadId: thread.id });
           }
         },
+        onCompactState: (compacting, meta) => {
+          this.setInTurnCompacting(thread.id, compacting, meta);
+        },
         onPermissionRequest,
         onComplete: (result) => {
           let finishedTurn: TurnRecord | null = null;
           try {
+            this.setInTurnCompacting(thread.id, false);
             this.clearThreadPermissions(thread.id);
             this.liveTurnStates.delete(turn.id);
             if (this.activeControllers.get(thread.id) === controller) {
@@ -952,32 +1097,46 @@ export class Orchestrator {
     let liveThinking = "";
     const liveEntry = {
       threadId: thread.id,
+      startedAt: Date.now(),
       response: "",
       thinking_text: "",
       tool_events_json: "[]",
       subagents: [] as SubagentSummary[],
+      liveTool: null as { id: string; name: string; summary: string; startedAt: string } | null,
     };
     this.liveTurnStates.set(turn.id, liveEntry);
     const syncLiveTools = () => {
       liveEntry.tool_events_json = JSON.stringify(liveTools);
       liveEntry.subagents = extractSubagentsFromTools(liveTools, true);
+      const lastRunning = [...liveTools].reverse().find((t) => t.status === "running");
+      if (lastRunning) {
+        const prevSame = liveEntry.liveTool?.id === lastRunning.id;
+        liveEntry.liveTool = {
+          id: lastRunning.id,
+          name: lastRunning.name,
+          summary: lastRunning.summary,
+          startedAt: prevSame ? liveEntry.liveTool!.startedAt : new Date().toISOString(),
+        };
+      } else {
+        liveEntry.liveTool = null;
+      }
     };
 
     const turnAllowedScopes = new Set<string>();
     const onPermissionRequest = this.createPermissionHandler(thread, turn.id, turnAllowedScopes);
 
-    const makeAdapterCallbacks = () => ({
+    const makeAdapterCallbacks = (targetProvider: Provider = provider, persistSessionId = true) => ({
       onInit: (sid: string, meta?: RuntimeInitMeta) => {
         // 포크 성공으로 새 세션 ID를 발급받은 시점에만 pendingFork 해제
-        if (useFork && sid && sid !== pendingFork!.sourceSid) {
+        if (persistSessionId && useFork && sid && sid !== pendingFork!.sourceSid) {
           this.pendingForks.delete(forkKey);
         }
         if (meta) {
           const cur = this.runtimeMetas.get(thread.project_id) ?? {};
-          cur[provider] = meta;
+          cur[targetProvider] = meta;
           this.runtimeMetas.set(thread.project_id, cur);
         }
-        if (!useFork || (sid && sid !== pendingFork!.sourceSid)) {
+        if (persistSessionId && (!useFork || (sid && sid !== pendingFork!.sourceSid))) {
           const patch = role === "primary" ? { primary_sid: sid } : { verifier_sid: sid };
           const updated = this.db.updateThread(thread.id, patch);
           if (updated) {
@@ -985,7 +1144,7 @@ export class Orchestrator {
             this.emit(thread.id, { type: "thread_updated", thread: updated });
           }
         }
-        this.emit(thread.id, { type: "init", threadId: thread.id, turnId: turn.id, sessionId: sid, provider });
+        this.emit(thread.id, { type: "init", threadId: thread.id, turnId: turn.id, sessionId: sid, provider: targetProvider });
       },
       onDelta: (delta: string) => {
         liveText += delta;
@@ -1006,9 +1165,13 @@ export class Orchestrator {
         else liveTools.push(compactTool);
         syncLiveTools();
         this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
+        this.checkWatchdog(thread.id, turn.id, liveTools);
         if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
           this.emitGlobal({ type: "threads_changed", threadId: thread.id });
         }
+      },
+      onCompactState: (compacting: boolean, meta?: { trigger?: string; preTokens?: number }) => {
+        this.setInTurnCompacting(thread.id, compacting, meta);
       },
       onPermissionRequest,
       onBackgroundWakeup:
@@ -1085,10 +1248,87 @@ export class Orchestrator {
       };
     }
 
+    let usedFallback = false;
+    const appModels = getSettings().models;
+    if (
+      role === "primary" &&
+      !signal.aborted &&
+      !result.aborted &&
+      appModels.autoFallback &&
+      isRetryableProviderFailure({
+        ok: !result.isError,
+        aborted: result.aborted,
+        errorMessage: result.errorMessage,
+        response: result.response || liveText,
+      })
+    ) {
+      const target = pickFallbackTarget({
+        failedProvider: provider,
+        fallbackOrder: appModels.fallbackOrder,
+        modelDefaults: {
+          claude: appModels.claude,
+          agy: appModels.agy,
+          codex: appModels.codex,
+        },
+        usageLimits: this.usageLimitsProvider?.() ?? null,
+      });
+      if (target) {
+        usedFallback = true;
+        this.emit(thread.id, {
+          type: "fallback_triggered",
+          threadId: thread.id,
+          turnId: turn.id,
+          fromProvider: provider,
+          toProvider: target.provider,
+          toModel: target.model,
+          reason: target.reason,
+        });
+        const notice = `\n\n[한도/일시 오류 감지: ${provider} -> ${target.provider}(${target.model}, ${target.reason})로 대화 맥락을 이어받아 자동 폴백합니다.]\n\n`;
+        liveText += notice;
+        liveEntry.response = liveText;
+        this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
+
+        const carryoverPrompt = this.buildCarryoverPrompt(
+          thread.id,
+          prompt,
+          target.provider === "claude" ? [] : extraDirs,
+          target.provider === "claude" ? "" : projectInstructions,
+          turn.id
+        );
+        const fbResult = await runProvider(target.provider, {
+          threadId: thread.id,
+          cwd,
+          prompt: carryoverPrompt,
+          model: target.model,
+          effort,
+          images,
+          role,
+          sessionId: null,
+          forkSession: false,
+          allowTests: Boolean(thread.allow_tests),
+          readOnly: false,
+          steer: false,
+          claudePermMode: thread.claude_perm_mode,
+          extraDirs,
+          projectInstructions: projectInstructions || undefined,
+          signal,
+          ...makeAdapterCallbacks(target.provider, false),
+        });
+        result = {
+          ...fbResult,
+          sessionId: result.sessionId,
+          response: keepStreamedText(fbResult.response, liveText),
+          thinkingText: fbResult.thinkingText || liveThinking,
+          toolEvents: fbResult.toolEvents.length > 0 ? fbResult.toolEvents : liveTools,
+        };
+      }
+    }
+
     this.clearThreadPermissions(thread.id, turn.id);
     this.liveTurnStates.delete(turn.id);
 
     if (
+      !usedFallback &&
       result.sessionId &&
       (!useFork || result.sessionId !== pendingFork!.sourceSid) &&
       result.sessionId !== (role === "primary" ? thread.primary_sid : thread.verifier_sid)
@@ -1168,6 +1408,11 @@ export class Orchestrator {
         ? `현재 git diff (tracked 파일 기준):\n\`\`\`diff\n${git.diff.slice(0, 24000)}\n\`\`\``
         : "tracked 파일의 uncommitted git diff는 없습니다(신규 untracked 파일이 있으면 위 status 목록의 파일을 직접 읽어 확인하세요)."
       : "";
+    const diagReport =
+      git.isGit && git.changedFiles.length > 0
+        ? await runProjectDiagnostics(cwd, git.changedFiles).catch(() => null)
+        : null;
+    const diagSection = formatDiagnosticsForVerify(diagReport);
 
     return [
       `[교차 검증 요청 - 라운드 ${round}]`,
@@ -1178,6 +1423,7 @@ export class Orchestrator {
       "",
       statusSection,
       diffSection,
+      diagSection,
       "",
       "검증 규칙:",
       "1. 첫 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: REVISE` 중 하나를 적으세요.",

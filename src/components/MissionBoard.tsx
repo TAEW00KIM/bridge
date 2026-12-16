@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Clock, LayoutGrid, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, Clock, GitBranch, LayoutGrid, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { type Lang, tr, useI18n } from "../i18n";
-import type { BoardItem, ProjectRecord, ScheduleRecord } from "../types";
+import type { BoardItem, ProjectRecord, ReviewQueueItem, ScheduleRecord } from "../types";
 
 interface MissionBoardProps {
   projects: ProjectRecord[];
   onSelectThread: (threadId: string) => void;
+  onOpenThreadDiff?: (threadId: string) => void;
   onClose: () => void;
 }
 
@@ -35,10 +36,12 @@ function formatPermOptionLabel(label: string, lang: Lang): string {
   return label;
 }
 
-export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoardProps) {
+export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClose }: MissionBoardProps) {
   const { lang, t } = useI18n();
-  const [tab, setTab] = useState<"board" | "schedules">("board");
+  const [tab, setTab] = useState<"board" | "review" | "schedules">("board");
   const [items, setItems] = useState<BoardItem[]>([]);
+  const [reviewItems, setReviewItems] = useState<ReviewQueueItem[]>([]);
+  const [reviewFilter, setReviewFilter] = useState<"all" | "flags" | "worktree">("all");
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -46,6 +49,7 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
   // Quick parallel spawn bar (swarm-style multi-worker dispatch)
   const [spawnProjId, setSpawnProjId] = useState(() => projects[0]?.id || "");
   const [spawnPrompt, setSpawnPrompt] = useState("");
+  const [spawnUseWorktree, setSpawnUseWorktree] = useState(true);
   const [spawning, setSpawning] = useState(false);
 
   // Schedule form
@@ -58,7 +62,10 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
 
   const loadBoard = useCallback(async () => {
     try {
-      const res = await api.getBoard();
+      const [res, reviewRes] = await Promise.all([
+        api.getBoard(),
+        api.getReviewQueue().catch(() => ({ items: [] as ReviewQueueItem[] })),
+      ]);
       const sorted = [...res.items].sort((a, b) => {
         const wa = Number(Boolean(a.thread.waitingApproval));
         const wb = Number(Boolean(b.thread.waitingApproval));
@@ -72,6 +79,7 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
         return b.thread.updated_at.localeCompare(a.thread.updated_at);
       });
       setItems(sorted);
+      setReviewItems(reviewRes.items);
       setSchedules(res.schedules);
       setErr("");
     } catch (ex) {
@@ -122,8 +130,9 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
         title: spawnPrompt.trim().slice(0, 36),
         mode: proj.default_mode,
         primary_provider: proj.default_provider,
-        primary_effort: "high",
+        primary_effort: proj.default_provider === "claude" ? "medium" : "high",
         auto_verify: proj.default_mode === "pair",
+        use_worktree: spawnUseWorktree,
       });
       await api.sendMessage(created.thread.id, {
         prompt: spawnPrompt.trim(),
@@ -182,6 +191,11 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
             <button type="button" className={tab === "board" ? "active" : ""} onClick={() => setTab("board")}>
               {t("세션 보드", "Sessions")}
             </button>
+            <button type="button" className={tab === "review" ? "active" : ""} onClick={() => setTab("review")}>
+              {reviewItems.length > 0
+                ? t(`리뷰 큐 (${reviewItems.length})`, `Review Queue (${reviewItems.length})`)
+                : t("리뷰 큐", "Review Queue")}
+            </button>
             <button type="button" className={tab === "schedules" ? "active" : ""} onClick={() => setTab("schedules")}>
               {t("예약 작업", "Schedules")}
             </button>
@@ -221,6 +235,14 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
                 value={spawnPrompt}
                 onChange={(e) => setSpawnPrompt(e.target.value)}
               />
+              <label className="mission-wt-check" title={t("독립 git worktree 브랜치에서 격리 실행", "Run isolated in a git worktree branch")}>
+                <input
+                  type="checkbox"
+                  checked={spawnUseWorktree}
+                  onChange={(e) => setSpawnUseWorktree(e.target.checked)}
+                />
+                <span>{t("워크트리", "Worktree")}</span>
+              </label>
               <button type="submit" className="primary-btn" disabled={spawning || !spawnPrompt.trim()}>
                 <Plus size={13} />
                 <span>{t("실행", "Run")}</span>
@@ -287,6 +309,158 @@ export function MissionBoard({ projects, onSelectThread, onClose }: MissionBoard
               </div>
             )}
           </>
+        )}
+
+        {tab === "review" && (
+          <div className="review-queue-wrap">
+            <div className="review-queue-filter-bar">
+              <div className="quiet-tabs">
+                <button
+                  type="button"
+                  className={reviewFilter === "all" ? "active" : ""}
+                  onClick={() => setReviewFilter("all")}
+                >
+                  {t(`전체 (${reviewItems.length})`, `All (${reviewItems.length})`)}
+                </button>
+                <button
+                  type="button"
+                  className={reviewFilter === "flags" ? "active" : ""}
+                  onClick={() => setReviewFilter("flags")}
+                >
+                  {t(
+                    `결정 주의 (${reviewItems.filter((r) => r.decisionFlags.length > 0).length})`,
+                    `Flagged (${reviewItems.filter((r) => r.decisionFlags.length > 0).length})`
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={reviewFilter === "worktree" ? "active" : ""}
+                  onClick={() => setReviewFilter("worktree")}
+                >
+                  {t(
+                    `워크트리 (${reviewItems.filter((r) => r.isWorktree).length})`,
+                    `Worktrees (${reviewItems.filter((r) => r.isWorktree).length})`
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const filtered = reviewItems.filter((item) => {
+                if (reviewFilter === "flags") return item.decisionFlags.length > 0;
+                if (reviewFilter === "worktree") return item.isWorktree;
+                return true;
+              });
+              if (filtered.length === 0) {
+                return (
+                  <div className="empty-state">
+                    {t(
+                      "현재 검토가 필요한 변경 사항이나 미해결 결정이 없습니다.",
+                      "No pending changes or unresolved decisions to review."
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div className="review-queue-list">
+                  {filtered.map((item) => (
+                    <div key={item.thread.id} className="review-queue-row">
+                      <div className="review-queue-head">
+                        <div className="review-queue-title-wrap">
+                          <span className="review-queue-proj">{item.project?.name || ""}</span>
+                          <strong className="review-queue-title">{item.thread.title}</strong>
+                          {item.git.isGit && item.git.branch && (
+                            <span className="review-queue-branch">
+                              <GitBranch size={11} />
+                              <span>{item.git.branch}</span>
+                            </span>
+                          )}
+                          {item.latestVerdict && (
+                            <span className={`review-queue-verdict v-${item.latestVerdict}`}>
+                              {item.latestVerdict.toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <span className="mission-row-time">{formatRelTime(item.thread.updated_at, lang)}</span>
+                      </div>
+
+                      <div className="review-queue-stats">
+                        <span>
+                          {shortProvider(item.thread.primary_provider)} ({item.thread.primary_model})
+                        </span>
+                        {item.git.changedCount > 0 && (
+                          <span>
+                            {t(`변경 파일 ${item.git.changedCount}개`, `${item.git.changedCount} changed file(s)`)}
+                          </span>
+                        )}
+                        {item.git.aheadCount > 0 && (
+                          <span>
+                            {t(`워크트리 커밋 ${item.git.aheadCount}개`, `${item.git.aheadCount} commit(s) ahead`)}
+                          </span>
+                        )}
+                        {item.decisionFlags.length > 0 && (
+                          <span className="review-queue-flag-count">
+                            <AlertTriangle size={11} />
+                            {t(`결정 주의 ${item.decisionFlags.length}건`, `${item.decisionFlags.length} flag(s)`)}
+                          </span>
+                        )}
+                      </div>
+
+                      {item.decisionFlags.length > 0 && (
+                        <ul className="review-queue-flags">
+                          {item.decisionFlags.map((flag) => (
+                            <li key={flag.id}>
+                              <strong>{flag.label}</strong>: {flag.excerpt}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {item.git.changedFiles.length > 0 && (
+                        <div className="review-queue-files">
+                          {item.git.changedFiles.slice(0, 5).join(", ")}
+                          {item.git.changedFiles.length > 5
+                            ? t(` 외 ${item.git.changedFiles.length - 5}개`, ` +${item.git.changedFiles.length - 5} more`)
+                            : ""}
+                        </div>
+                      )}
+
+                      <div className="review-queue-actions">
+                        {onOpenThreadDiff && (
+                          <button
+                            type="button"
+                            className="primary-btn"
+                            onClick={() => onOpenThreadDiff(item.thread.id)}
+                          >
+                            <span>{t("Diff 투어 열기", "Open Diff Tour")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => onSelectThread(item.thread.id)}
+                        >
+                          <span>{t("세션 열기", "Open session")}</span>
+                        </button>
+                        {item.decisionFlags.length > 0 && (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => {
+                              void api.dismissDecisionFlag(item.thread.id).then(() => loadBoard());
+                            }}
+                          >
+                            <Check size={11} />
+                            <span>{t("결정 모두 확인", "Dismiss flags")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
         )}
 
         {tab === "schedules" && (

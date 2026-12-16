@@ -29,6 +29,8 @@ export interface AppSettings {
     autoVerify: boolean;
     allowTests: boolean;
     verifyRecipient: "agent" | "user";
+    autoFallback: boolean;
+    fallbackOrder: Provider[];
   };
   runs: {
     turnTimeoutMinutes: number;
@@ -76,7 +78,7 @@ export interface SettingsStore {
 const STORE_KEY = "app";
 const PROVIDERS: Provider[] = ["claude", "agy", "codex"];
 const EFFORTS: EffortLevel[] = ["low", "medium", "high", "max"];
-const PERM_MODES: ClaudePermMode[] = ["acceptEdits", "auto", "plan", "dontAsk"];
+export const PERM_MODES: ClaudePermMode[] = ["acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"];
 
 const envNum = (name: string, fallback: number, min = -Infinity): number => {
   const n = Number(process.env[name]);
@@ -101,13 +103,15 @@ export function settingsDefaults(): AppSettings {
       claude: "opus",
       agy: "gemini-4-neon-high",
       codex: "auto",
-      primaryEffort: "high",
+      primaryEffort: "medium",
       verifierEffort: "medium",
       claudePermMode: "auto",
       verifierProvider: "auto",
       autoVerify: false,
       allowTests: true,
       verifyRecipient: "agent",
+      autoFallback: true,
+      fallbackOrder: ["claude", "agy", "codex"],
     },
     runs: {
       turnTimeoutMinutes: Math.max(10, envNum("BRIDGE_TURN_TIMEOUT_MINUTES", 180)),
@@ -191,6 +195,13 @@ export function sanitizePatch(raw: unknown): AppSettingsPatch {
   put("models", "autoVerify", bool(m.autoVerify));
   put("models", "allowTests", bool(m.allowTests));
   put("models", "verifyRecipient", oneOf(m.verifyRecipient, ["agent", "user"] as const));
+  put("models", "autoFallback", bool(m.autoFallback));
+  if (Array.isArray(m.fallbackOrder)) {
+    const dedup = Array.from(
+      new Set(m.fallbackOrder.filter((p): p is Provider => typeof p === "string" && (PROVIDERS as string[]).includes(p)))
+    );
+    if (dedup.length > 0) put("models", "fallbackOrder", dedup);
+  }
 
   const r = isObj(raw.runs) ? raw.runs : {};
   put("runs", "turnTimeoutMinutes", num(r.turnTimeoutMinutes, 10, 1440));

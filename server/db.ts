@@ -14,6 +14,7 @@ import type {
   QueuedMessageRow,
   ScheduleRecord,
   SessionLinkRecord,
+  SurfaceBlockRecord,
   ThreadMode,
   ThreadRecord,
   TurnRecord,
@@ -187,6 +188,24 @@ export class BridgeDB {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_session_links_thread ON session_links(thread_id, created_at ASC);
+
+      -- Declarative interactive UI blocks rendered inside a thread via Bridge Surface Protocol (MCP/API).
+      CREATE TABLE IF NOT EXISTS turn_surfaces (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT,
+        surface_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'card',
+        fallback_text TEXT NOT NULL DEFAULT '',
+        nodes_json TEXT NOT NULL DEFAULT '[]',
+        state_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(thread_id, surface_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_turn_surfaces_thread ON turn_surfaces(thread_id, created_at ASC);
     `);
 
     const addedGroupCol = this.ensureColumn("projects", "group_name", "TEXT NOT NULL DEFAULT '개발'");
@@ -208,6 +227,7 @@ export class BridgeDB {
     this.ensureColumn("turns", "delivered_via", "TEXT");
     this.ensureColumn("session_links", "queue_id", "TEXT");
     this.ensureColumn("session_links", "delivered_at", "TEXT");
+    this.ensureColumn("schedules", "enabled_at", "TEXT");
 
     if (addedGroupCol) {
       const existingProjects = this.db.prepare("SELECT id, name, cwd FROM projects").all() as Array<{
@@ -930,6 +950,7 @@ export class BridgeDB {
     daily_time?: string | null;
     enabled?: boolean;
   }): ScheduleRecord {
+    const createdAt = new Date().toISOString();
     const rec: ScheduleRecord = {
       id: crypto.randomUUID(),
       name: input.name.trim() || input.prompt.slice(0, 32),
@@ -940,12 +961,13 @@ export class BridgeDB {
       daily_time: input.daily_time?.trim() || null,
       enabled: input.enabled === false ? 0 : 1,
       last_run_at: null,
-      created_at: new Date().toISOString(),
+      enabled_at: createdAt,
+      created_at: createdAt,
     };
     this.db
       .prepare(
-        `INSERT INTO schedules (id, name, project_id, thread_id, prompt, interval_minutes, daily_time, enabled, last_run_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO schedules (id, name, project_id, thread_id, prompt, interval_minutes, daily_time, enabled, last_run_at, enabled_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -957,6 +979,7 @@ export class BridgeDB {
         rec.daily_time,
         rec.enabled,
         rec.last_run_at,
+        rec.enabled_at,
         rec.created_at
       );
     return rec;
@@ -970,9 +993,13 @@ export class BridgeDB {
     if (!cur) return undefined;
     const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
     const next: ScheduleRecord = { ...cur, ...defined };
+    // Re-arm only on a real off-to-on switch or a new time, so a resent enabled=true keeps today's catch-up.
+    const switchedOn = !cur.enabled && Boolean(next.enabled);
+    const retimed = (next.daily_time ?? null) !== (cur.daily_time ?? null);
+    if (switchedOn || retimed) next.enabled_at = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE schedules SET name = ?, prompt = ?, interval_minutes = ?, daily_time = ?, enabled = ?, last_run_at = ?, thread_id = ? WHERE id = ?`
+        `UPDATE schedules SET name = ?, prompt = ?, interval_minutes = ?, daily_time = ?, enabled = ?, last_run_at = ?, thread_id = ?, enabled_at = ? WHERE id = ?`
       )
       .run(
         next.name,
@@ -982,6 +1009,7 @@ export class BridgeDB {
         next.enabled,
         next.last_run_at,
         next.thread_id,
+        next.enabled_at ?? null,
         id
       );
     return next;
@@ -1019,7 +1047,7 @@ export class BridgeDB {
       enabled: envEnabled,
       idleMinutes: Number.isFinite(envMinutes) && envMinutes > 0 ? clampMinutes(envMinutes) : 54,
       minTokens: Number.isFinite(envMinTokens) && envMinTokens > 0 ? clampTokens(envMinTokens) : 200_000,
-      agyMinTokens: Number.isFinite(envAgyMinTokens) && envAgyMinTokens > 0 ? clampTokens(envAgyMinTokens) : 524_288,
+      agyMinTokens: Number.isFinite(envAgyMinTokens) && envAgyMinTokens > 0 ? clampTokens(envAgyMinTokens) : 400_000,
     };
     const raw = this.getSetting("idle_compact");
     if (!raw) return fallback;
@@ -1030,7 +1058,7 @@ export class BridgeDB {
         enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : fallback.enabled,
         idleMinutes: num(parsed.idleMinutes) ? clampMinutes(parsed.idleMinutes) : fallback.idleMinutes,
         minTokens: num(parsed.minTokens) ? clampTokens(parsed.minTokens) : fallback.minTokens,
-        // Stored settings from before the per-provider split have no agyMinTokens: use the 512k default
+        // Stored settings from before the per-provider split have no agyMinTokens: use the 400k AGY default
         agyMinTokens: num(parsed.agyMinTokens) ? clampTokens(parsed.agyMinTokens) : fallback.agyMinTokens,
       };
     } catch {
@@ -1040,12 +1068,12 @@ export class BridgeDB {
 
   /**
    * AGY auto-compaction threshold passed to the ACP daemon as AGY_CLI_AUTO_COMPACT_OVERRIDE.
-   * threshold null = leave AGY's own default. Default 524288 (512k).
+   * threshold null = leave AGY's own default. Default 400000 (400k).
    */
   getAgyCompactSettings(normalize: (v: unknown) => string | null): { threshold: string | null } {
     const envRaw = process.env.BRIDGE_AGY_AUTO_COMPACT?.trim();
     const fallback =
-      envRaw === "off" || envRaw === "0" ? null : (envRaw ? normalize(envRaw) : null) ?? "524288";
+      envRaw === "off" || envRaw === "0" ? null : (envRaw ? normalize(envRaw) : null) ?? "400000";
     const raw = this.getSetting("agy_compact");
     if (!raw) return { threshold: fallback };
     try {
@@ -1074,6 +1102,128 @@ export class BridgeDB {
     };
     this.setSetting("idle_compact", JSON.stringify(next));
     return next;
+  }
+
+  listSurfaces(threadId: string, includeDismissed = false): SurfaceBlockRecord[] {
+    if (includeDismissed) {
+      return this.db
+        .prepare("SELECT * FROM turn_surfaces WHERE thread_id = ? ORDER BY created_at ASC")
+        .all(threadId) as unknown as SurfaceBlockRecord[];
+    }
+    return this.db
+      .prepare("SELECT * FROM turn_surfaces WHERE thread_id = ? AND status = 'active' ORDER BY created_at ASC")
+      .all(threadId) as unknown as SurfaceBlockRecord[];
+  }
+
+  getSurface(threadId: string, surfaceId: string): SurfaceBlockRecord | undefined {
+    return this.db
+      .prepare("SELECT * FROM turn_surfaces WHERE thread_id = ? AND surface_id = ?")
+      .get(threadId, surfaceId) as unknown as SurfaceBlockRecord | undefined;
+  }
+
+  upsertSurface(input: {
+    thread_id: string;
+    turn_id?: string | null;
+    surface_id: string;
+    title: string;
+    kind: SurfaceBlockRecord["kind"];
+    fallback_text: string;
+    nodes_json: string;
+    state_json?: string;
+    status?: SurfaceBlockRecord["status"];
+  }): SurfaceBlockRecord {
+    const now = new Date().toISOString();
+    const existing = this.getSurface(input.thread_id, input.surface_id);
+    if (existing) {
+      const next: SurfaceBlockRecord = {
+        ...existing,
+        turn_id: input.turn_id !== undefined ? input.turn_id : existing.turn_id,
+        title: input.title,
+        kind: input.kind,
+        fallback_text: input.fallback_text,
+        nodes_json: input.nodes_json,
+        state_json: input.state_json !== undefined ? input.state_json : existing.state_json,
+        status: input.status ?? "active",
+        updated_at: now,
+      };
+      this.db
+        .prepare(
+          `UPDATE turn_surfaces
+           SET turn_id = ?, title = ?, kind = ?, fallback_text = ?, nodes_json = ?, state_json = ?, status = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          next.turn_id,
+          next.title,
+          next.kind,
+          next.fallback_text,
+          next.nodes_json,
+          next.state_json,
+          next.status,
+          next.updated_at,
+          existing.id
+        );
+      return next;
+    }
+
+    const row: SurfaceBlockRecord = {
+      id: crypto.randomUUID(),
+      thread_id: input.thread_id,
+      turn_id: input.turn_id ?? null,
+      surface_id: input.surface_id,
+      title: input.title,
+      kind: input.kind,
+      fallback_text: input.fallback_text,
+      nodes_json: input.nodes_json,
+      state_json: input.state_json ?? "{}",
+      status: input.status ?? "active",
+      created_at: now,
+      updated_at: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO turn_surfaces (
+          id, thread_id, turn_id, surface_id, title, kind, fallback_text, nodes_json, state_json, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.id,
+        row.thread_id,
+        row.turn_id,
+        row.surface_id,
+        row.title,
+        row.kind,
+        row.fallback_text,
+        row.nodes_json,
+        row.state_json,
+        row.status,
+        row.created_at,
+        row.updated_at
+      );
+    return row;
+  }
+
+  updateSurfaceState(
+    threadId: string,
+    surfaceId: string,
+    stateJson: string,
+    status?: SurfaceBlockRecord["status"]
+  ): SurfaceBlockRecord | undefined {
+    const cur = this.getSurface(threadId, surfaceId);
+    if (!cur) return undefined;
+    const nextStatus = status ?? cur.status;
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE turn_surfaces SET state_json = ?, status = ?, updated_at = ? WHERE id = ?")
+      .run(stateJson, nextStatus, now, cur.id);
+    return { ...cur, state_json: stateJson, status: nextStatus, updated_at: now };
+  }
+
+  removeSurface(threadId: string, surfaceId: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM turn_surfaces WHERE thread_id = ? AND surface_id = ?")
+      .run(threadId, surfaceId);
+    return Number(res.changes) > 0;
   }
 
 }

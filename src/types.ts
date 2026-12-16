@@ -2,7 +2,7 @@ export type Provider = "claude" | "agy" | "codex";
 export type ThreadMode = "single" | "pair";
 export type TurnRole = "user" | "primary" | "verifier" | "system";
 export type TurnStatus = "running" | "done" | "error" | "aborted";
-export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk";
+export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions";
 export type EffortLevel = "low" | "medium" | "high" | "max";
 export type ProjectGroup = "Main" | "회사" | "개발" | "학교" | "생활";
 
@@ -17,6 +17,14 @@ export interface ProjectRecord {
   default_provider: Provider;
   sort_order?: number | null;
   created_at: string;
+}
+
+export interface CompactingInfo {
+  reason: "auto_idle" | "auto_threshold" | "auto_cli" | "manual";
+  startedAt: string;
+  contextTokens?: number;
+  thresholdTokens?: number;
+  idleMinutes?: number;
 }
 
 export interface ThreadRecord {
@@ -45,7 +53,10 @@ export interface ThreadRecord {
   created_at: string;
   updated_at: string;
   running?: boolean;
+  compacting?: CompactingInfo | null;
   waitingApproval?: boolean;
+  runStartedAt?: string | null;
+  liveTool?: { name: string; summary: string; startedAt: string } | null;
   subagents?: SubagentSummary[];
   /** Messages waiting for this session's current turn to end (server-side queue). */
   queued?: QueuedMessage[];
@@ -163,6 +174,105 @@ export interface PermissionRequestItem {
   createdAt: string;
 }
 
+export interface DecisionFlag {
+  id: string;
+  turnId: string;
+  category: "scope_reduction" | "assumption" | "fallback_workaround" | "unverified" | "risky_change";
+  label: string;
+  excerpt: string;
+  severity: "info" | "warn";
+}
+
+export interface WatchdogAlert {
+  id: string;
+  threadId: string;
+  turnId: string;
+  reason: "repeated_error" | "repeated_tool" | "no_edit_spin";
+  title: string;
+  detail: string;
+  suggestedSteer: string;
+  toolCount: number;
+  detectedAt: string;
+}
+
+export interface DiagnosticItem {
+  file: string;
+  line: number | null;
+  col: number | null;
+  severity: "error" | "warn";
+  code?: string;
+  message: string;
+  tool: string;
+}
+
+export interface DiagnosticsReport {
+  cwd: string;
+  ranTools: string[];
+  items: DiagnosticItem[];
+  errorCount: number;
+  warnCount: number;
+  durationMs: number;
+  checkedAt: string;
+  truncated: boolean;
+}
+
+export type SurfaceTone = "default" | "muted" | "accent" | "ok" | "warn" | "danger";
+
+export type SurfaceKind = "card" | "status" | "decision" | "review" | "checklist" | "report";
+
+export type SurfaceNode =
+  | { type: "text"; text: string; tone?: SurfaceTone }
+  | { type: "kv"; items: Array<{ key: string; value: string; tone?: SurfaceTone }> }
+  | { type: "metric"; items: Array<{ label: string; value: string; delta?: string; tone?: SurfaceTone }> }
+  | { type: "table"; columns: string[]; rows: string[][]; caption?: string }
+  | { type: "checklist"; items: Array<{ id: string; label: string; checked?: boolean; note?: string }> }
+  | { type: "callout"; title?: string; body: string; tone?: SurfaceTone }
+  | { type: "code"; language?: string; code: string; caption?: string }
+  | { type: "diff"; file: string; summary?: string; lines: Array<{ kind: "add" | "del" | "ctx" | "hunk"; text: string }> }
+  | {
+      type: "actions";
+      items: Array<{
+        id: string;
+        label: string;
+        prompt?: string;
+        style?: "primary" | "secondary" | "danger";
+        payload?: Record<string, unknown>;
+      }>;
+    }
+  | { type: "section"; title?: string; collapsed?: boolean; children: SurfaceNode[] };
+
+export interface SurfaceState {
+  checked?: Record<string, boolean>;
+  lastAction?: {
+    actionId: string;
+    label: string;
+    at: string;
+  };
+}
+
+export interface SurfaceBlockRecord {
+  id: string;
+  thread_id: string;
+  turn_id: string | null;
+  surface_id: string;
+  title: string;
+  kind: SurfaceKind;
+  fallback_text: string;
+  nodes_json: string;
+  state_json: string;
+  status: "active" | "dismissed";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SurfaceActionRequest {
+  type: "toggle_check" | "dismiss" | "trigger";
+  itemId?: string;
+  checked?: boolean;
+  actionId?: string;
+  note?: string;
+}
+
 export interface HandoffRecord {
   id: string;
   thread_id: string;
@@ -199,6 +309,29 @@ export interface BoardItem {
   } | null;
 }
 
+export interface GitReviewSummary {
+  isGit: boolean;
+  branch: string;
+  changedCount: number;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  changedFiles: string[];
+  aheadCount: number;
+}
+
+export interface ReviewQueueItem {
+  thread: ThreadRecord;
+  project: ProjectRecord | null;
+  cwd: string;
+  isWorktree: boolean;
+  git: GitReviewSummary;
+  decisionFlags: DecisionFlag[];
+  pendingPermissions: PermissionRequestItem[];
+  latestVerdict: "pass" | "revise" | "error" | null;
+  lastSnippet: string;
+}
+
 export interface GitSnapshot {
   isGit: boolean;
   branch: string;
@@ -206,6 +339,29 @@ export interface GitSnapshot {
   changedFiles: string[];
   diff: string;
   truncated: boolean;
+}
+
+export interface WorktreeMergePreview {
+  branch: string;
+  targetBranch: string;
+  aheadCount: number;
+  commits: Array<{ hash: string; subject: string }>;
+  worktreeDirtyCount: number;
+  targetDirtyCount: number;
+  conflicts: string[];
+  canMerge: boolean;
+  blockReason: string | null;
+}
+
+export interface WorktreeMergeResult {
+  ok: boolean;
+  mode: "merge" | "squash";
+  branch: string;
+  targetBranch: string;
+  cleanedUp: boolean;
+  commitHash: string | null;
+  error?: string;
+  conflicts?: string[];
 }
 
 export interface HealthInfo {
@@ -217,6 +373,7 @@ export interface HealthInfo {
   activeRuns?: number;
   activeThreadIds?: string[];
   waitingApprovalIds?: string[];
+  compactingThreadIds?: string[];
   remoteUrl?: string | null;
   remoteDnsUrl?: string | null;
   remoteListening?: boolean;
@@ -316,7 +473,7 @@ export interface IdleCompactSettings {
   idleMinutes: number;
   /** Claude idle-compaction minimum context (default 200k). */
   minTokens: number;
-  /** AGY idle-compaction minimum context (default 524288, 512k). */
+  /** AGY idle-compaction minimum context (default 400000, 400k). */
   agyMinTokens: number;
 }
 
@@ -476,6 +633,8 @@ export interface AppSettings {
     autoVerify: boolean;
     allowTests: boolean;
     verifyRecipient: "agent" | "user";
+    autoFallback?: boolean;
+    fallbackOrder?: Provider[];
   };
   runs: { turnTimeoutMinutes: number; warmClaudeWorkers: number; warmWorkerIdleMinutes: number };
   terminal: { maxSessions: number; idleMinutes: number };

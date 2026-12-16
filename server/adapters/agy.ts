@@ -358,7 +358,7 @@ interface SessionTurnSubscriber {
 // 137k context with 100000 or 10%, while `agy -p` honored the same value). Bridge enforces the threshold itself after
 // each turn (see compact-policy.ts) by sending `/compact` over ACP.
 export const AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
-export const DEFAULT_AGY_AUTO_COMPACT = "524288";
+export const DEFAULT_AGY_AUTO_COMPACT = "400000";
 
 /**
  * Validate an AGY auto-compaction threshold in the forms AGY_CLI_AUTO_COMPACT_OVERRIDE accepts:
@@ -569,7 +569,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.4.0" },
+        clientInfo: { name: "bridge", version: "0.5.0" },
       },
       20_000
     )

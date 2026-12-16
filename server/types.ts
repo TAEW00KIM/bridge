@@ -2,7 +2,7 @@ export type Provider = "claude" | "agy" | "codex";
 export type ThreadMode = "single" | "pair";
 export type TurnRole = "user" | "primary" | "verifier" | "system";
 export type TurnStatus = "running" | "done" | "error" | "aborted";
-export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk";
+export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions";
 export type EffortLevel = "low" | "medium" | "high" | "max";
 export type ProjectGroup = "Main" | "회사" | "개발" | "학교" | "생활";
 
@@ -146,6 +146,8 @@ export interface ScheduleRecord {
   daily_time: string | null;
   enabled: number;
   last_run_at: string | null;
+  /** When the schedule was last switched on or retimed; a daily job armed after today's time waits for tomorrow. */
+  enabled_at: string | null;
   created_at: string;
 }
 
@@ -154,7 +156,7 @@ export interface IdleCompactSettings {
   idleMinutes: number;
   /** Claude idle-compaction minimum context (default 200k). */
   minTokens: number;
-  /** AGY idle-compaction minimum context (default 524288, 512k). */
+  /** AGY idle-compaction minimum context (default 400000, 400k). */
   agyMinTokens: number;
 }
 
@@ -203,6 +205,21 @@ export interface PermissionRequestItem {
   createdAt: string;
 }
 
+export interface CompactingInfo {
+  reason: "auto_idle" | "auto_threshold" | "auto_cli" | "manual";
+  startedAt: string;
+  contextTokens?: number;
+  thresholdTokens?: number;
+  idleMinutes?: number;
+}
+
+import type { DecisionFlag } from "./decision-flags.js";
+import type { DiagnosticItem, DiagnosticsReport } from "./diagnostics.js";
+import type { SurfaceBlockRecord } from "./surfaces.js";
+import type { WatchdogAlert } from "./watchdog.js";
+
+export type { DiagnosticItem, DiagnosticsReport, SurfaceBlockRecord, WatchdogAlert };
+
 export type StreamEvent =
   | { type: "turn_start"; threadId: string; turn: TurnRecord }
   | { type: "init"; threadId: string; turnId: string; sessionId: string; provider: Provider }
@@ -215,7 +232,14 @@ export type StreamEvent =
   | { type: "handoff"; threadId: string; handoff: HandoffRecord }
   | { type: "thread_updated"; thread: ThreadRecord }
   | { type: "run_state"; threadId: string; running: boolean; round?: number; stage?: string }
-  | { type: "session_link"; threadId: string; link: SessionLinkRecord };
+  | { type: "compact_state"; threadId: string; compacting: CompactingInfo | null }
+  | { type: "session_link"; threadId: string; link: SessionLinkRecord }
+  | { type: "decision_flags"; threadId: string; flags: DecisionFlag[] }
+  | { type: "surface_upsert"; threadId: string; surface: SurfaceBlockRecord }
+  | { type: "surface_removed"; threadId: string; surfaceId: string }
+  | { type: "watchdog_alert"; threadId: string; alert: WatchdogAlert | null }
+  | { type: "diagnostics"; threadId: string; report: DiagnosticsReport | null }
+  | { type: "fallback_triggered"; threadId: string; turnId: string; fromProvider: Provider; toProvider: Provider; toModel: string; reason: string };
 
 export interface AsyncTurnSink {
   signal: AbortSignal;
@@ -223,6 +247,7 @@ export interface AsyncTurnSink {
   onDelta?: (text: string) => void;
   onThinking?: (text: string) => void;
   onTool?: (tool: ToolEventItem) => void;
+  onCompactState?: (compacting: boolean, meta?: { trigger?: string; preTokens?: number }) => void;
   onPermissionRequest?: AdapterRunOptions["onPermissionRequest"];
   onComplete: (result: AdapterRunResult) => void;
 }
@@ -248,6 +273,7 @@ export interface AdapterRunOptions {
   onDelta?: (text: string) => void;
   onThinking?: (text: string) => void;
   onTool?: (tool: ToolEventItem) => void;
+  onCompactState?: (compacting: boolean, meta?: { trigger?: string; preTokens?: number }) => void;
   onPermissionRequest?: (req: {
     provider: Provider;
     kind?: "permission" | "question";

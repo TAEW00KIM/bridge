@@ -272,6 +272,17 @@ function main() {
   for (const [cmd, val] of plistOps) {
     spawnSync("/usr/libexec/PlistBuddy", ["-c", `${cmd} ${val}`, plist], { stdio: "ignore" });
   }
+  const urlSchemeOps = [
+    "Delete :CFBundleURLTypes",
+    "Add :CFBundleURLTypes array",
+    "Add :CFBundleURLTypes:0 dict",
+    `Add :CFBundleURLTypes:0:CFBundleURLName string ${BUNDLE_ID}`,
+    "Add :CFBundleURLTypes:0:CFBundleURLSchemes array",
+    "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string bridge",
+  ];
+  for (const cmd of urlSchemeOps) {
+    spawnSync("/usr/libexec/PlistBuddy", ["-c", cmd, plist], { stdio: "ignore" });
+  }
 
   // Sign standalone Bridge.app inside-out
   signAppInsideOut(STAGING_APP, signer);

@@ -95,7 +95,238 @@ export async function createThreadWorktree(
   const worktreePath = path.join(baseDir, safeSlug);
 
   await runGit(top, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+  await hydrateWorktreeDependencies(top, worktreePath);
   return { worktreePath, branch };
+}
+
+/**
+ * On macOS APFS, clone top-level node_modules into a new worktree via copy-on-write (`cp -cR`)
+ * so tests and typecheck run immediately without extra disk usage or reinstall latency.
+ * Best-effort: silently skips on non-APFS or if absent.
+ */
+export async function hydrateWorktreeDependencies(repoTop: string, worktreePath: string): Promise<boolean> {
+  if (process.platform !== "darwin") return false;
+  const src = path.join(repoTop, "node_modules");
+  const dst = path.join(worktreePath, "node_modules");
+  if (!fs.existsSync(src) || fs.existsSync(dst)) return false;
+  // Only hydrate node_modules when git already ignores it, so we never pollute worktree git status.
+  try {
+    await runGit(repoTop, ["check-ignore", "-q", "node_modules"]);
+  } catch {
+    return false;
+  }
+  try {
+    await execFileAsync("cp", ["-cR", src, dst], { timeout: 20_000 });
+    return fs.existsSync(dst);
+  } catch {
+    // Non-APFS or permission failure: clean up any partial dir and continue cleanly
+    try {
+      fs.rmSync(dst, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+}
+
+export interface WorktreeMergePreview {
+  branch: string;
+  targetBranch: string;
+  aheadCount: number;
+  commits: Array<{ hash: string; subject: string }>;
+  worktreeDirtyCount: number;
+  targetDirtyCount: number;
+  conflicts: string[];
+  canMerge: boolean;
+  blockReason: string | null;
+}
+
+export interface WorktreeMergeResult {
+  ok: boolean;
+  mode: "merge" | "squash";
+  branch: string;
+  targetBranch: string;
+  cleanedUp: boolean;
+  commitHash: string | null;
+  error?: string;
+  conflicts?: string[];
+}
+
+export function parseMergeTreeConflicts(stdout: string): string[] {
+  const conflicts = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    // git merge-tree --write-tree prints "CONFLICT (...): Merge conflict in <path>"
+    const m1 = trimmed.match(/^CONFLICT\s*\([^)]*\):\s*Merge conflict in\s+(.+)$/i);
+    if (m1?.[1]) {
+      conflicts.add(m1[1].trim());
+      continue;
+    }
+    // Or "CONFLICT (modify/delete): <path> deleted in ..."
+    const m2 = trimmed.match(/^CONFLICT\s*\([^)]*\):\s+([^\s]+)\s+/);
+    if (m2?.[1]) {
+      conflicts.add(m2[1].trim());
+    }
+  }
+  return Array.from(conflicts);
+}
+
+async function dryRunMergeTreeConflicts(
+  repoTop: string,
+  targetBranch: string,
+  branch: string
+): Promise<{ supported: boolean; conflicts: string[] }> {
+  try {
+    await execFileAsync("git", ["merge-tree", "--write-tree", targetBranch, branch], {
+      cwd: repoTop,
+      timeout: 15_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { supported: true, conflicts: [] };
+  } catch (err) {
+    const e = err as { code?: number; stdout?: string; stderr?: string };
+    const stderr = String(e.stderr ?? "");
+    const stdout = String(e.stdout ?? "");
+    if (/unknown option|usage:\s*git merge-tree/i.test(stderr)) {
+      return { supported: false, conflicts: [] };
+    }
+    const parsed = parseMergeTreeConflicts(`${stdout}\n${stderr}`);
+    return {
+      supported: true,
+      conflicts: parsed.length > 0 ? parsed : ["(충돌 파일 확인 필요)"],
+    };
+  }
+}
+
+export async function previewWorktreeMerge(
+  repoCwd: string,
+  worktreePath: string,
+  branch: string
+): Promise<WorktreeMergePreview> {
+  const top = (await runGit(repoCwd, ["rev-parse", "--show-toplevel"])).trim();
+  const targetBranch = (await runGit(top, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+
+  const [targetPorcelain, wtPorcelain, logOut] = await Promise.all([
+    runGit(top, ["status", "--porcelain"]).catch(() => ""),
+    fs.existsSync(worktreePath) ? runGit(worktreePath, ["status", "--porcelain"]).catch(() => "") : Promise.resolve(""),
+    runGit(top, ["log", "--format=%h\t%s", "-n", "20", `${targetBranch}..${branch}`]).catch(() => ""),
+  ]);
+
+  const targetDirtyCount = targetPorcelain.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  const worktreeDirtyCount = wtPorcelain.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  const commits = logOut
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [hash, ...rest] = line.split("\t");
+      return { hash: hash || "", subject: rest.join("\t") || "" };
+    });
+
+  const aheadCountStr = (await runGit(top, ["rev-list", "--count", `${targetBranch}..${branch}`]).catch(() => "0")).trim();
+  const aheadCount = Number.isFinite(Number(aheadCountStr)) ? Number(aheadCountStr) : commits.length;
+
+  let conflicts: string[] = [];
+  if (aheadCount > 0 && targetBranch !== branch) {
+    const check = await dryRunMergeTreeConflicts(top, targetBranch, branch);
+    conflicts = check.conflicts;
+  }
+
+  let blockReason: string | null = null;
+  if (targetBranch === branch) {
+    blockReason = "현재 메인 저장소가 동일한 브랜치를 체크아웃하고 있습니다.";
+  } else if (worktreeDirtyCount > 0) {
+    blockReason = `워크트리에 미커밋 변경 ${worktreeDirtyCount}건이 있습니다. 먼저 커밋해 주세요.`;
+  } else if (targetDirtyCount > 0) {
+    blockReason = `메인 저장소(${targetBranch})에 미커밋 변경 ${targetDirtyCount}건이 있습니다.`;
+  } else if (aheadCount === 0) {
+    blockReason = `${targetBranch} 대비 병합할 새 커밋이 없습니다.`;
+  } else if (conflicts.length > 0) {
+    blockReason = `충돌 파일 ${conflicts.length}건이 감지되었습니다.`;
+  }
+
+  return {
+    branch,
+    targetBranch,
+    aheadCount,
+    commits,
+    worktreeDirtyCount,
+    targetDirtyCount,
+    conflicts,
+    canMerge: blockReason === null,
+    blockReason,
+  };
+}
+
+export async function mergeThreadWorktree(
+  repoCwd: string,
+  worktreePath: string,
+  branch: string,
+  opts: { mode?: "merge" | "squash"; cleanup?: boolean; commitMessage?: string } = {}
+): Promise<WorktreeMergeResult> {
+  const mode = opts.mode === "merge" ? "merge" : "squash";
+  const cleanup = opts.cleanup !== false;
+  const preview = await previewWorktreeMerge(repoCwd, worktreePath, branch);
+  if (!preview.canMerge) {
+    return {
+      ok: false,
+      mode,
+      branch,
+      targetBranch: preview.targetBranch,
+      cleanedUp: false,
+      commitHash: null,
+      error: preview.blockReason ?? "병합할 수 없는 상태입니다.",
+      conflicts: preview.conflicts,
+    };
+  }
+
+  const top = (await runGit(repoCwd, ["rev-parse", "--show-toplevel"])).trim();
+  const message =
+    opts.commitMessage?.trim() ||
+    (mode === "squash"
+      ? `merge(${branch}): ${preview.commits[0]?.subject || "apply worktree changes"}`
+      : `Merge branch '${branch}' into ${preview.targetBranch}`);
+
+  try {
+    if (mode === "squash") {
+      await runGit(top, ["merge", "--squash", branch]);
+      await runGit(top, ["commit", "-m", message]);
+    } else {
+      await runGit(top, ["merge", "--no-ff", branch, "-m", message]);
+    }
+  } catch (err) {
+    if (mode === "squash") {
+      await runGit(top, ["reset", "--merge"]).catch(() => {});
+    } else {
+      await runGit(top, ["merge", "--abort"]).catch(() => {});
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      mode,
+      branch,
+      targetBranch: preview.targetBranch,
+      cleanedUp: false,
+      commitHash: null,
+      error: `병합 실패(원상 복구됨): ${msg.split("\n").filter(Boolean).pop() ?? msg}`,
+    };
+  }
+
+  const commitHash = (await runGit(top, ["rev-parse", "--short", "HEAD"]).catch(() => "")).trim() || null;
+  let cleanedUp = false;
+  if (cleanup) {
+    await removeThreadWorktree(top, worktreePath, branch);
+    cleanedUp = true;
+  }
+
+  return {
+    ok: true,
+    mode,
+    branch,
+    targetBranch: preview.targetBranch,
+    cleanedUp,
+    commitHash,
+  };
 }
 
 export type WorktreeRestoreResult =

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  Minimize2,
   Paperclip,
   Plus,
   ShieldCheck,
@@ -36,15 +37,10 @@ import type {
 } from "../types";
 import { CODEX_FALLBACK_MODEL } from "../types";
 import { hasAllowedUploadExt, UPLOAD_ACCEPT_ATTR } from "../utils/uploadTypes";
+import { shouldRemoveAttachmentOnBackspace } from "../utils/composerShortcuts";
+import type { AgentBandItem } from "../utils/agentBand";
 
-export interface AgentBandItem {
-  id: string;
-  label: string;
-  startedAt: number;
-  finishedAt?: number;
-  status: "running" | "done" | "error" | "waiting";
-  threadId?: string;
-}
+export type { AgentBandItem };
 
 export type SlashAction =
   | { type: "go"; query: string }
@@ -71,6 +67,7 @@ export type SlashAction =
 interface ComposerProps {
   thread: ThreadRecord;
   projectId: string;
+  projectName?: string;
   providers: ProviderInfo[];
   running: boolean;
   runStage: string;
@@ -87,6 +84,7 @@ interface ComposerProps {
   ) => Promise<boolean> | void;
   prefillRequest?: { text: string; nonce: number } | null;
   onAbort: () => void;
+  onAbortThread?: (threadId: string) => void;
   /** Server-side queue for this session (shared by every device and by other sessions over MCP). */
   queuedItems: QueuedMessage[];
   onCancelQueued: (queueId: string) => void;
@@ -258,6 +256,13 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
 
 function shortProvider(p: Provider): string {
   return p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
+}
+
+function compactProviderTag(p?: Provider): string {
+  if (p === "claude") return "CLD";
+  if (p === "codex") return "CDX";
+  if (p === "agy") return "NEON";
+  return "";
 }
 
 function formatEffortShort(e?: EffortLevel): string {
@@ -491,9 +496,26 @@ function QuestionPromptCard({
   );
 }
 
-export function Composer({
+const BandElapsed = React.memo(function BandElapsed({
+  startedAt,
+  finishedAt,
+}: {
+  startedAt: number;
+  finishedAt?: number;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (finishedAt !== undefined) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [finishedAt]);
+  return <span className="band-time">{formatElapsed(startedAt, now, finishedAt)}</span>;
+});
+
+export const Composer = React.memo(function Composer({
   thread,
   projectId,
+  projectName,
   providers,
   running,
   runStage,
@@ -505,6 +527,7 @@ export function Composer({
   onSend,
   prefillRequest,
   onAbort,
+  onAbortThread,
   queuedItems,
   onCancelQueued,
   onSendQueuedNow,
@@ -520,7 +543,7 @@ export function Composer({
   const { server: appSettings, updateServer } = useAppSettings();
   const busySendMode = appSettings?.general.busySendMode ?? "steer";
   const [target, setTarget] = useState<"primary" | "verifier">("primary");
-  const [openPop, setOpenPop] = useState<"model" | "verify" | null>(null);
+  const [openPop, setOpenPop] = useState<"model" | "verify" | "runs" | null>(null);
   const [browseProvider, setBrowseProvider] = useState<Provider>(thread.primary_provider);
   const [showAllModels, setShowAllModels] = useState(false);
 
@@ -541,7 +564,6 @@ export function Composer({
   const [installedSkills, setInstalledSkills] = useState<
     Array<{ name: string; description: string; providers: Array<"claude" | "agy"> }>
   >([]);
-  const [nowTick, setNowTick] = useState(() => Date.now());
   const [dismissedNudgeId, setDismissedNudgeId] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -549,6 +571,24 @@ export function Composer({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const lastPrefillNonceRef = useRef<number | null>(null);
   const lastAutoReplaceRef = useRef<AutoReplaceRecord | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
+
+  const scheduleTextareaResize = useCallback(() => {
+    if (resizeRafRef.current !== null) return;
+    resizeRafRef.current = requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = "26px";
+      el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (resizeRafRef.current !== null) cancelAnimationFrame(resizeRafRef.current);
+    };
+  }, []);
 
   const selectBusySendMode = (next: "steer" | "queue" | "interrupt") => {
     void updateServer({ general: { busySendMode: next } });
@@ -613,12 +653,6 @@ export function Composer({
   useEffect(() => {
     setBrowseProvider(thread.primary_provider);
   }, [thread.primary_provider]);
-
-  useEffect(() => {
-    if (agentBandItems.length === 0) return;
-    const t = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [agentBandItems.length]);
 
   useEffect(() => {
     const onDocPointerDown = (e: PointerEvent) => {
@@ -1162,6 +1196,39 @@ export function Composer({
       }
     }
 
+    if (e.key === "Escape") {
+      if (previewIndex !== null) {
+        e.preventDefault();
+        setPreviewIndex(null);
+        return;
+      }
+      if (openPop !== null) {
+        e.preventDefault();
+        setOpenPop(null);
+        return;
+      }
+      if (running) {
+        e.preventDefault();
+        onAbort();
+        return;
+      }
+    }
+
+    if (
+      shouldRemoveAttachmentOnBackspace({
+        key: e.key,
+        isComposing: e.nativeEvent.isComposing,
+        valueLength: e.currentTarget.value.length,
+        attachmentCount: attachments.length,
+        hasMetaOrCtrlOrAlt: e.metaKey || e.ctrlKey || e.altKey,
+      })
+    ) {
+      e.preventDefault();
+      setPreviewIndex(null);
+      setAttachments((prev) => prev.slice(0, -1));
+      return;
+    }
+
     if (e.key === "Backspace" && lastAutoReplaceRef.current) {
       const el = e.currentTarget;
       const reverted = applyAutoReplaceRevert(
@@ -1253,8 +1320,7 @@ export function Composer({
     saveDraft(thread.id, rawVal);
     if (openPop) setOpenPop(null);
     detectMention(rawVal, caret);
-    el.style.height = "26px";
-    el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+    scheduleTextareaResize();
   };
 
   const pickPrimary = (provider: Provider, modelId: string) => {
@@ -1355,6 +1421,30 @@ export function Composer({
         )
       )}
 
+      {/* Live compacting strip right above the input so it stays visible even when scrolled up */}
+      {thread.compacting && (() => {
+        const startMs = Date.parse(thread.compacting.startedAt) || Date.now();
+        const reasonLabel =
+          thread.compacting.reason === "auto_idle"
+            ? t("유휴 자동 압축 중", "Idle auto-compacting")
+            : thread.compacting.reason === "auto_threshold"
+              ? t("문맥 기준 자동 압축 중", "Threshold auto-compacting")
+              : thread.compacting.reason === "auto_cli"
+                ? t("자동 문맥 압축 중", "Auto-compacting")
+                : t("문맥 압축 중", "Compacting context");
+        return (
+          <div className="compact-composer-strip" role="status" aria-live="polite">
+            <span className="dot compacting" />
+            <Minimize2 size={12} className="compact-spin-icon" />
+            <span className="compact-composer-title">{reasonLabel}</span>
+            <span className="compact-composer-hint">
+              {t("지금 입력하면 압축 완료 후 자동 전송", "Messages sent now will queue until done")}
+            </span>
+            <BandElapsed startedAt={startMs} />
+          </div>
+        );
+      })()}
+
       {/* Server-side queue: sent in order when the running turn ends */}
       {queuedItems.length > 0 && (
         <div className="queue-strip">
@@ -1426,41 +1516,253 @@ export function Composer({
         </div>
       )}
 
-      {/* agent-band: other running sessions or active long-running step */}
-      {(agentBandItems.length > 0 || concurrentRuns >= 2) && (
-        <div className="agent-band">
-          <div className="agent-band-items">
-            {agentBandItems.slice(0, 3).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`band-chip ${item.status}`}
-                onClick={() => item.threadId && onSelectThread?.(item.threadId)}
-                disabled={!item.threadId}
-              >
-                <span
-                  className={
-                    item.status === "waiting"
-                      ? "dot waiting"
-                      : item.status === "running"
-                        ? "dot running"
-                        : item.status === "error"
-                          ? "dot band-err"
-                          : "dot band-done"
-                  }
-                />
-                <span className="band-label">{item.label}</span>
-                <span className="band-time">{formatElapsed(item.startedAt, nowTick, item.finishedAt)}</span>
-              </button>
-            ))}
+      {/* agent-band: background running sessions & current thread active tool */}
+      {(agentBandItems.length > 0 || concurrentRuns >= 2) && (() => {
+        const visibleItems = agentBandItems.slice(0, 3);
+        const overflowCount = Math.max(0, agentBandItems.length - visibleItems.length);
+        const backgroundItems = agentBandItems.filter((item) => item.kind !== "tool");
+        const canOpenRunsPopover = backgroundItems.length > 0 || running || concurrentRuns >= 2;
+        const formatTitleTooltip = (item: AgentBandItem) => {
+          if (item.kind === "tool") {
+            return t(`현재 세션 (${thread.title}): ${item.label}`, `Current session (${thread.title}): ${item.label}`);
+          }
+          const parts: string[] = [];
+          if (item.projectName) parts.push(item.projectName);
+          if (item.threadTitle) parts.push(item.threadTitle);
+          const head = parts.join(" / ") || item.label;
+          if (item.status === "waiting") {
+            return t(`${head} (승인 대기 중, 클릭해 이동)`, `${head} (approval needed, click to open)`);
+          }
+          if (item.status === "compacting") {
+            return t(`${head} (${item.detail || "자동 압축 중"}, 클릭해 이동)`, `${head} (${item.detail || "auto-compacting"}, click to open)`);
+          }
+          return item.detail
+            ? t(`${head} (${item.detail}, 클릭해 이동)`, `${head} (${item.detail}, click to open)`)
+            : t(`${head} (실행 중, 클릭해 이동)`, `${head} (running, click to open)`);
+        };
+        return (
+          <div className="agent-band-wrap">
+            {openPop === "runs" && (
+              <div className="agent-band-popover" role="dialog" aria-label={t("실행 중인 작업", "Active sessions")}>
+                <div className="pop-header-bar">
+                  <span className="pop-label">
+                    {t("실행 중인 작업", "Active sessions")} ({concurrentRuns}/{runLimit})
+                  </span>
+                  <button
+                    type="button"
+                    className="attach-remove"
+                    title={t("닫기", "Close")}
+                    onClick={() => setOpenPop(null)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="band-pop-list">
+                  {running && (
+                    <div className="band-pop-row is-current">
+                      <button
+                        type="button"
+                        className="band-pop-main"
+                        onClick={() => setOpenPop(null)}
+                      >
+                        <span className="dot running" />
+                        <span className={`band-prov ${thread.primary_provider}`}>
+                          {compactProviderTag(thread.primary_provider)}
+                        </span>
+                        <span className="band-pop-body">
+                          <span className="band-pop-title-line">
+                            <span className="band-pop-title">{thread.title}</span>
+                            <span className="band-pop-current-tag">{t("현재", "Current")}</span>
+                          </span>
+                          {(runStage || agentBandItems.find((x) => x.kind === "tool")?.label) && (
+                            <span className="band-pop-sub">
+                              {runStage || agentBandItems.find((x) => x.kind === "tool")?.label}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="band-pop-stop"
+                        title={t("현재 세션 작업 중단", "Stop current session")}
+                        onClick={() => {
+                          onAbort();
+                          setOpenPop(null);
+                        }}
+                      >
+                        <Square size={10} fill="currentColor" />
+                      </button>
+                    </div>
+                  )}
+                  {backgroundItems.map((item) => (
+                    <div key={item.id} className={`band-pop-row ${item.status}`}>
+                      <button
+                        type="button"
+                        className="band-pop-main"
+                        onClick={() => {
+                          if (item.threadId) onSelectThread?.(item.threadId);
+                          setOpenPop(null);
+                        }}
+                      >
+                        <span
+                          className={
+                            item.status === "waiting"
+                              ? "dot waiting"
+                              : item.status === "compacting"
+                                ? "dot compacting"
+                                : "dot running"
+                          }
+                        />
+                        {item.provider && (
+                          <span className={`band-prov ${item.provider}`}>{compactProviderTag(item.provider)}</span>
+                        )}
+                        <span className="band-pop-body">
+                          <span className="band-pop-title-line">
+                            <span className="band-pop-title">{item.threadTitle || item.label}</span>
+                            {item.projectName && (
+                              <span className="band-pop-proj">{item.projectName}</span>
+                            )}
+                          </span>
+                          <span className="band-pop-sub">
+                            {item.status === "waiting"
+                              ? t("승인 대기 중", "Waiting for approval")
+                              : item.status === "compacting"
+                                ? item.detail || t("자동 압축 중", "Auto-compacting")
+                                : item.detail || t("응답 생성 중", "Running")}
+                          </span>
+                        </span>
+                        <BandElapsed startedAt={item.startedAt} finishedAt={item.finishedAt} />
+                      </button>
+                      {item.threadId && item.status !== "compacting" && onAbortThread && (
+                        <button
+                          type="button"
+                          className="band-pop-stop"
+                          title={t(`${item.threadTitle || item.label} 중단`, `Stop ${item.threadTitle || item.label}`)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onAbortThread(item.threadId!);
+                          }}
+                        >
+                          <Square size={10} fill="currentColor" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!running && backgroundItems.length === 0 && (
+                    <div className="band-pop-empty">{t("실행 중인 다른 세션이 없습니다.", "No other running sessions.")}</div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="agent-band">
+              <div className="agent-band-items">
+                {visibleItems.map((item) => {
+                  const isBgSession = item.kind !== "tool";
+                  const showOtherProj = Boolean(
+                    isBgSession &&
+                      item.projectName &&
+                      projectName &&
+                      item.projectName !== projectName &&
+                      !(item.threadTitle || item.label).toLowerCase().startsWith(item.projectName.toLowerCase())
+                  );
+                  return (
+                    <div key={item.id} className={`band-item ${item.status} ${isBgSession ? "is-session" : "is-tool"}`}>
+                      <button
+                        type="button"
+                        className={`band-chip ${item.status}`}
+                        title={formatTitleTooltip(item)}
+                        onClick={() => {
+                          if (isBgSession && item.threadId) {
+                            onSelectThread?.(item.threadId);
+                          } else {
+                            const scrollEl = document.querySelector(".thread-scroll");
+                            if (scrollEl) scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: "smooth" });
+                          }
+                        }}
+                      >
+                        <span
+                          className={
+                            item.status === "waiting"
+                              ? "dot waiting"
+                              : item.status === "compacting"
+                                ? "dot compacting"
+                                : item.status === "running"
+                                  ? "dot running"
+                                  : item.status === "error"
+                                    ? "dot band-err"
+                                    : "dot band-done"
+                          }
+                        />
+                        {isBgSession ? (
+                          <>
+                            {item.provider && (
+                              <span className={`band-prov ${item.provider}`}>{compactProviderTag(item.provider)}</span>
+                            )}
+                            {showOtherProj && <span className="band-proj">{item.projectName}/</span>}
+                            <span className="band-session-title">{item.threadTitle || item.label}</span>
+                            {item.status === "waiting" ? (
+                              <span className="band-wait-tag">{t("승인", "Approve")}</span>
+                            ) : item.status === "compacting" ? (
+                              <span className="band-compact-tag">{t("자동 압축", "Compacting")}</span>
+                            ) : item.detail ? (
+                              <span className="band-detail">{item.detail}</span>
+                            ) : null}
+                          </>
+                        ) : (
+                          <>
+                            <span className="band-current-tag">{t("현재", "Here")}</span>
+                            <span className="band-label">{item.label}</span>
+                          </>
+                        )}
+                        <BandElapsed startedAt={item.startedAt} finishedAt={item.finishedAt} />
+                      </button>
+                      {isBgSession && item.status !== "compacting" && item.threadId && onAbortThread && (
+                        <button
+                          type="button"
+                          className="band-stop-btn"
+                          title={t(`${item.threadTitle || item.label} 중단`, `Stop ${item.threadTitle || item.label}`)}
+                          aria-label={t(`${item.threadTitle || item.label} 중단`, `Stop ${item.threadTitle || item.label}`)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onAbortThread(item.threadId!);
+                          }}
+                        >
+                          <Square size={8} fill="currentColor" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="agent-band-right">
+                {overflowCount > 0 && (
+                  <button
+                    type="button"
+                    className={`band-more-btn ${openPop === "runs" ? "open" : ""}`}
+                    title={t("실행 중인 작업 모두 보기", "View all active tasks")}
+                    onClick={() => setOpenPop((p) => (p === "runs" ? null : "runs"))}
+                  >
+                    +{overflowCount}
+                  </button>
+                )}
+                {canOpenRunsPopover && (
+                  <button
+                    type="button"
+                    className={`band-cap ${concurrentRuns >= runLimit ? "warn" : ""} ${openPop === "runs" ? "open" : ""}`}
+                    title={t("실행 중인 세션 목록 열기", "Open active sessions list")}
+                    onClick={() => setOpenPop((p) => (p === "runs" ? null : "runs"))}
+                  >
+                    {concurrentRuns >= 2
+                      ? t(`동시 실행 ${concurrentRuns}/${runLimit}`, `Active ${concurrentRuns}/${runLimit}`)
+                      : t(`실행 ${concurrentRuns}`, `Active ${concurrentRuns}`)}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-          {concurrentRuns >= 2 && (
-            <span className={`band-cap ${concurrentRuns >= runLimit ? "warn" : ""}`}>
-              {t(`동시 실행 ${concurrentRuns}/${runLimit}`, `Active ${concurrentRuns}/${runLimit}`)}
-            </span>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* @ File Mention Dropdown */}
       {mentionQuery !== null && mentionFiles.length > 0 && (
@@ -1573,7 +1875,11 @@ export function Composer({
                     <button
                       key={opt.id}
                       type="button"
-                      className={(thread.primary_effort || "high") === opt.id ? "active" : ""}
+                      className={
+                        (thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")) === opt.id
+                          ? "active"
+                          : ""
+                      }
                       onClick={() => {
                         const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
                           primary_effort: opt.id,
@@ -1872,9 +2178,14 @@ export function Composer({
           className="composer-textarea"
           enterKeyHint="enter"
           placeholder={
-            thread.mode === "pair" && target === "verifier"
-              ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
-              : t(`${pName}에게 메시지 입력 (@, /)`, `Message ${pName} (@, /)`)
+            thread.compacting
+              ? t(
+                  "자동 압축 중입니다. 지금 보내면 압축 완료 후 자동 전송됩니다...",
+                  "Compacting context. Messages sent now will run right after..."
+                )
+              : thread.mode === "pair" && target === "verifier"
+                ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
+                : t(`${pName}에게 메시지 입력 (@, /)`, `Message ${pName} (@, /)`)
           }
           value={text}
           onChange={handleInput}
@@ -1989,7 +2300,7 @@ export function Composer({
                   type="button"
                   className="stop-btn"
                   onClick={() => onAbort()}
-                  title={t("실행 중단", "Stop run")}
+                  title={t("실행 중단 (Esc)", "Stop run (Esc)")}
                 >
                   <Square size={12} fill="currentColor" />
                 </button>
@@ -2010,4 +2321,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});

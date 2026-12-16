@@ -634,6 +634,48 @@ ipcMain.handle("clipboard:readImage", async () => {
   return null;
 });
 
+let pendingDeepLinkThreadId = null;
+
+function parseBridgeDeepLink(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "bridge:") return null;
+    if (parsed.hostname === "thread") {
+      const id = parsed.pathname.replace(/^\/+/, "").trim();
+      return id || null;
+    }
+    const qThread = parsed.searchParams.get("thread");
+    return qThread ? qThread.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function navigateToThread(threadId) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingDeepLinkThreadId = threadId;
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (threadId) {
+    const targetUrl = `${SERVER_URL}/?thread=${encodeURIComponent(threadId)}`;
+    void mainWindow.loadURL(targetUrl);
+  }
+}
+
+app.setAsDefaultProtocolClient("bridge");
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  const threadId = parseBridgeDeepLink(url);
+  if (app.isReady()) {
+    navigateToThread(threadId);
+  } else {
+    pendingDeepLinkThreadId = threadId;
+  }
+});
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -652,6 +694,11 @@ if (!gotLock) {
     try {
       await ensureServer();
       createWindow();
+      if (pendingDeepLinkThreadId) {
+        const tid = pendingDeepLinkThreadId;
+        pendingDeepLinkThreadId = null;
+        navigateToThread(tid);
+      }
     } catch (err) {
       dialog.showErrorBox(
         "Bridge 시작 실패",

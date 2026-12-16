@@ -484,7 +484,7 @@ export function Sidebar({
         mode: "single",
         primary_provider: primary,
         primary_model: primaryModel,
-        primary_effort: "high",
+        primary_effort: primary === "claude" ? "medium" : "high",
         verifier_provider: fallbackVerifier,
         verifier_model: verifierModel,
         verifier_effort: "medium",
@@ -505,7 +505,7 @@ export function Sidebar({
         mode: "pair",
         primary_provider: primary,
         primary_model: primaryModel,
-        primary_effort: "high",
+        primary_effort: primary === "claude" ? "medium" : "high",
         verifier_provider: otherInstalled,
         verifier_model: verifierModel,
         verifier_effort: "medium",
@@ -1047,8 +1047,16 @@ export function Sidebar({
                                   if (e.key === "Enter" || e.key === " ") onSelectThread(t.id, "all");
                                 }}
                               >
-                                {(t.waitingApproval || t.running) && (
-                                  <span className={t.waitingApproval ? "dot waiting" : "dot running"} />
+                                {(t.waitingApproval || t.compacting || t.running) && (
+                                  <span
+                                    className={
+                                      t.waitingApproval
+                                        ? "dot waiting"
+                                        : t.compacting
+                                          ? "dot compacting"
+                                          : "dot running"
+                                    }
+                                  />
                                 )}
                                 {remoteParent && (
                                   <span
@@ -1112,6 +1120,15 @@ export function Sidebar({
                                 )}
                                 {t.waitingApproval ? (
                                   <span className="thread-item-sub waiting">{trText("승인", "Approve")}</span>
+                                ) : t.compacting ? (
+                                  <span
+                                    className="thread-item-sub compacting"
+                                    title={trText("문맥 압축이 진행 중입니다", "Context compaction in progress")}
+                                  >
+                                    {t.compacting.reason === "manual"
+                                      ? trText("압축 중", "Compacting")
+                                      : trText("자동 압축", "Compacting")}
+                                  </span>
                                 ) : (
                                   shortcutNum && <span className="thread-item-kbd">⌘{shortcutNum}</span>
                                 )}

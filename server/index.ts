@@ -3,7 +3,8 @@ import https from "node:https";
 import { ensureTailscaleCert, httpsPortFor, lastCertError, readTlsMaterial } from "./tls.js";
 import { addSubscription, initWebPush, isValidSubscription, listSubscriptions, removeSubscription, vapidPublicKey } from "./webpush.js";
 import { deliverPush, emitLocalNotification, setLocalNotificationSink } from "./notify.js";
-import { getSettings, initSettings, onSettingsChange, publicSettings, updateSettings } from "./settings.js";
+import { getSettings, initSettings, onSettingsChange, PERM_MODES, publicSettings, updateSettings } from "./settings.js";
+import { dailyScheduleDue, scheduleMessage } from "./schedule-due.js";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { compress } from "hono/compress";
@@ -26,7 +27,14 @@ import {
   listLocalClaudeSessions,
   listProjectWorkspaceDetails,
 } from "./env-inspect.js";
-import { createThreadWorktree, getGitSnapshot, listProjectFiles, removeThreadWorktree } from "./git.js";
+import {
+  createThreadWorktree,
+  getGitSnapshot,
+  listProjectFiles,
+  mergeThreadWorktree,
+  previewWorktreeMerge,
+  removeThreadWorktree,
+} from "./git.js";
 import { Orchestrator } from "./orchestrator.js";
 import { detectInstalledProvidersSync, getProvidersCatalog } from "./providers.js";
 import {
@@ -54,6 +62,18 @@ import {
   type CliVersionState,
 } from "./cli-updates.js";
 import { fetchCliReleaseNotes } from "./cli-changelog.js";
+import { detectDecisionFlags, type DecisionFlag } from "./decision-flags.js";
+import { runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
+import { buildReviewQueue } from "./review-queue.js";
+import {
+  findSurfaceAction,
+  formatSurfaceActionPrompt,
+  parseSurfaceNodes,
+  parseSurfaceState,
+  sanitizeSurfaceId,
+  sanitizeSurfaceKind,
+  sanitizeSurfaceNodes,
+} from "./surfaces.js";
 import {
   UsageLimitsCache,
   fetchAgyLimits,
@@ -74,6 +94,7 @@ import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
 import type {
   ClaudePermMode,
+  CompactingInfo,
   EffortLevel,
   IdleCompactSettings,
   ProjectGroup,
@@ -116,12 +137,13 @@ export function findIdleCompactCandidate(opts: {
   if (!opts.settings.enabled) return null;
   const nowMs = opts.nowMs ?? Date.now();
   const minIdleMs = opts.settings.idleMinutes * 60_000;
-  // Upper safety window (4h default or 4x idleMinutes) prevents mass-compacting old dormant sessions on boot
-  const maxIdleMs = Math.max(opts.settings.idleMinutes * 4, 240) * 60_000;
+  // Keep idle compaction before 1h prompt-cache expiry (cap at 59m when idleMinutes < 59);
+  // compacting after expiry would re-cache the entire context cold just to summarize it.
+  const maxIdleMs = (opts.settings.idleMinutes < 59 ? 59 : opts.settings.idleMinutes + 5) * 60_000;
 
   const threads = opts.db.listThreads();
   for (const thread of threads) {
-    if (thread.archived || !thread.primary_sid) continue;
+    if (thread.archived || thread.parent_thread_id || !thread.primary_sid) continue;
     if (thread.primary_provider !== "claude" && thread.primary_provider !== "agy") continue;
     if (opts.isThreadBusy(thread.id)) continue;
 
@@ -168,7 +190,7 @@ export function findIdleCompactCandidate(opts: {
       }
     }
 
-    // Per-provider minimum: AGY 512k (its own auto-compaction sits near there), Claude 200k (prompt-cache expiry)
+    // Per-provider minimum: AGY 400k (matches auto-compact threshold), Claude 200k (prompt-cache expiry)
     const minTokens = thread.primary_provider === "agy" ? opts.settings.agyMinTokens : opts.settings.minTokens;
     if (effectiveTokens < minTokens) continue;
     return {
@@ -190,7 +212,7 @@ function isThreadMode(v: unknown): v is ThreadMode {
 }
 
 function isClaudePermMode(v: unknown): v is ClaudePermMode {
-  return v === "acceptEdits" || v === "auto" || v === "plan" || v === "dontAsk";
+  return typeof v === "string" && (PERM_MODES as string[]).includes(v);
 }
 
 function isEffortLevel(v: unknown): v is EffortLevel {
@@ -393,6 +415,11 @@ export function createApp(
     }
   };
   const allowedHosts = buildAllowedHosts(remoteInfo);
+  // Tailscale may not be up yet when the server starts (after a reboot). The main entry fills it in later.
+  const setRemoteInfo = (info: TailscaleHostInfo) => {
+    remoteInfo = info;
+    for (const h of buildAllowedHosts(info)) allowedHosts.add(h);
+  };
 
   const app = new Hono();
 
@@ -454,10 +481,20 @@ export function createApp(
     await next();
   });
 
+  const compactingThreads = new Map<string, CompactingInfo>();
+  const getThreadCompacting = (threadId: string): CompactingInfo | null =>
+    compactingThreads.get(threadId) ?? orchestrator.getCompactingInfo(threadId);
+  const getAllCompactingThreadIds = (): string[] => {
+    const ids = new Set<string>(compactingThreads.keys());
+    for (const tid of orchestrator.getCompactingThreadIds()) ids.add(tid);
+    return Array.from(ids);
+  };
+
   app.get("/api/health", (c) => {
     const mem = process.memoryUsage();
     const activeThreadIds = orchestrator.getActiveThreadIds();
     const waitingApprovalIds = orchestrator.getWaitingApprovalThreadIds();
+    const compactingThreadIds = getAllCompactingThreadIds();
     const claudeBg = getClaudeBackgroundTaskSummary();
     return c.json({
       ok: true,
@@ -469,6 +506,7 @@ export function createApp(
       activeBackgroundTasks: claudeBg.activeBackgroundTasks,
       activeThreadIds,
       waitingApprovalIds,
+      compactingThreadIds,
       remoteUrl: remoteInfo?.ip ? `http://${remoteInfo.ip}:${listenPort}` : null,
       remoteDnsUrl: remoteInfo?.dnsName ? `http://${remoteInfo.dnsName}:${listenPort}` : null,
       tailscaleOwner: remoteInfo?.ownerLogin ?? null,
@@ -533,6 +571,10 @@ export function createApp(
     claude: () => fetchClaudeLimits({ readAccessToken: readClaudeKeychainAccessToken, fetchImpl: fetch }),
     agy: () => fetchAgyLimits({ runUsage: () => runAgyUsageCommand(resolveAgyBin()) }),
   });
+  orchestrator.setUsageLimitsProvider(() => usageLimits.peek());
+
+  const decisionFlagsByThread = new Map<string, DecisionFlag[]>();
+  const diagnosticsByThread = new Map<string, DiagnosticsReport>();
 
   // Remaining 5h / weekly plan usage for Claude and AGY (Gemini). Cached server-side; no tokens in the response.
   app.get("/api/usage/limits", async (c) => {
@@ -1078,9 +1120,13 @@ export function createApp(
     const queues = messageQueue.byThread();
     const threads = db.listThreads(projectId || undefined).map((t) => {
       const running = orchestrator.isRunning(t.id);
+      const liveMeta = running ? orchestrator.getLiveRunMeta(t.id) : { runStartedAt: null, liveTool: null };
       return {
         ...t,
         running,
+        compacting: getThreadCompacting(t.id),
+        runStartedAt: liveMeta.runStartedAt,
+        liveTool: liveMeta.liveTool,
         queued: queues.get(t.id) ?? [],
         waitingApproval: orchestrator.hasPendingPermission(t.id),
         subagents: running ? orchestrator.getLiveSubagents(t.id) : [],
@@ -1193,6 +1239,7 @@ export function createApp(
       thread: {
         ...thread,
         running: orchestrator.isRunning(id),
+        compacting: getThreadCompacting(id),
         waitingApproval: orchestrator.hasPendingPermission(id),
         subagents: orchestrator.isRunning(id) ? orchestrator.getLiveSubagents(id) : [],
         queued: messageQueue.list(id),
@@ -1201,7 +1248,227 @@ export function createApp(
       turns,
       handoffs,
       links: db.listSessionLinks(id),
+      pendingPermissions: orchestrator.getPendingPermissions(id),
+      decisionFlags: decisionFlagsByThread.get(id) ?? [],
+      surfaces: db.listSurfaces(id),
+      watchdogAlert: orchestrator.getWatchdogAlert(id),
+      diagnostics: diagnosticsByThread.get(id) ?? null,
     });
+  });
+
+  app.post("/api/threads/:id/diagnostics/run", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const project = db.getProject(thread.project_id);
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const cwd = thread.worktree_path || project.cwd;
+    const git = await getGitSnapshot(cwd).catch(() => null);
+    const report = await runProjectDiagnostics(cwd, git?.changedFiles ?? []);
+    if (report) {
+      diagnosticsByThread.set(id, report);
+    } else {
+      diagnosticsByThread.delete(id);
+    }
+    orchestrator.emitDiagnostics(id, report);
+    return c.json({ ok: true, diagnostics: report });
+  });
+
+  app.post("/api/threads/:id/watchdog/dismiss", (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    orchestrator.dismissWatchdogAlert(id);
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/threads/:id/surfaces", (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const includeDismissed = c.req.query("includeDismissed") === "1";
+    return c.json({ surfaces: db.listSurfaces(id, includeDismissed) });
+  });
+
+  app.post("/api/threads/:id/surfaces", async (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      surfaceId?: string;
+      mode?: "upsert" | "patch" | "remove";
+      title?: string;
+      kind?: string;
+      fallbackText?: string;
+      turnId?: string;
+      nodes?: unknown;
+      appendNodes?: unknown;
+    };
+    const surfaceId = sanitizeSurfaceId(body.surfaceId);
+    if (!surfaceId) {
+      return c.json({ error: "유효한 surfaceId(영문, 숫자, ., _, :, - 최대 64자)가 필요합니다." }, 400);
+    }
+
+    const mode = body.mode === "remove" || body.mode === "patch" ? body.mode : "upsert";
+    if (mode === "remove") {
+      db.removeSurface(id, surfaceId);
+      orchestrator.emitSurfaceRemoved(id, surfaceId);
+      return c.json({ ok: true, removed: true, surfaceId });
+    }
+
+    const existing = db.getSurface(id, surfaceId);
+    let nextNodes =
+      body.nodes !== undefined
+        ? sanitizeSurfaceNodes(body.nodes)
+        : existing
+          ? parseSurfaceNodes(existing.nodes_json)
+          : [];
+    if (mode === "patch" && body.appendNodes !== undefined) {
+      const extra = sanitizeSurfaceNodes(body.appendNodes);
+      nextNodes = sanitizeSurfaceNodes([...nextNodes, ...extra]);
+    }
+    const fallbackText =
+      typeof body.fallbackText === "string"
+        ? body.fallbackText.trim().slice(0, 4000)
+        : (existing?.fallback_text ?? "");
+    if (nextNodes.length === 0 && !fallbackText) {
+      return c.json({ error: "유효한 nodes 또는 fallbackText가 하나 이상 필요합니다." }, 400);
+    }
+
+    const title =
+      typeof body.title === "string"
+        ? body.title.trim().slice(0, 140)
+        : (existing?.title ?? surfaceId);
+    const kind = body.kind !== undefined ? sanitizeSurfaceKind(body.kind) : (existing?.kind ?? "card");
+    const lastAssistantTurn = db.listTurns(id).filter((t) => t.role !== "user").pop();
+    const resolvedTurnId =
+      typeof body.turnId === "string" && body.turnId.trim()
+        ? body.turnId.trim()
+        : (existing?.turn_id ?? orchestrator.getLiveTurnId(id) ?? lastAssistantTurn?.id ?? null);
+
+    const surface = db.upsertSurface({
+      thread_id: id,
+      turn_id: resolvedTurnId,
+      surface_id: surfaceId,
+      title,
+      kind,
+      fallback_text: fallbackText,
+      nodes_json: JSON.stringify(nextNodes),
+      status: "active",
+    });
+    orchestrator.emitSurfaceUpsert(id, surface);
+    return c.json({ ok: true, surface }, existing ? 200 : 201);
+  });
+
+  app.post("/api/threads/:id/surfaces/:surfaceId/action", async (c) => {
+    const id = c.req.param("id");
+    const rawSurfaceId = c.req.param("surfaceId");
+    const surfaceId = sanitizeSurfaceId(rawSurfaceId);
+    if (!surfaceId) return c.json({ error: "유효하지 않은 surfaceId입니다." }, 400);
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const surface = db.getSurface(id, surfaceId);
+    if (!surface) return c.json({ error: "Surface를 찾을 수 없습니다." }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      type?: "toggle_check" | "dismiss" | "trigger";
+      itemId?: string;
+      checked?: boolean;
+      actionId?: string;
+      note?: string;
+    };
+    const actionType = body.type ?? "trigger";
+    const curState = parseSurfaceState(surface.state_json);
+
+    if (actionType === "dismiss") {
+      const updated = db.updateSurfaceState(id, surfaceId, JSON.stringify(curState), "dismissed");
+      orchestrator.emitSurfaceRemoved(id, surfaceId);
+      return c.json({ ok: true, dismissed: true, surface: updated });
+    }
+
+    if (actionType === "toggle_check") {
+      const itemId = typeof body.itemId === "string" ? body.itemId.trim().slice(0, 60) : "";
+      if (!itemId || typeof body.checked !== "boolean") {
+        return c.json({ error: "itemId와 checked(boolean)가 필요합니다." }, 400);
+      }
+      const nextState = {
+        ...curState,
+        checked: { ...(curState.checked ?? {}), [itemId]: body.checked },
+      };
+      const updated = db.updateSurfaceState(id, surfaceId, JSON.stringify(nextState));
+      if (updated) orchestrator.emitSurfaceUpsert(id, updated);
+      return c.json({ ok: true, surface: updated });
+    }
+
+    const actionId = typeof body.actionId === "string" ? body.actionId.trim() : "";
+    if (!actionId) return c.json({ error: "actionId가 필요합니다." }, 400);
+    const nodes = parseSurfaceNodes(surface.nodes_json);
+    const found = findSurfaceAction(nodes, actionId);
+    if (!found) return c.json({ error: "해당 액션을 찾을 수 없습니다." }, 404);
+
+    const nextState = {
+      ...curState,
+      lastAction: { actionId: found.id, label: found.label, at: new Date().toISOString() },
+    };
+    const updated = db.updateSurfaceState(id, surfaceId, JSON.stringify(nextState)) ?? surface;
+    orchestrator.emitSurfaceUpsert(id, updated);
+
+    const prompt = formatSurfaceActionPrompt({
+      surface: updated,
+      action: found,
+      note: typeof body.note === "string" ? body.note : undefined,
+    });
+
+    const wasRunning = orchestrator.isRunning(id);
+    const compacting = compactingThreads.has(id);
+    const canSteer = wasRunning && orchestrator.canSteer(id, "primary");
+
+    if (compacting || (wasRunning && !canSteer)) {
+      const queued = messageQueue.enqueue(id, {
+        prompt,
+        target: "primary",
+        attachments: [],
+        autoVerify: null,
+        source: "user",
+        sourceThreadId: null,
+      });
+      return c.json(
+        {
+          ok: true,
+          surface: updated,
+          dispatched: queued.dispatched,
+          queued: !queued.dispatched,
+          position: queued.dispatched ? 0 : queued.position,
+        },
+        202
+      );
+    }
+
+    void orchestrator
+      .sendUserMessage(id, prompt, {
+        target: "primary",
+        steer: canSteer,
+      })
+      .catch((err) => {
+        console.error("[orchestrator] surface action sendUserMessage error:", err);
+      });
+
+    return c.json({ ok: true, surface: updated, dispatched: true, queued: false, steered: canSteer }, 202);
+  });
+
+  app.post("/api/threads/:id/decision-flags/dismiss", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { flagId?: string };
+    const flagId = typeof body.flagId === "string" && body.flagId.trim() ? body.flagId.trim() : null;
+    if (!flagId) {
+      decisionFlagsByThread.delete(id);
+    } else {
+      const remaining = (decisionFlagsByThread.get(id) ?? []).filter((f) => f.id !== flagId);
+      if (remaining.length === 0) decisionFlagsByThread.delete(id);
+      else decisionFlagsByThread.set(id, remaining);
+    }
+    const nextFlags = decisionFlagsByThread.get(id) ?? [];
+    orchestrator.emitDecisionFlags(id, nextFlags);
+    return c.json({ ok: true, decisionFlags: nextFlags });
   });
 
   // Called by the bridge MCP server after a spawn/send/close succeeded: :id is the calling session. The line is
@@ -1399,6 +1666,58 @@ export function createApp(
       orchestrator.emitThreadUpdated(updated);
     }
     return c.json({ thread: { ...(updated ?? existing), running: orchestrator.isRunning(id) }, title: smart });
+  });
+
+  app.get("/api/threads/:id/worktree/merge-preview", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (!thread.worktree_path || !thread.worktree_branch) {
+      return c.json({ error: "워크트리로 격리된 세션이 아닙니다." }, 400);
+    }
+    const project = db.getProject(thread.project_id);
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    try {
+      const preview = await previewWorktreeMerge(project.cwd, thread.worktree_path, thread.worktree_branch);
+      return c.json({ preview });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "병합 미리보기 실패" }, 500);
+    }
+  });
+
+  app.post("/api/threads/:id/worktree/merge", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (!thread.worktree_path || !thread.worktree_branch) {
+      return c.json({ error: "워크트리로 격리된 세션이 아닙니다." }, 400);
+    }
+    if (orchestrator.isRunning(id)) {
+      return c.json({ error: "실행 중인 세션의 워크트리는 병합할 수 없습니다." }, 409);
+    }
+    const project = db.getProject(thread.project_id);
+    if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      mode?: "merge" | "squash";
+      cleanup?: boolean;
+      commitMessage?: string;
+    };
+    const result = await mergeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch, {
+      mode: body.mode === "merge" ? "merge" : "squash",
+      cleanup: body.cleanup !== false,
+      commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined,
+    });
+    if (!result.ok) {
+      return c.json(result, 409);
+    }
+    if (result.cleanedUp) {
+      const updated = db.clearThreadWorktree(id);
+      if (updated) {
+        orchestrator.emitThreadUpdated(updated);
+      }
+      orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
+    }
+    return c.json(result);
   });
 
   app.delete("/api/threads/:id", async (c) => {
@@ -1693,7 +2012,6 @@ export function createApp(
     return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) }, clearTurn });
   });
 
-  const compactingThreads = new Set<string>();
   // A stuck /compact must not hold the session (and messages queued behind it) for the 180-minute turn timeout.
   const COMPACT_TIMEOUT_MS = 10 * 60_000;
   const idleCompactAttempted = new Map<string, string>();
@@ -1730,7 +2048,26 @@ export function createApp(
       };
     }
 
-    compactingThreads.add(id);
+    const compactInfo: CompactingInfo = opts?.autoIdle
+      ? {
+          reason: "auto_idle",
+          startedAt: new Date().toISOString(),
+          idleMinutes: opts.autoIdle.idleMinutes,
+          contextTokens: opts.autoIdle.contextTokens,
+        }
+      : opts?.autoThreshold
+        ? {
+            reason: "auto_threshold",
+            startedAt: new Date().toISOString(),
+            contextTokens: opts.autoThreshold.contextTokens,
+            thresholdTokens: opts.autoThreshold.thresholdTokens,
+          }
+        : {
+            reason: "manual",
+            startedAt: new Date().toISOString(),
+          };
+    compactingThreads.set(id, compactInfo);
+    orchestrator.emitCompactState(id, compactInfo);
     try {
       const runCwd = await orchestrator.prepareRunCwd(id);
       const formatTokLabel = (n: number) =>
@@ -1843,6 +2180,7 @@ export function createApp(
       };
     } finally {
       compactingThreads.delete(id);
+      orchestrator.emitCompactState(id, orchestrator.getCompactingInfo(id));
       // Messages queued during the compaction go first; child reports are deferred behind them.
       messageQueue.drain(id);
       const flushTimer = setTimeout(() => orchestrator.flushParentReports(id), 300);
@@ -1915,6 +2253,41 @@ export function createApp(
   // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the
   // queue then drains when that compaction ends (performThreadCompact's finally).
   orchestrator.addRunFinishedListener((threadId, _turn, aborted) => messageQueue.onRunFinished(threadId, aborted));
+  // Lightweight turn-end decision flagging: surfaces silent scope reductions, workarounds, and unverified claims.
+  orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
+    if (aborted || !lastTurn || lastTurn.status !== "done" || lastTurn.role !== "primary") return;
+    const flags = detectDecisionFlags({
+      turnId: lastTurn.id,
+      response: lastTurn.response,
+      toolEventsJson: lastTurn.tool_events_json,
+    });
+    if (flags.length > 0) {
+      decisionFlagsByThread.set(threadId, flags);
+    } else {
+      decisionFlagsByThread.delete(threadId);
+    }
+    orchestrator.emitDecisionFlags(threadId, flags);
+  });
+
+  // Post-turn lightweight static diagnostics (tsc / go vet / ruff) when working tree files changed.
+  orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
+    if (process.env.NODE_TEST_CONTEXT) return;
+    if (aborted || !lastTurn || lastTurn.status !== "done" || lastTurn.role !== "primary") return;
+    const thread = db.getThread(threadId);
+    if (!thread) return;
+    const project = db.getProject(thread.project_id);
+    if (!project) return;
+    const cwd = thread.worktree_path || project.cwd;
+    void (async () => {
+      const git = await getGitSnapshot(cwd).catch(() => null);
+      if (!git?.isGit || git.changedFiles.length === 0) return;
+      const report = await runProjectDiagnostics(cwd, git.changedFiles).catch(() => null);
+      if (!report) return;
+      diagnosticsByThread.set(threadId, report);
+      orchestrator.emitDiagnostics(threadId, report);
+    })();
+  });
+
   // One desktop notification when a whole run ends (after pair review rounds), not after every answer
   orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
     if (aborted || !lastTurn || lastTurn.status !== "done") return;
@@ -2325,6 +2698,9 @@ export function createApp(
   app.get("/api/projects/:id/file", (c) => {
     const proj = db.getProject(c.req.param("id"));
     if (!proj) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
+    const threadId = c.req.query("threadId");
+    const thread = threadId ? db.getThread(threadId) : undefined;
+    const baseDir = thread && thread.project_id === proj.id && thread.worktree_path ? thread.worktree_path : proj.cwd;
     const rel = String(c.req.query("path") || "").trim();
     if (!rel) return c.json({ error: "path 쿼리가 필요합니다." }, 400);
     if (isSecretOrSensitivePath(rel)) {
@@ -2336,7 +2712,7 @@ export function createApp(
       });
     }
     try {
-      const rootReal = fs.realpathSync(proj.cwd);
+      const rootReal = fs.realpathSync(baseDir);
       const targetAbs = path.resolve(rootReal, rel);
       if (targetAbs !== rootReal && !targetAbs.startsWith(rootReal + path.sep)) {
         return c.json({ error: "프로젝트 폴더 밖 파일은 열 수 없습니다." }, 403);
@@ -2715,7 +3091,33 @@ export function createApp(
     return c.json({ items, schedules: db.listSchedules() });
   });
 
-  const runScheduleNow = async (schedId: string) => {
+  app.get("/api/review-queue", async (c) => {
+    const projects = db.listProjects();
+    const projMap = new Map(projects.map((p) => [p.id, p]));
+    const threads = db.listThreads().filter((t) => !t.archived);
+    const sources = threads.map((t) => {
+      const latest = db.getLatestTurnPreview(t.id);
+      const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
+      const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
+      const handoffs = db.listHandoffs(t.id);
+      return {
+        thread: {
+          ...t,
+          running: orchestrator.isRunning(t.id),
+          waitingApproval: orchestrator.hasPendingPermission(t.id),
+        },
+        project: projMap.get(t.project_id) ?? null,
+        decisionFlags: decisionFlagsByThread.get(t.id) ?? [],
+        pendingPermissions: orchestrator.getPendingPermissions(t.id),
+        latestHandoff: handoffs.length > 0 ? handoffs[handoffs.length - 1] : null,
+        lastSnippet: rawText.replace(/\s+/g, " ").trim().slice(0, 180),
+      };
+    });
+    const items = await buildReviewQueue(sources);
+    return c.json({ items });
+  });
+
+  const runScheduleNow = async (schedId: string, late?: { scheduledHhmm: string; nowHhmm: string }) => {
     const sched = db.getSchedule(schedId);
     if (!sched) throw new Error("예약 작업을 찾을 수 없습니다.");
     const proj = db.getProject(sched.project_id);
@@ -2737,7 +3139,7 @@ export function createApp(
     }
     db.updateSchedule(sched.id, { last_run_at: new Date().toISOString(), thread_id: targetThread.id });
     void orchestrator
-      .sendUserMessage(targetThread.id, `[예약 작업: ${sched.name}]\n${sched.prompt}`, {
+      .sendUserMessage(targetThread.id, scheduleMessage(sched, late), {
         target: "primary",
         autoVerify: false,
       })
@@ -2812,14 +3214,13 @@ export function createApp(
   if (!process.env.NODE_TEST_CONTEXT) {
     const schedTimer = setInterval(() => {
       const now = new Date();
-      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-      const todayKey = now.toISOString().slice(0, 10);
       for (const s of db.listSchedules()) {
         if (!s.enabled) continue;
         if (s.daily_time) {
-          const ranToday = s.last_run_at && s.last_run_at.slice(0, 10) === todayKey;
-          if (!ranToday && hhmm === s.daily_time) {
-            void runScheduleNow(s.id).catch(() => {});
+          // Local-day check; a job missed while the server was down runs late the same day (see schedule-due.ts)
+          const due = dailyScheduleDue(s, now);
+          if (due.due) {
+            void runScheduleNow(s.id, due.late ? due : undefined).catch(() => {});
           }
         } else {
           const lastMs = s.last_run_at ? Date.parse(s.last_run_at) : 0;
@@ -2941,7 +3342,7 @@ export function createApp(
     });
   }
 
-  return { app, db, orchestrator, terminals };
+  return { app, db, orchestrator, terminals, setRemoteInfo };
 }
 
 const isMain =
@@ -2951,8 +3352,8 @@ if (isMain) {
     const port = Number(process.env.PORT || 4173);
     const host = "127.0.0.1";
     // Host info is read even when remote access is off, so the setting can turn the listener on without a restart.
-    const remoteInfo = await getTailscaleHostInfo();
-    const { app, db, orchestrator, terminals } = createApp(undefined, remoteInfo, port);
+    let remoteInfo = await getTailscaleHostInfo();
+    const { app, db, orchestrator, terminals, setRemoteInfo } = createApp(undefined, remoteInfo, port);
     const servers: Array<ReturnType<typeof serve>> = [];
 
     const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
@@ -2968,13 +3369,14 @@ if (isMain) {
 
     let tsServer: ReturnType<typeof serve> | null = null;
     const syncRemoteListener = () => {
-      const want = getSettings().advanced.remoteAccess && Boolean(remoteInfo?.ip);
-      if (want && !tsServer && remoteInfo?.ip) {
+      const ri = remoteInfo;
+      const want = getSettings().advanced.remoteAccess && Boolean(ri?.ip);
+      if (want && !tsServer && ri?.ip) {
         try {
-          const srv = serve({ fetch: app.fetch, port, hostname: remoteInfo.ip }, (info) => {
+          const srv = serve({ fetch: app.fetch, port, hostname: ri.ip }, (info) => {
             remoteListenerState.listening = true;
             console.log(
-              `[bridge-server] tailscale remote on http://${remoteInfo.ip}:${info.port} (owner: ${remoteInfo.ownerLogin})`
+              `[bridge-server] tailscale remote on http://${ri.ip}:${info.port} (owner: ${ri.ownerLogin})`
             );
           });
           srv.on("error", (err) => {
@@ -3000,8 +3402,9 @@ if (isMain) {
     let httpsServer: https.Server | null = null;
     let httpsStarting = false;
     const syncHttpsListener = async () => {
+      const ri = remoteInfo;
       const { remoteAccess, phoneHttps } = getSettings().advanced;
-      const want = remoteAccess && phoneHttps && Boolean(remoteInfo?.ip && remoteInfo?.dnsName);
+      const want = remoteAccess && phoneHttps && Boolean(ri?.ip && ri?.dnsName);
       if (!want) {
         if (httpsServer) {
           httpsServer.close();
@@ -3011,10 +3414,10 @@ if (isMain) {
         }
         return;
       }
-      if (httpsStarting || !remoteInfo?.dnsName || !remoteInfo.ip) return;
+      if (httpsStarting || !ri?.dnsName || !ri.ip) return;
       httpsStarting = true;
       try {
-        const tls = await ensureTailscaleCert(remoteInfo.dnsName);
+        const tls = await ensureTailscaleCert(ri.dnsName);
         if (!tls) return;
         // The switch may have been turned off while the certificate was being fetched
         const now = getSettings().advanced;
@@ -3028,12 +3431,12 @@ if (isMain) {
         const srv = serve({
           fetch: app.fetch,
           port: httpsPort,
-          hostname: remoteInfo.ip,
+          hostname: ri.ip,
           createServer: https.createServer,
           serverOptions: { cert: tls.cert, key: tls.key },
         }) as unknown as https.Server;
         srv.on("listening", () => {
-          remoteListenerState.httpsUrl = `https://${remoteInfo.dnsName}:${httpsPort}`;
+          remoteListenerState.httpsUrl = `https://${ri.dnsName}:${httpsPort}`;
           console.log(`[bridge-server] tailscale https on ${remoteListenerState.httpsUrl} (cert until ${tls.validTo.toISOString()})`);
         });
         srv.on("error", (err) => {
@@ -3053,6 +3456,22 @@ if (isMain) {
     }
     syncRemoteListener();
     void syncHttpsListener();
+    // After a reboot Bridge can start before Tailscale (12/15: 27 s earlier) and remoteInfo stays null,
+    // so the phone listener never opens. Keep reading until Tailscale answers, then open the listeners.
+    if (!remoteInfo) {
+      const tsRetry = setInterval(() => {
+        void getTailscaleHostInfo().then((info) => {
+          if (!info || remoteInfo) return;
+          clearInterval(tsRetry);
+          remoteInfo = info;
+          setRemoteInfo(info);
+          console.log(`[bridge-server] tailscale became available (${info.ip})`);
+          syncRemoteListener();
+          void syncHttpsListener();
+        });
+      }, 15_000);
+      tsRetry.unref?.();
+    }
     // tailscale cert only reissues inside the last 30 days, so a daily check keeps it renewed
     const certTimer = setInterval(() => void syncHttpsListener(), 24 * 60 * 60_000);
     certTimer.unref?.();
