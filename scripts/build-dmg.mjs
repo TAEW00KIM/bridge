@@ -8,6 +8,19 @@
  *   node scripts/build-dmg.mjs --ad-hoc         # Local standalone packaging smoke test (no Developer ID)
  *   node scripts/build-dmg.mjs --notarize       # Full Developer ID sign + Apple notarytool + staple + spctl verify
  *
+ * Outputs in release/: Bridge-<v>-<arch>.dmg, plus the auto-update pair Bridge-<v>-darwin-<arch>.zip and
+ * releases-darwin-<arch>.json. Upload all three to the GitHub release tagged v<v>; installed apps read the JSON
+ * from releases/latest/download/ (Squirrel.Mac serverType "json") and fetch the zip from the tagged release.
+ * With --notarize the .app itself is notarized and stapled before zipping, then the DMG as before.
+ *
+ * Test-only env (isolated update tests, never for public builds):
+ *   BRIDGE_BUILD_VERSION=0.90.1        override package.json version (plain x.y.z)
+ *   BRIDGE_APP_PROFILE=updtest         separate app name, userData, lock and log folder
+ *   BRIDGE_APP_PORT=4197               separate local server port
+ *   BRIDGE_UPDATE_FEED=<url>           releases JSON the app reads
+ *   BRIDGE_UPDATE_DOWNLOAD_BASE=<url>  zip URL prefix (default https://github.com/<repo>/releases/download)
+ *   BRIDGE_RELEASE_DIR=<dir>           output folder (default release/)
+ *
  * Notarization env vars (when --notarize is passed):
  *   Option A (Keychain profile): BRIDGE_NOTARY_PROFILE=<profile-name>
  *   Option B (ASC API key):      BRIDGE_NOTARY_KEY=/path/to/AuthKey_XXX.p8
@@ -15,6 +28,7 @@
  *                                BRIDGE_NOTARY_ISSUER=<issuer-uuid>
  */
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +55,8 @@ const ENTITLEMENTS = path.join(ROOT, "electron/entitlements.mac.plist");
 const STAGE_ROOT = path.join(ROOT, ".build/dmg-stage");
 const DMG_CONTENT = path.join(STAGE_ROOT, "dmg-root");
 const STAGING_APP = path.join(DMG_CONTENT, `${APP_NAME}.app`);
-const RELEASE_DIR = path.join(ROOT, "release");
+const RELEASE_DIR = path.resolve(process.env.BRIDGE_RELEASE_DIR || path.join(ROOT, "release"));
+const RELEASE_REPO = process.env.BRIDGE_RELEASE_REPO || "TAEW00KIM/bridge";
 
 function run(cmd, cmdArgs, opts = {}) {
   const res = spawnSync(cmd, cmdArgs, { cwd: ROOT, stdio: "inherit", ...opts });
@@ -198,9 +213,29 @@ function main() {
   }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-  const version = pkg.version || "0.1.0";
+  const version = process.env.BRIDGE_BUILD_VERSION || pkg.version || "0.1.0";
+  // Squirrel.Mac compares versions with NSNumericSearch, so keep them plain x.y.z (no "v", no prerelease suffix).
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error(`Version must be plain x.y.z for the updater, got "${version}"`);
+  }
   const gitHash = capture("git", ["rev-parse", "--short", "HEAD"]);
   const arch = process.arch === "arm64" ? "arm64" : process.arch;
+  const updateFeedUrl =
+    process.env.BRIDGE_UPDATE_FEED ||
+    `https://github.com/${RELEASE_REPO}/releases/latest/download/releases-darwin-${arch}.json`;
+  const downloadBase = (
+    process.env.BRIDGE_UPDATE_DOWNLOAD_BASE || `https://github.com/${RELEASE_REPO}/releases/download`
+  ).replace(/\/+$/, "");
+  // Public (notarized) builds must fetch updates over https; http is only for local loopback tests.
+  for (const [name, value] of [["update feed", updateFeedUrl], ["download base", downloadBase]]) {
+    const u = new URL(value);
+    const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    if (u.protocol !== "https:" && (doNotarize || !loopback)) {
+      throw new Error(`The ${name} must use https for this build: ${value}`);
+    }
+  }
+  const appProfile = (process.env.BRIDGE_APP_PROFILE || "").replace(/[^a-z0-9-]/gi, "");
+  const appPort = Number(process.env.BRIDGE_APP_PORT || 0) || undefined;
 
   console.log(`[build-dmg] Assembling standalone ${APP_NAME}.app v${version} (${arch})...`);
   fs.rmSync(STAGE_ROOT, { recursive: true, force: true });
@@ -251,6 +286,9 @@ function main() {
         version,
         gitHash,
         builtAt: new Date().toISOString(),
+        updateFeedUrl,
+        ...(appProfile ? { profile: appProfile } : {}),
+        ...(appPort ? { port: appPort } : {}),
       },
       null,
       2
@@ -286,6 +324,45 @@ function main() {
 
   // Sign standalone Bridge.app inside-out
   signAppInsideOut(STAGING_APP, signer);
+
+  // Auto-update pair: zip of the (stapled) app + releases JSON. ditto keeps framework symlinks and signatures intact.
+  const zipName = `${APP_NAME}-${version}-darwin-${arch}.zip`;
+  const zipPath = path.join(RELEASE_DIR, zipName);
+  const zipApp = () => {
+    fs.rmSync(zipPath, { force: true });
+    run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", STAGING_APP, zipPath]);
+  };
+  if (doNotarize) {
+    zipApp();
+    const authArgs = buildNotaryAuthArgs();
+    console.log(`[build-dmg] Submitting ${zipName} (app) to Apple Notary Service...`);
+    run("xcrun", ["notarytool", "submit", zipPath, ...authArgs, "--wait"]);
+    console.log("[build-dmg] Stapling notarization ticket to the app...");
+    run("xcrun", ["stapler", "staple", STAGING_APP]);
+    run("xcrun", ["stapler", "validate", STAGING_APP]);
+  }
+  zipApp();
+  const zipBytes = fs.readFileSync(zipPath);
+  const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
+  const feedName = `releases-darwin-${arch}.json`;
+  const feed = {
+    currentRelease: version,
+    releases: [
+      {
+        version,
+        updateTo: {
+          version,
+          name: version,
+          notes: "",
+          pub_date: new Date().toISOString(),
+          url: `${downloadBase}/v${version}/${zipName}`,
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(RELEASE_DIR, feedName), `${JSON.stringify(feed, null, 2)}\n`);
+  console.log(`[build-dmg] Update zip: ${zipPath} (${(zipBytes.length / (1024 * 1024)).toFixed(1)} MB, sha256 ${zipSha256})`);
+  console.log(`[build-dmg] Update feed: ${path.join(RELEASE_DIR, feedName)} -> ${feed.releases[0].updateTo.url}`);
 
   // Add /Applications symlink for drag-to-install DMG layout
   fs.symlinkSync("/Applications", path.join(DMG_CONTENT, "Applications"));

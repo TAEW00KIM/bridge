@@ -111,8 +111,94 @@ const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string }> = [
   { id: "low", label: "Low" },
   { id: "medium", label: "Med" },
   { id: "high", label: "High" },
+  { id: "xhigh", label: "XHigh" },
   { id: "max", label: "Max" },
 ];
+
+/** Always-visible compact effort control next to the model picker (desktop; phones keep it in the picker). */
+function EffortInline({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: EffortLevel;
+  onChange: (next: EffortLevel) => void;
+}) {
+  const found = EFFORT_OPTIONS.findIndex((o) => o.id === value);
+  const idx = found < 0 ? 1 : found;
+  const last = EFFORT_OPTIONS.length - 1;
+  return (
+    <div className="effort-inline" title={`${label}: ${EFFORT_OPTIONS[idx].label}`}>
+      <input
+        type="range"
+        className="effort-slider effort-slider-sm"
+        min={0}
+        max={last}
+        step={1}
+        value={idx}
+        aria-label={label}
+        aria-valuetext={EFFORT_OPTIONS[idx].label}
+        style={{ "--effort-pct": `${(idx / last) * 100}%` } as React.CSSProperties}
+        onChange={(e) => {
+          const next = EFFORT_OPTIONS[Number(e.target.value)]?.id;
+          if (next && next !== value) onChange(next);
+        }}
+      />
+      <span className="effort-inline-label">{EFFORT_OPTIONS[idx].label}</span>
+    </div>
+  );
+}
+
+function EffortSlider({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: EffortLevel;
+  onChange: (next: EffortLevel) => void;
+}) {
+  const found = EFFORT_OPTIONS.findIndex((o) => o.id === value);
+  const idx = found < 0 ? 1 : found;
+  const last = EFFORT_OPTIONS.length - 1;
+  const pick = (i: number) => {
+    const next = EFFORT_OPTIONS[i]?.id;
+    if (next && next !== value) onChange(next);
+  };
+  return (
+    <div className="pop-effort">
+      <div className="pop-effort-head">
+        <span>{label}</span>
+        <strong>{EFFORT_OPTIONS[idx].label}</strong>
+      </div>
+      <input
+        type="range"
+        className="effort-slider"
+        min={0}
+        max={last}
+        step={1}
+        value={idx}
+        aria-label={label}
+        aria-valuetext={EFFORT_OPTIONS[idx].label}
+        style={{ "--effort-pct": `${(idx / last) * 100}%` } as React.CSSProperties}
+        onChange={(e) => pick(Number(e.target.value))}
+      />
+      <div className="effort-ticks">
+        {EFFORT_OPTIONS.map((opt, i) => (
+          <button
+            key={opt.id}
+            type="button"
+            className={i === idx ? "active" : ""}
+            onClick={() => pick(i)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert: string }> {
   return [
@@ -143,7 +229,7 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
     },
     {
       cmd: "/effort",
-      desc: tr("추론 강도 변경 (low, medium, high, max)", "Change reasoning effort (low, medium, high, max)", lang),
+      desc: tr("추론 강도 변경 (low, medium, high, xhigh, max)", "Change reasoning effort (low, medium, high, xhigh, max)", lang),
       insert: "/effort ",
     },
     {
@@ -269,6 +355,7 @@ function formatEffortShort(e?: EffortLevel): string {
   if (!e) return "High";
   if (e === "low") return "Low";
   if (e === "medium") return "Medium";
+  if (e === "xhigh") return "XHigh";
   if (e === "max") return "Max";
   return "High";
 }
@@ -1868,34 +1955,20 @@ export const Composer = React.memo(function Composer({
           {browseInfo && supportsEffort(browseInfo.id) && (
             <>
               <div className="pop-divider" />
-              <div className="pop-compact-row">
-                <span>{t("추론 강도 (Effort)", "Reasoning effort")}</span>
-                <div className="segmented">
-                  {EFFORT_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={
-                        (thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")) === opt.id
-                          ? "active"
-                          : ""
-                      }
-                      onClick={() => {
-                        const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
-                          primary_effort: opt.id,
-                        };
-                        if (thread.primary_provider !== browseInfo.id) {
-                          patch.primary_provider = browseInfo.id;
-                          patch.primary_model = browseInfo.defaultModel ?? browseInfo.models[0]?.id;
-                        }
-                        onUpdateThread(patch);
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <EffortSlider
+                label={t("추론 강도 (Effort)", "Reasoning effort")}
+                value={thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")}
+                onChange={(next) => {
+                  const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
+                    primary_effort: next,
+                  };
+                  if (thread.primary_provider !== browseInfo.id) {
+                    patch.primary_provider = browseInfo.id;
+                    patch.primary_model = browseInfo.defaultModel ?? browseInfo.models[0]?.id;
+                  }
+                  onUpdateThread(patch);
+                }}
+              />
             </>
           )}
 
@@ -2015,21 +2088,11 @@ export const Composer = React.memo(function Composer({
               </div>
 
               {supportsEffort(thread.verifier_provider) && (
-                <div className="pop-compact-row">
-                  <span>{t("검증 추론 강도", "Verifier effort")}</span>
-                  <div className="segmented">
-                    {EFFORT_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        className={(thread.verifier_effort || "medium") === opt.id ? "active" : ""}
-                        onClick={() => onUpdateThread({ verifier_effort: opt.id })}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <EffortSlider
+                  label={t("검증 추론 강도", "Verifier effort")}
+                  value={thread.verifier_effort || "medium"}
+                  onChange={(next) => onUpdateThread({ verifier_effort: next })}
+                />
               )}
 
               <div className="pop-compact-row">
@@ -2216,9 +2279,18 @@ export const Composer = React.memo(function Composer({
             >
               <span className={`dot ${thread.primary_provider}`} />
               <span>{curMain}</span>
-              {displayTier && <span className="model-tier">{displayTier}</span>}
+              {curTier && <span className="model-tier">{curTier}</span>}
+              {!curTier && displayTier && <span className="model-tier effort-in-trigger">{displayTier}</span>}
               <ChevronDown size={12} style={{ color: "var(--text-muted)" }} />
             </button>
+
+            {supportsEffort(thread.primary_provider) && (
+              <EffortInline
+                label={t("추론 강도", "Reasoning effort")}
+                value={thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")}
+                onChange={(next) => onUpdateThread({ primary_effort: next })}
+              />
+            )}
 
             {thread.mode === "pair" && target === "verifier" && (
               <span className="target-note">{t(`수신: ${vName}`, `To: ${vName}`)}</span>

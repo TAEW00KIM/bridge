@@ -218,7 +218,27 @@ final class BridgeLiveController {
         return Date().timeIntervalSince(createdAt) >= maxActivityLifetimeSeconds
     }
 
+    private var ensuring = false
+    private var ensurePending: (reason: String, force: Bool)? = nil
+
+    /// Serialized: stats and sync polls can call this at the same moment, and the awaits inside
+    /// (end, retry sleep) let a second call run mid-rotation. On 12/17 both rotated the same activity
+    /// and each requested a new one, leaving an orphan pill that never updated.
     private func ensureSingleActivity(reason: String, forceUpdate: Bool = false) async {
+        if ensuring {
+            ensurePending = (reason, (ensurePending?.force ?? false) || forceUpdate)
+            return
+        }
+        ensuring = true
+        defer { ensuring = false }
+        await ensureSingleActivityLocked(reason: reason, forceUpdate: forceUpdate)
+        while let next = ensurePending {
+            ensurePending = nil
+            await ensureSingleActivityLocked(reason: next.reason, forceUpdate: next.force)
+        }
+    }
+
+    private func ensureSingleActivityLocked(reason: String, forceUpdate: Bool = false) async {
         if let existing = activity {
             if existing.activityState == .active {
                 if needsRotation() {
@@ -232,6 +252,8 @@ final class BridgeLiveController {
                     return
                 }
             } else {
+                // Stale or ended by the system: end it for sure so it cannot linger next to the new one.
+                await existing.end(nil, dismissalPolicy: .immediate)
                 self.activity = nil
                 self.activityCreatedAt = nil
                 self.lastPushedState = nil
@@ -252,12 +274,17 @@ final class BridgeLiveController {
             self.lastPushedState = state
             self.lastPushDate = Date()
             log("ACTIVITY_START id=\(act.id) reason=\(reason) runs=\(activeRuns) approvals=\(waitingApprovals) cpu=\(currentStats.cpuPercent)% ram=\(currentStats.ramPercent)%")
+            // Only one pill may exist: end anything else this app still owns.
+            for other in Activity<BridgeActivityAttributes>.activities where other.id != act.id {
+                await other.end(nil, dismissalPolicy: .immediate)
+                log("ORPHAN_ENDED id=\(other.id)")
+            }
         } catch {
             log("ACTIVITY_START_ERR reason=\(reason) error=\(String(reflecting: error))")
             if !reason.hasSuffix(":retry") {
                 try? await Task.sleep(for: .milliseconds(700))
                 if self.activity == nil {
-                    await ensureSingleActivity(reason: "\(reason):retry", forceUpdate: forceUpdate)
+                    await ensureSingleActivityLocked(reason: "\(reason):retry", forceUpdate: forceUpdate)
                 }
             }
         }

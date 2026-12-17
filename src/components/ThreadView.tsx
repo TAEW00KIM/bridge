@@ -88,6 +88,8 @@ interface ThreadViewProps {
   onSurfaceAction?: (surfaceId: string, req: SurfaceActionRequest) => Promise<void> | void;
   threads?: ThreadRecord[];
   onSelectThread?: (threadId: string) => void;
+  /** Bumped when the user sends a message: jump to the bottom and stay pinned, even if scrolled up. */
+  pinRequest?: number;
 }
 
 /** Cross-session messaging: links this session sent (per turn) and lookup/navigation for sender names. */
@@ -1315,6 +1317,7 @@ export const ThreadView = React.memo(function ThreadView({
   onSurfaceAction,
   threads,
   onSelectThread,
+  pinRequest = 0,
 }: ThreadViewProps) {
   const { t } = useI18n();
   const linkCtx = useMemo(
@@ -1496,6 +1499,14 @@ export const ThreadView = React.memo(function ThreadView({
     });
     return () => cancelAnimationFrame(raf);
   }, [thread.id, viewMode]);
+
+  // A message the user just sent: re-stick to the bottom so the new turn and its reply stay in view.
+  useLayoutEffect(() => {
+    if (!pinRequest) return;
+    stickRef.current = true;
+    setShowJumpBtn(false);
+    pinToBottom();
+  }, [pinRequest]);
 
   // Keep viewport pinned to bottom before first paint when an uncached thread finishes loading (0 -> N turns)
   useLayoutEffect(() => {

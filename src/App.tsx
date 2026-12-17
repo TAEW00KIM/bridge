@@ -290,6 +290,7 @@ export default function App() {
   const [decisionFlags, setDecisionFlags] = useState<DecisionFlag[]>([]);
   const [surfaces, setSurfaces] = useState<SurfaceBlockRecord[]>([]);
   const [watchdogAlert, setWatchdogAlert] = useState<WatchdogAlert | null>(null);
+  const [pinRequest, setPinRequest] = useState(0);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
@@ -551,6 +552,15 @@ export default function App() {
   );
 
   useEffect(() => {
+    const onOpenSettings = (e: Event) => {
+      const tab = (e as CustomEvent<{ tab?: string } | undefined>).detail?.tab;
+      setSettingsOpen((cur) => (tab ? { tab } : cur ?? {}));
+    };
+    window.addEventListener("bridge:open-settings", onOpenSettings);
+    return () => window.removeEventListener("bridge:open-settings", onOpenSettings);
+  }, []);
+
+  useEffect(() => {
     const onCaptureKey = (e: KeyboardEvent) => {
       const digitShortcut = getCmdDigitShortcut(e);
       if (digitShortcut !== null) {
@@ -564,6 +574,10 @@ export default function App() {
           e.stopPropagation();
           stableHandlersRef.current.handleSelectThread(target.id, "all");
         }
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ",") {
+        // Browser/PWA path. In the Electron app the menu accelerator takes Cmd+, and sends bridge:open-settings.
+        e.preventDefault();
+        setSettingsOpen((cur) => cur ?? {});
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         setBoardOpen((v) => !v);
@@ -1705,6 +1719,7 @@ export default function App() {
     opts?: { steer?: boolean; interrupt?: boolean }
   ): Promise<boolean> => {
     if (!activeThread) return false;
+    setPinRequest((n) => n + 1);
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
       void Notification.requestPermission().catch(() => {});
     }
@@ -1758,6 +1773,7 @@ export default function App() {
 
   const handleSendQueuedNow = async (queueId: string, mode?: "steer" | "interrupt") => {
     if (!activeThread) return;
+    setPinRequest((n) => n + 1);
     try {
       await api.sendQueuedMessageNow(activeThread.id, queueId, mode);
     } catch (ex) {
@@ -1899,11 +1915,11 @@ export default function App() {
     if (action.type === "effort") {
       const norm = action.level.trim().toLowerCase();
       const mapped = norm === "med" ? "medium" : norm;
-      if (mapped !== "low" && mapped !== "medium" && mapped !== "high" && mapped !== "max") {
+      if (mapped !== "low" && mapped !== "medium" && mapped !== "high" && mapped !== "xhigh" && mapped !== "max") {
         setErrorBanner(
           t(
-            "추론 강도는 low, medium, high, max 중 하나를 입력해 주세요 (예: /effort high).",
-            "Reasoning effort must be one of low, medium, high, or max (e.g. /effort high)."
+            "추론 강도는 low, medium, high, xhigh, max 중 하나를 입력해 주세요 (예: /effort high).",
+            "Reasoning effort must be one of low, medium, high, xhigh, or max (e.g. /effort high)."
           )
         );
         return;
@@ -3078,6 +3094,7 @@ export default function App() {
                       const prompt = `[결정 사항 재검토 요청] (${flag.label}) "${flag.excerpt}"\n임의 축소나 임시 우회, 검증 생략 없이 원래 요청대로 완결해 주세요. 구조상 어렵다면 이유와 대안을 먼저 설명해 주세요.`;
                       void handleSend(prompt, "primary", []);
                     }}
+                    pinRequest={pinRequest}
                     threads={threads}
                     onSelectThread={stableOnSelectThread}
                   />

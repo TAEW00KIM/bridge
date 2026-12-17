@@ -3,7 +3,7 @@ export type ThreadMode = "single" | "pair";
 export type TurnRole = "user" | "primary" | "verifier" | "system";
 export type TurnStatus = "running" | "done" | "error" | "aborted";
 export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions";
-export type EffortLevel = "low" | "medium" | "high" | "max";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type ProjectGroup = "Main" | "회사" | "개발" | "학교" | "생활";
 
 export interface ProjectRecord {
@@ -608,8 +608,27 @@ declare global {
       openInEditor?: (filePath: string) => Promise<boolean>;
       copyFileToClipboard?: (filePath: string) => Promise<boolean>;
       readClipboardImage?: () => Promise<{ name: string; dataUrl: string } | null>;
+      /** Present only in desktop builds that ship the built-in updater (electron/main.cjs). */
+      updates?: {
+        getState: () => Promise<DesktopUpdateState>;
+        check: () => Promise<DesktopUpdateState>;
+        install: () => Promise<DesktopUpdateState>;
+        setAutoCheck: (on: boolean) => Promise<DesktopUpdateState>;
+        onState: (listener: (state: DesktopUpdateState) => void) => () => void;
+      };
     };
   }
+}
+
+export interface DesktopUpdateState {
+  supported: boolean;
+  reason: string;
+  status: "idle" | "checking" | "downloading" | "none" | "ready" | "error";
+  currentVersion: string;
+  availableVersion: string;
+  checkedAt: number;
+  error: string;
+  autoCheck: boolean;
 }
 
 /** Server-wide settings (server/settings.ts). Secrets come back blank with a has* flag. */

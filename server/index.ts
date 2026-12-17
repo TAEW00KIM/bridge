@@ -216,7 +216,7 @@ function isClaudePermMode(v: unknown): v is ClaudePermMode {
 }
 
 function isEffortLevel(v: unknown): v is EffortLevel {
-  return v === "low" || v === "medium" || v === "high" || v === "max";
+  return v === "low" || v === "medium" || v === "high" || v === "xhigh" || v === "max";
 }
 
 const ALLOWED_UPLOAD_EXTS = UPLOAD_EXTS_ALLOWED;

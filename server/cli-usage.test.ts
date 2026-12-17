@@ -242,6 +242,53 @@ describe("Usage limits", () => {
     await cache.get(true);
     assert.equal(claudeCalls, 2, "refresh=1 bypasses the cache");
   });
+
+  it("keeps serving the last ok value through a transient failure, but not a login loss", async () => {
+    let now = 0;
+    let calls = 0;
+    const results: ProviderLimits[] = [
+      { status: "ok", fiveHour: null, weekly: { remainingPct: 38, resetsAt: null }, fetchedAt: "t0" },
+      { status: "unavailable", fiveHour: null, weekly: null, error: "HTTP 429", fetchedAt: "t1" },
+      { status: "unavailable", fiveHour: null, weekly: null, error: "HTTP 429", fetchedAt: "t2" },
+      { status: "login_required", fiveHour: null, weekly: null, fetchedAt: "t3" },
+    ];
+    const cache = new UsageLimitsCache({
+      claude: async () => results[calls++]!,
+      agy: async () => ({ status: "ok", fiveHour: null, weekly: null, fetchedAt: "a" }),
+      okTtlMs: 120_000,
+      failTtlMs: 60_000,
+      staleOkMs: 15 * 60_000,
+      nowMs: () => now,
+    });
+    assert.equal((await cache.get()).claude.weekly?.remainingPct, 38);
+    now = 121_000;
+    const during = (await cache.get()).claude;
+    assert.equal(during.status, "ok", "429 must not blank the numbers");
+    assert.equal(during.weekly?.remainingPct, 38);
+    assert.equal(during.fetchedAt, "t0", "fetchedAt shows the age of the served value");
+    now = 182_000;
+    await cache.get();
+    assert.equal(calls, 3, "the failure is retried after failTtl");
+    now = 20 * 60_000;
+    assert.equal((await cache.get()).claude.status, "login_required", "login loss is shown at once");
+  });
+
+  it("stops serving the last ok value after staleOkMs", async () => {
+    let now = 0;
+    let calls = 0;
+    const cache = new UsageLimitsCache({
+      claude: async () =>
+        calls++ === 0
+          ? { status: "ok", fiveHour: null, weekly: { remainingPct: 38, resetsAt: null }, fetchedAt: "t0" }
+          : { status: "unavailable", fiveHour: null, weekly: null, fetchedAt: "t1" },
+      agy: async () => ({ status: "ok", fiveHour: null, weekly: null, fetchedAt: "a" }),
+      staleOkMs: 15 * 60_000,
+      nowMs: () => now,
+    });
+    await cache.get();
+    now = 16 * 60_000;
+    assert.equal((await cache.get()).claude.status, "unavailable");
+  });
 });
 
 describe("AGY auto-compaction threshold", () => {

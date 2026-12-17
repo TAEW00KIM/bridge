@@ -3,7 +3,7 @@ export type ThreadMode = "single" | "pair";
 export type TurnRole = "user" | "primary" | "verifier" | "system";
 export type TurnStatus = "running" | "done" | "error" | "aborted";
 export type ClaudePermMode = "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions";
-export type EffortLevel = "low" | "medium" | "high" | "max";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type ProjectGroup = "Main" | "회사" | "개발" | "학교" | "생활";
 
 export interface ProjectRecord {

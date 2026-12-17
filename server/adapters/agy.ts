@@ -569,7 +569,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.5.0" },
+        clientInfo: { name: "bridge", version: "0.6.0" },
       },
       20_000
     )

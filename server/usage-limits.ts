@@ -210,20 +210,29 @@ export interface UsageLimitsCacheOptions {
   agy: () => Promise<ProviderLimits>;
   okTtlMs?: number;
   failTtlMs?: number;
+  /** How long the last good value is still served when a fetch is "unavailable" (default 15 min). */
+  staleOkMs?: number;
   nowMs?: () => number;
 }
 
-/** Caches each provider separately: successes for okTtlMs (default 2 min), failures for failTtlMs (default 1 min). */
+/**
+ * Caches each provider separately: successes for okTtlMs (default 2 min), failures for failTtlMs (default 1 min).
+ * A transient "unavailable" (429, timeout) keeps serving the last ok value for up to staleOkMs,
+ * so clients don't blank the numbers; login_required is passed through as is.
+ */
 export class UsageLimitsCache {
   private entries = new Map<"claude" | "agy", { value: ProviderLimits; expiresAt: number }>();
+  private lastOk = new Map<"claude" | "agy", { value: ProviderLimits; at: number }>();
   private inflight = new Map<"claude" | "agy", Promise<ProviderLimits>>();
   private okTtl: number;
   private failTtl: number;
+  private staleOk: number;
   private now: () => number;
 
   constructor(private opts: UsageLimitsCacheOptions) {
     this.okTtl = opts.okTtlMs ?? 2 * 60_000;
     this.failTtl = opts.failTtlMs ?? 60_000;
+    this.staleOk = opts.staleOkMs ?? 15 * 60_000;
     this.now = opts.nowMs ?? (() => Date.now());
   }
 
@@ -233,8 +242,17 @@ export class UsageLimitsCache {
     const running = this.inflight.get(key);
     if (running) return running;
     const p = (key === "claude" ? this.opts.claude() : this.opts.agy())
-      .then((value) => {
-        this.entries.set(key, { value, expiresAt: this.now() + (value.status === "ok" ? this.okTtl : this.failTtl) });
+      .then((fresh) => {
+        const now = this.now();
+        let value = fresh;
+        if (fresh.status === "ok") {
+          this.lastOk.set(key, { value: fresh, at: now });
+        } else if (fresh.status === "unavailable") {
+          const prev = this.lastOk.get(key);
+          if (prev && now - prev.at <= this.staleOk) value = prev.value;
+        }
+        // A failure is retried after failTtl even when the last good value is served meanwhile.
+        this.entries.set(key, { value, expiresAt: now + (fresh.status === "ok" ? this.okTtl : this.failTtl) });
         return value;
       })
       .finally(() => {

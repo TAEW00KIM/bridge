@@ -74,6 +74,8 @@
 
 [GitHub Releases](https://github.com/TAEW00KIM/bridge/releases/latest)에서 Apple 공증(Developer ID 서명 및 스테이플링)이 완료된 Apple Silicon용 `.dmg`를 내려받아 **Bridge**를 응용 프로그램 폴더에 옮겨 바로 실행할 수 있습니다. 별도의 Node.js 설치가 필요 없으며 데이터는 `~/Library/Application Support/Bridge/data`에 저장됩니다.
 
+v0.6.0부터는 앱이 스스로 업데이트합니다. 켤 때와 6시간마다 GitHub Releases를 확인해 새 버전을 뒤에서 내려받고, 실행 중인 세션과 백그라운드 작업이 없을 때 재시작을 알려 줍니다. 재시작하지 않으면 다음에 열 때 적용됩니다. 설정 > 고급 > Bridge 업데이트에서 지금 확인하거나 자동 확인을 끌 수 있습니다. v0.5.0 이하에는 업데이트 기능이 없으니 v0.6.0은 한 번 직접 설치해야 합니다.
+
 ### 소스에서 직접 실행
 
 ```bash
@@ -118,6 +120,8 @@ node scripts/build-dmg.mjs --ad-hoc
 # Developer ID 서명 + Apple 공증(notarytool) + 스테이플링
 BRIDGE_NOTARY_KEY=/path/to/AuthKey.p8 BRIDGE_NOTARY_KEY_ID=<ID> BRIDGE_NOTARY_ISSUER=<UUID> npm run release:dmg
 ```
+
+`release/`에는 `.dmg` 말고도 `Bridge-<버전>-darwin-arm64.zip`과 `releases-darwin-arm64.json`이 생깁니다. 세 파일을 모두 `v<버전>` 태그의 GitHub 릴리즈에 올립니다. 설치된 앱은 `releases/latest/download/`의 JSON을 읽고, zip은 태그가 붙은 릴리즈에서 받습니다. 버전은 `x.y.z` 형식이어야 합니다.
 
 ## 환경변수 설정
 

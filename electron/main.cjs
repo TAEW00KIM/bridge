@@ -1,16 +1,23 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, shell } = require("electron");
+const {
+  app,
+  autoUpdater,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  Notification,
+  shell,
+} = require("electron");
 const { execFile, execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 
-const PORT = Number(process.env.PORT || 4173);
-const SERVER_URL = `http://127.0.0.1:${PORT}`;
 let serverChild = null;
 let mainWindow = null;
-
-app.setName("Bridge");
 // Cap Chromium disk cache (48MB) and renderer V8 heap (512MB) to keep memory footprint lean on 16GB Macs
 app.commandLine.appendSwitch("disk-cache-size", String(48 * 1024 * 1024));
 app.commandLine.appendSwitch("js-flags", "--max-old-space-size=512");
@@ -29,6 +36,11 @@ function loadAppConfig() {
         version: parsed.version || app.getVersion(),
         gitHash: parsed.gitHash || "",
         builtAt: parsed.builtAt || "",
+        // Standalone builds only. updateFeedUrl: releases JSON for the built-in updater.
+        // profile/port: an isolated copy (own name, userData, lock and server port), used for update tests.
+        updateFeedUrl: standalone && typeof parsed.updateFeedUrl === "string" ? parsed.updateFeedUrl : "",
+        profile: typeof parsed.profile === "string" ? parsed.profile.replace(/[^a-z0-9-]/gi, "") : "",
+        port: Number(parsed.port) || 0,
       };
     }
   } catch {
@@ -41,10 +53,43 @@ function loadAppConfig() {
     version: app.getVersion(),
     gitHash: "",
     builtAt: "",
+    updateFeedUrl: "",
+    profile: "",
+    port: 0,
   };
 }
 
 const APP_CONFIG = loadAppConfig();
+// A port pinned in app-config (isolated test builds) wins over an inherited PORT, which a shell started from inside
+// Bridge carries (PORT=4173) and would otherwise attach the copy to the main server.
+const PORT = Number(APP_CONFIG.port || process.env.PORT || 4173);
+const SERVER_URL = `http://127.0.0.1:${PORT}`;
+const SERVER_ORIGIN = new URL(SERVER_URL).origin;
+
+/**
+ * IPC is only for Bridge's own UI: the top frame of the main window, served by the local server, outside /api/
+ * (raw workspace files live there). Anything else gets an error instead of file, shell or updater access.
+ */
+function isTrustedIpcSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return false;
+  const frame = event.senderFrame;
+  if (!frame || frame.parent) return false;
+  try {
+    const url = new URL(frame.url);
+    return url.origin === SERVER_ORIGIN && !url.pathname.startsWith("/api/");
+  } catch {
+    return false;
+  }
+}
+
+function handleTrusted(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedIpcSender(event)) throw new Error(`Rejected ${channel} from an untrusted frame`);
+    return handler(event, ...args);
+  });
+}
+// Must run before anything reads userData or takes the single-instance lock.
+app.setName(APP_CONFIG.profile ? `Bridge ${APP_CONFIG.profile}` : "Bridge");
 
 function loadLoginShellEnv(nodeBin) {
   const merged = { ...process.env };
@@ -110,7 +155,7 @@ function resolveNodeBin(shellEnv) {
 }
 
 function getLogFilePath() {
-  const logDir = path.join(os.homedir(), "Library", "Logs", "Bridge");
+  const logDir = path.join(os.homedir(), "Library", "Logs", app.getName());
   fs.mkdirSync(logDir, { recursive: true });
   return path.join(logDir, "server.log");
 }
@@ -144,6 +189,8 @@ async function ensureServer() {
   const serverEntry = path.join(rootDir, "server/index.ts");
   const spawnArgs = fs.existsSync(bundledServer) ? [bundledServer] : [tsxCli, serverEntry];
   const childEnv = { ...shellEnv, PORT: String(PORT) };
+  // Isolated copies (update tests) must never run `claude update` / `codex update` on this machine's CLIs.
+  if (APP_CONFIG.profile) childEnv.BRIDGE_CLI_UPDATE = "0";
   if (useEmbeddedNode) {
     childEnv.ELECTRON_RUN_AS_NODE = "1";
     if (!childEnv.BRIDGE_DATA_DIR) {
@@ -197,7 +244,25 @@ async function ensureServer() {
 
 function runSelfUpdate() {
   if (APP_CONFIG.standalone) {
-    void shell.openExternal("https://github.com/TAEW00KIM/bridge/releases");
+    if (updateState.status === "ready") {
+      void installUpdateNow();
+      return;
+    }
+    if (!updateState.supported) {
+      const choice = dialog.showMessageBoxSync(mainWindow, {
+        type: "info",
+        buttons: ["다운로드 페이지 열기", "닫기"],
+        defaultId: 0,
+        cancelId: 1,
+        title: "Bridge 업데이트",
+        message: "이 앱은 자동 업데이트를 쓸 수 없습니다.",
+        detail: updateState.reason || "",
+      });
+      if (choice === 0) void shell.openExternal(RELEASES_PAGE_URL);
+      return;
+    }
+    checkForUpdatesNow();
+    openSettingsInWindow("advanced");
     return;
   }
   const rootDir = APP_CONFIG.appRoot;
@@ -229,6 +294,309 @@ function runSelfUpdate() {
   fs.closeSync(logFd);
   child.unref();
   app.quit();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Built-in updater for standalone (dmg) builds: Squirrel.Mac reads a static releases JSON (serverType "json")
+// published with each GitHub release, downloads the signed zip and checks it against this app's code signature.
+// A restart is only offered once Bridge has no running sessions or background tasks; a downloaded update is
+// otherwise applied the next time the app starts.
+const RELEASES_PAGE_URL = "https://github.com/TAEW00KIM/bridge/releases";
+const UPDATE_FIRST_CHECK_MS = 20 * 1000;
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const UPDATE_IDLE_POLL_MS = 30 * 1000;
+const updateState = {
+  supported: false,
+  reason: "",
+  status: "idle", // idle | checking | downloading | none | ready | error
+  currentVersion: APP_CONFIG.version,
+  availableVersion: "",
+  checkedAt: 0,
+  error: "",
+  autoCheck: true,
+};
+let updateFirstTimer = null;
+let updateTimer = null;
+let updateIdleTimer = null;
+let updateReadyNotified = false;
+let updateInstalling = false;
+
+function errorText(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Short, user-facing text for an updater error. The raw message goes to the server log. */
+function friendlyUpdateError(err) {
+  const raw = errorText(err);
+  if (/running application/i.test(raw)) {
+    return "이 앱의 서명을 확인할 수 없어 자동 업데이트를 쓸 수 없습니다. 다운로드 페이지에서 새로 설치해 주세요.";
+  }
+  if (/code signature|did not pass validation|signature/i.test(raw)) {
+    return "받은 업데이트의 서명이 이 앱과 맞지 않아 설치하지 않았습니다.";
+  }
+  if (/NSURLErrorDomain|offline|internet|timed out|could not connect|network|-100\d/i.test(raw)) {
+    return "업데이트 서버에 연결하지 못했습니다. 다음 확인 때 다시 시도합니다.";
+  }
+  if (/JSON|parse|invalid.*response|status code|404/i.test(raw)) {
+    return "업데이트 정보를 읽지 못했습니다. 다음 확인 때 다시 시도합니다.";
+  }
+  return "업데이트를 확인하지 못했습니다. 자세한 내용은 서버 로그에 있습니다.";
+}
+
+function updatePrefsPath() {
+  return path.join(app.getPath("userData"), "update-prefs.json");
+}
+
+function loadUpdatePrefs() {
+  try {
+    const prefs = JSON.parse(fs.readFileSync(updatePrefsPath(), "utf8"));
+    if (typeof prefs.autoCheck === "boolean") updateState.autoCheck = prefs.autoCheck;
+  } catch {
+    // no prefs yet
+  }
+}
+
+function saveUpdatePrefs() {
+  try {
+    fs.writeFileSync(updatePrefsPath(), JSON.stringify({ autoCheck: updateState.autoCheck }, null, 2));
+  } catch {
+    // ignore
+  }
+}
+
+function publishUpdateState() {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send("updates:state", { ...updateState });
+  }
+}
+
+function setUpdateState(patch) {
+  Object.assign(updateState, patch);
+  publishUpdateState();
+}
+
+function logUpdate(line) {
+  try {
+    fs.appendFileSync(getLogFilePath(), `[bridge-update] ${new Date().toISOString()} ${line}\n`);
+  } catch {
+    // ignore
+  }
+}
+
+function fetchHealthJson() {
+  return new Promise((resolve) => {
+    const req = http.get(`${SERVER_URL}/api/health`, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => {
+        try {
+          resolve(res.statusCode === 200 ? JSON.parse(body) : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.setTimeout(2000, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function activeWorkCount(health) {
+  if (!health) return 0;
+  return Number(health.activeRuns || 0) + Number(health.activeBackgroundTasks || 0);
+}
+
+function updateUnsupportedReason() {
+  if (process.platform !== "darwin") return "macOS에서만 자동 업데이트를 씁니다.";
+  if (!APP_CONFIG.standalone) return "소스로 설치한 앱은 npm run update:app으로 업데이트합니다.";
+  if (!APP_CONFIG.updateFeedUrl) return "이 빌드에는 업데이트 주소가 없습니다.";
+  if (app.getAppPath().startsWith("/Volumes/")) {
+    return "디스크 이미지에서 바로 실행 중입니다. Bridge를 응용 프로그램 폴더로 옮긴 뒤 다시 열어 주세요.";
+  }
+  return "";
+}
+
+function stopUpdateTimers() {
+  if (updateFirstTimer) clearTimeout(updateFirstTimer);
+  if (updateTimer) clearInterval(updateTimer);
+  updateFirstTimer = null;
+  updateTimer = null;
+}
+
+function scheduleUpdateChecks() {
+  stopUpdateTimers();
+  if (!updateState.supported || !updateState.autoCheck || updateState.status === "ready") return;
+  updateFirstTimer = setTimeout(checkForUpdatesNow, UPDATE_FIRST_CHECK_MS);
+  updateTimer = setInterval(checkForUpdatesNow, UPDATE_CHECK_INTERVAL_MS);
+}
+
+function checkForUpdatesNow() {
+  if (!updateState.supported) return;
+  if (["checking", "downloading", "ready"].includes(updateState.status)) return;
+  try {
+    autoUpdater.checkForUpdates();
+  } catch (err) {
+    logUpdate(`check failed: ${errorText(err)}`);
+    setUpdateState({ status: "error", error: friendlyUpdateError(err), checkedAt: Date.now() });
+  }
+}
+
+/** Ends the server this app spawned and waits for it, so the next launch does not reuse an old server. */
+function stopServerChild(timeoutMs = 0) {
+  const child = serverChild;
+  serverChild = null;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    child.once("exit", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+      return;
+    }
+    if (timeoutMs <= 0) {
+      finish();
+      return;
+    }
+    setTimeout(() => {
+      if (done) return;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      setTimeout(finish, 300);
+    }, timeoutMs);
+  });
+}
+
+function notifyUpdateReady() {
+  const version = updateState.availableVersion ? ` ${updateState.availableVersion}` : "";
+  logUpdate(`ready${version}, idle, notifying`);
+  if (!Notification.isSupported()) return;
+  const note = new Notification({
+    title: `Bridge${version} 업데이트 준비됨`,
+    body: "눌러서 재시작하면 적용됩니다. 그냥 두면 다음에 열 때 적용됩니다.",
+  });
+  note.on("click", () => void installUpdateNow());
+  note.show();
+}
+
+function watchForIdleThenNotify() {
+  if (updateIdleTimer || updateReadyNotified) return;
+  const tick = async () => {
+    if (updateReadyNotified) return;
+    const health = await fetchHealthJson();
+    if (!health || activeWorkCount(health) > 0) return;
+    clearInterval(updateIdleTimer);
+    updateIdleTimer = null;
+    updateReadyNotified = true;
+    notifyUpdateReady();
+  };
+  updateIdleTimer = setInterval(() => void tick(), UPDATE_IDLE_POLL_MS);
+  void tick();
+}
+
+async function installUpdateNow() {
+  if (updateState.status !== "ready" || updateInstalling) return;
+  const health = await fetchHealthJson();
+  const busy = activeWorkCount(health);
+  const version = updateState.availableVersion || "새 버전";
+  let detail = "대화 기록과 설정은 그대로 남습니다.";
+  if (!health) detail = "작업 상태를 확인하지 못했습니다. 실행 중인 작업이 있으면 중단됩니다.";
+  else if (busy > 0) detail = `실행 중인 작업 ${busy}건이 중단됩니다. 대화 기록은 그대로 남습니다.`;
+  const options = {
+    type: "question",
+    buttons: ["재시작", "나중에"],
+    defaultId: !health || busy > 0 ? 1 : 0,
+    cancelId: 1,
+    title: "Bridge 업데이트",
+    message: `Bridge ${version}로 재시작할까요?`,
+    detail,
+  };
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const choice = win ? dialog.showMessageBoxSync(win, options) : dialog.showMessageBoxSync(options);
+  if (choice !== 0) return;
+  updateInstalling = true;
+  logUpdate(`installing ${version} (active work ${busy})`);
+  saveWindowState(mainWindow);
+  await stopServerChild(5000);
+  autoUpdater.quitAndInstall();
+}
+
+function setupAutoUpdater() {
+  loadUpdatePrefs();
+  const reason = updateUnsupportedReason();
+  if (reason) {
+    setUpdateState({ supported: false, reason });
+    return;
+  }
+  try {
+    autoUpdater.setFeedURL({ url: APP_CONFIG.updateFeedUrl, serverType: "json" });
+  } catch (err) {
+    setUpdateState({ supported: false, reason: `업데이트를 설정하지 못했습니다: ${errorText(err)}` });
+    logUpdate(`setFeedURL failed: ${errorText(err)}`);
+    return;
+  }
+  autoUpdater.on("checking-for-update", () => setUpdateState({ status: "checking", error: "" }));
+  autoUpdater.on("update-available", () => {
+    logUpdate("update available, downloading");
+    setUpdateState({ status: "downloading" });
+  });
+  autoUpdater.on("update-not-available", () => setUpdateState({ status: "none", checkedAt: Date.now() }));
+  autoUpdater.on("update-downloaded", (_event, _notes, releaseName) => {
+    stopUpdateTimers();
+    logUpdate(`downloaded ${releaseName || ""}`);
+    setUpdateState({ status: "ready", availableVersion: String(releaseName || ""), checkedAt: Date.now() });
+    watchForIdleThenNotify();
+  });
+  autoUpdater.on("error", (err) => {
+    logUpdate(`error: ${errorText(err)}`);
+    setUpdateState({ status: "error", error: friendlyUpdateError(err), checkedAt: Date.now() });
+  });
+  // quitAndInstall skips before-quit, so end the server here as well.
+  autoUpdater.on("before-quit-for-update", () => {
+    saveWindowState(mainWindow);
+    void stopServerChild();
+  });
+  setUpdateState({ supported: true, reason: "" });
+  scheduleUpdateChecks();
+}
+
+handleTrusted("updates:getState", () => ({ ...updateState }));
+handleTrusted("updates:check", () => {
+  checkForUpdatesNow();
+  return { ...updateState };
+});
+handleTrusted("updates:install", async () => {
+  await installUpdateNow();
+  return { ...updateState };
+});
+handleTrusted("updates:setAutoCheck", (_event, on) => {
+  updateState.autoCheck = Boolean(on);
+  saveUpdatePrefs();
+  if (updateState.autoCheck) scheduleUpdateChecks();
+  else stopUpdateTimers();
+  publishUpdateState();
+  return { ...updateState };
+});
+
+function openSettingsInWindow(tab) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const detail = JSON.stringify({ tab: tab || "" });
+  void mainWindow.webContents
+    .executeJavaScript(`window.dispatchEvent(new CustomEvent("bridge:open-settings", { detail: ${detail} }))`)
+    .catch(() => {});
 }
 
 const DEFAULT_ZOOM_FACTOR = 0.9;
@@ -379,15 +747,15 @@ function createWindow() {
   });
 
   // Never allow the top-level Bridge window to navigate away to an external site
-  const expectedOrigin = new URL(SERVER_URL).origin;
+  // Same-origin /api/ pages (raw workspace files) are kept out of the window too, since it carries the preload API.
   mainWindow.webContents.on("will-navigate", (event, url) => {
-    let targetOrigin = "";
+    let target = null;
     try {
-      targetOrigin = new URL(url).origin;
+      target = new URL(url);
     } catch {
-      targetOrigin = "";
+      target = null;
     }
-    if (targetOrigin !== expectedOrigin) {
+    if (!target || target.origin !== SERVER_ORIGIN || target.pathname.startsWith("/api/")) {
       event.preventDefault();
       if (url.startsWith("http://") || url.startsWith("https://")) {
         void shell.openExternal(url);
@@ -426,8 +794,15 @@ function setupApplicationMenu() {
             label: "Bridge",
             submenu: [
               { role: "about", label: "Bridge 정보" },
+              { type: "separator" },
               {
-                label: "업데이트 실행...",
+                label: "설정...",
+                accelerator: "CmdOrCtrl+,",
+                click: () => openSettingsInWindow(),
+              },
+              { type: "separator" },
+              {
+                label: APP_CONFIG.standalone ? "업데이트 확인..." : "업데이트 실행...",
                 click: () => runSelfUpdate(),
               },
               {
@@ -508,7 +883,7 @@ function setupApplicationMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-ipcMain.handle("dialog:pickDirectory", async () => {
+handleTrusted("dialog:pickDirectory", async () => {
   const win = BrowserWindow.getFocusedWindow() || mainWindow;
   const result = await dialog.showOpenDialog(win, {
     properties: ["openDirectory", "createDirectory"],
@@ -540,7 +915,7 @@ function resolveHomeDesktopPath(rawPath) {
   }
 }
 
-ipcMain.handle("shell:openPath", async (_ev, rawPath) => {
+handleTrusted("shell:openPath", async (_ev, rawPath) => {
   const target = resolveHomeDesktopPath(rawPath);
   if (target) {
     shell.showItemInFolder(target);
@@ -549,14 +924,14 @@ ipcMain.handle("shell:openPath", async (_ev, rawPath) => {
   return false;
 });
 
-ipcMain.handle("shell:openDefault", async (_ev, rawPath) => {
+handleTrusted("shell:openDefault", async (_ev, rawPath) => {
   const target = resolveHomeDesktopPath(rawPath);
   if (!target) return false;
   const errMsg = await shell.openPath(target);
   return errMsg === "";
 });
 
-ipcMain.handle("shell:openInEditor", async (_ev, rawPath) => {
+handleTrusted("shell:openInEditor", async (_ev, rawPath) => {
   const target = resolveHomeDesktopPath(rawPath);
   if (!target || process.platform !== "darwin") return false;
   const editors = [
@@ -575,7 +950,7 @@ ipcMain.handle("shell:openInEditor", async (_ev, rawPath) => {
   });
 });
 
-ipcMain.handle("clipboard:copyFile", async (_ev, rawPath) => {
+handleTrusted("clipboard:copyFile", async (_ev, rawPath) => {
   const target = resolveHomeDesktopPath(rawPath);
   if (!target || process.platform !== "darwin") return false;
   return await new Promise((resolve) => {
@@ -597,7 +972,7 @@ ipcMain.handle("clipboard:copyFile", async (_ev, rawPath) => {
   });
 });
 
-ipcMain.handle("clipboard:readImage", async () => {
+handleTrusted("clipboard:readImage", async () => {
   try {
     // 1. Check macOS file URL on clipboard (Finder copy / iPhone Universal Clipboard file)
     const rawFileUrl = clipboard.read("public.file-url");
@@ -694,6 +1069,7 @@ if (!gotLock) {
     try {
       await ensureServer();
       createWindow();
+      setupAutoUpdater();
       if (pendingDeepLinkThreadId) {
         const tid = pendingDeepLinkThreadId;
         pendingDeepLinkThreadId = null;

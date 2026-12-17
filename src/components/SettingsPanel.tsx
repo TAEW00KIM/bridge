@@ -28,7 +28,7 @@ import {
 import { useAppSettings, type DeviceSettings } from "../settingsStore";
 import { TERMINAL_FONTS, type TerminalLook } from "./terminalTheme";
 import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
-import type { AppSettings, AppSettingsPatch, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
+import type { AppSettings, AppSettingsPatch, DesktopUpdateState, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
 
 export type ThemePref = "system" | "light" | "dark";
 
@@ -240,6 +240,74 @@ function usePushState() {
   return { status, subscribed, refresh };
 }
 
+/** Built-in app updater state. Null when this window has no updater (browser, PWA, source installs before relaunch). */
+function useDesktopUpdates() {
+  const bridge = typeof window !== "undefined" ? window.bridgeDesktop?.updates : undefined;
+  const [state, setState] = useState<DesktopUpdateState | null>(null);
+  useEffect(() => {
+    if (!bridge) return;
+    let alive = true;
+    bridge.getState().then((s) => alive && setState(s)).catch(() => {});
+    const off = bridge.onState((s) => alive && setState(s));
+    return () => {
+      alive = false;
+      off();
+    };
+  }, [bridge]);
+  return { bridge, state };
+}
+
+type Translate = (ko: string, en: string) => string;
+
+function appUpdateRow(
+  bridge: NonNullable<NonNullable<Window["bridgeDesktop"]>["updates"]>,
+  u: DesktopUpdateState,
+  t: Translate
+): Row {
+  const checked = u.checkedAt
+    ? new Date(u.checkedAt).toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    : "";
+  let desc: string;
+  if (!u.supported) desc = u.reason;
+  else if (u.status === "ready")
+    desc = t(
+      `${u.availableVersion || "새 버전"}을 받아 두었습니다. 재시작하면 적용되고, 그냥 두면 다음에 열 때 적용됩니다.`,
+      `${u.availableVersion || "A new version"} is downloaded. Restart to apply, or it applies the next time Bridge opens.`
+    );
+  else if (u.status === "downloading") desc = t("새 버전을 받는 중입니다.", "Downloading the new version.");
+  else if (u.status === "checking") desc = t("확인하는 중입니다.", "Checking.");
+  else if (u.status === "none")
+    desc = t(`최신 버전입니다 (${u.currentVersion}, ${checked} 확인).`, `Up to date (${u.currentVersion}, checked ${checked}).`);
+  else if (u.status === "error") desc = u.error || t("업데이트를 확인하지 못했습니다.", "Update check failed.");
+  else
+    desc = u.autoCheck
+      ? t(`지금 버전 ${u.currentVersion}. 6시간마다 새 버전을 확인합니다.`, `Version ${u.currentVersion}. Checks every 6 hours.`)
+      : t(`지금 버전 ${u.currentVersion}. 자동 확인이 꺼져 있습니다.`, `Version ${u.currentVersion}. Automatic checks are off.`);
+  const busy = u.status === "checking" || u.status === "downloading";
+  return {
+    id: "appUpdate",
+    label: t("Bridge 업데이트", "Bridge updates"),
+    desc,
+    control: u.supported ? (
+      <span className="set-inline">
+        {u.status === "ready" ? (
+          <button type="button" className="set-btn" onClick={() => void bridge.install()}>
+            {t("재시작해서 적용", "Restart to update")}
+          </button>
+        ) : (
+          <button type="button" className="set-btn" disabled={busy} onClick={() => void bridge.check()}>
+            {t("지금 확인", "Check now")}
+          </button>
+        )}
+        <span className="set-unit">{t("자동 확인", "Auto check")}</span>
+        <Toggle on={u.autoCheck} onChange={(on) => void bridge.setAutoCheck(on)} label={t("자동 확인", "Auto check")} />
+      </span>
+    ) : (
+      <span />
+    ),
+  };
+}
+
 function useSections(props: SettingsShellProps): Section[] {
   const { server, updateServer, device, updateDevice } = useAppSettings();
   const { lang, setLang, t } = useI18n();
@@ -249,6 +317,7 @@ function useSections(props: SettingsShellProps): Section[] {
   const [pushMsg, setPushMsg] = useState("");
   const [pushBusy, setPushBusy] = useState(false);
   const push = usePushState();
+  const updates = useDesktopUpdates();
 
   useEffect(() => {
     api.getIdleCompactSettings().then((r) => setIdle(r.settings)).catch(() => {});
@@ -272,6 +341,7 @@ function useSections(props: SettingsShellProps): Section[] {
     { id: "low", label: "low" },
     { id: "medium", label: "medium" },
     { id: "high", label: "high" },
+    { id: "xhigh", label: "xhigh" },
     { id: "max", label: "max" },
   ];
   const lineKey = Math.abs(device.chatLineHeight - 1.55) < 0.05 ? "tight" : Math.abs(device.chatLineHeight - 1.9) < 0.05 ? "loose" : "normal";
@@ -1023,6 +1093,7 @@ function useSections(props: SettingsShellProps): Section[] {
       label: t("고급", "Advanced"),
       icon: <SlidersHorizontal size={15} />,
       rows: [
+        ...(updates.bridge && updates.state ? [appUpdateRow(updates.bridge, updates.state, t)] : []),
         {
           id: "cliUpdate",
           label: t("CLI 자동 업데이트", "CLI auto-update"),

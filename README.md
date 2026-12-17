@@ -91,6 +91,8 @@ Electron Desktop Shell (electron/main.cjs)  <--->  Mobile PWA (Tailscale whois g
 
 Download the signed and Apple-notarized `.dmg` for Apple Silicon from [GitHub Releases](https://github.com/TAEW00KIM/bridge/releases/latest), drag **Bridge** to Applications, and launch. No separate Node.js installation is required (runs on the embedded runtime, storing data in `~/Library/Application Support/Bridge/data`).
 
+From v0.6.0 the app updates itself: it checks GitHub Releases at launch and every 6 hours, downloads the new version in the background, and offers a restart once no session or background task is running. If you skip the restart, the update applies the next time Bridge opens. Settings > Advanced > Bridge updates has Check now and an auto-check switch. Versions up to v0.5.0 have no updater, so install v0.6.0 by hand once.
+
 ### Run from Source
 
 ```bash
@@ -139,6 +141,8 @@ node scripts/build-dmg.mjs --ad-hoc
 # Signed with Developer ID Application + Apple notarization + stapling
 BRIDGE_NOTARY_KEY=/path/to/AuthKey.p8 BRIDGE_NOTARY_KEY_ID=<ID> BRIDGE_NOTARY_ISSUER=<UUID> npm run release:dmg
 ```
+
+Besides the `.dmg`, `release/` gets `Bridge-<version>-darwin-arm64.zip` and `releases-darwin-arm64.json`. Upload all three to the GitHub release tagged `v<version>`: installed apps read the JSON from `releases/latest/download/` and fetch the zip from the tagged release. The version must be plain `x.y.z`.
 
 ## Configuration
 

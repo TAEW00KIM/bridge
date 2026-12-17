@@ -77,7 +77,7 @@ export interface SettingsStore {
 
 const STORE_KEY = "app";
 const PROVIDERS: Provider[] = ["claude", "agy", "codex"];
-const EFFORTS: EffortLevel[] = ["low", "medium", "high", "max"];
+const EFFORTS: EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 export const PERM_MODES: ClaudePermMode[] = ["acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"];
 
 const envNum = (name: string, fallback: number, min = -Infinity): number => {
