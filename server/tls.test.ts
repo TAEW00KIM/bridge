@@ -6,7 +6,9 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
+import http from "node:http";
 import { createApp } from "./index.js";
+import { ListenerSlot, portAccepts } from "./listener-slot.js";
 import { httpsPortFor, readTlsMaterial, splitPemBundle } from "./tls.js";
 
 function selfSigned(dir: string, name: string) {
@@ -72,5 +74,62 @@ describe("phone https listener", () => {
       db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("phone listener self-healing", () => {
+  const listen = (port = 0) =>
+    new Promise<http.Server>((resolve) => {
+      const srv = http.createServer((_req, res) => res.end("ok"));
+      srv.listen(port, "127.0.0.1", () => resolve(srv));
+    });
+  const portOf = (srv: http.Server) => (srv.address() as { port: number }).port;
+
+  it("keeps a healthy listener and closes nothing", async () => {
+    const slot = new ListenerSlot<http.Server>();
+    const srv = await listen();
+    slot.adopt(srv, "100.64.0.1");
+    try {
+      assert.equal(slot.needsOpen("100.64.0.1"), false);
+      assert.equal(slot.server, srv);
+      assert.equal(srv.listening, true);
+    } finally {
+      slot.close();
+    }
+  });
+
+  it("asks for a re-open after the listener errors", async () => {
+    const slot = new ListenerSlot<http.Server>();
+    const srv = await listen();
+    slot.adopt(srv, "100.64.0.1");
+    srv.emit("error", new Error("EADDRNOTAVAIL"));
+    assert.equal(slot.server, null);
+    assert.equal(slot.needsOpen("100.64.0.1"), true);
+    srv.close();
+  });
+
+  it("closes the old listener and asks for a new one when the address changes", async () => {
+    const slot = new ListenerSlot<http.Server>();
+    const srv = await listen();
+    slot.adopt(srv, "100.64.0.1");
+    assert.equal(slot.needsOpen("100.64.0.2"), true);
+    assert.equal(slot.server, null);
+    assert.equal(srv.listening, false);
+  });
+
+  it("closes the listener when it is no longer wanted", async () => {
+    const slot = new ListenerSlot<http.Server>();
+    const srv = await listen();
+    slot.adopt(srv, "100.64.0.1");
+    assert.equal(slot.needsOpen(null), false);
+    assert.equal(srv.listening, false);
+  });
+
+  it("portAccepts tells a live listener from a dead one", async () => {
+    const srv = await listen();
+    const port = portOf(srv);
+    assert.equal(await portAccepts("127.0.0.1", port), true);
+    await new Promise((r) => srv.close(r));
+    assert.equal(await portAccepts("127.0.0.1", port), false);
   });
 });

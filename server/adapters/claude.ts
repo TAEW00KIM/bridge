@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { getSettings } from "../settings.js";
+import { noteClaudeResolvedModel } from "../providers.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -591,6 +592,7 @@ function attachTurnHandler(
               status: String(m.status || "unknown"),
             }))
           : [];
+        if (typeof obj.model === "string") noteClaudeResolvedModel(String(turnOpts.model || ""), obj.model);
         turnOpts.onInit?.(sessionId, {
           provider: "claude",
           model: String(obj.model || turnOpts.model || "sonnet"),

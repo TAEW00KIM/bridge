@@ -6,16 +6,19 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  Loader2,
   Minimize2,
   Paperclip,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Square,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, NetworkError } from "../api";
 import { tr, useI18n, type Lang } from "../i18n";
 import { pickClipboardFiles } from "../utils/mobileUi";
+import { downscaleImageFile } from "../utils/imageResize";
 import { ImageLightbox } from "./ImageLightbox";
 import {
   applyAutoReplaceRevert,
@@ -407,6 +410,31 @@ function formatCompactTokens(n: number): string {
   return String(n);
 }
 
+const MAX_FILES_PER_PICK = 6;
+
+/** One chip per picked file until its upload finishes; a failed one stays with retry and remove. */
+interface PendingUpload {
+  id: string;
+  name: string;
+  status: "uploading" | "error";
+  error?: string;
+  previewUrl?: string;
+  file?: File;
+  dataUrl?: string;
+}
+
+let pendingSeq = 0;
+// crypto.randomUUID is missing on plain http (the phone reaches Bridge over the tailnet), so a counter
+const nextPendingId = () => `upload-${++pendingSeq}`;
+
+function uploadErrorMessage(ex: unknown): string {
+  const raw = ex instanceof Error ? ex.message : "";
+  if (ex instanceof NetworkError || !raw || /load failed|failed to fetch|networkerror|network request failed/i.test(raw)) {
+    return tr("업로드에 실패했습니다. 연결을 확인하고 다시 시도해 주세요.", "Upload failed. Check the connection and try again.");
+  }
+  return raw;
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -635,8 +663,9 @@ export const Composer = React.memo(function Composer({
   const [showAllModels, setShowAllModels] = useState(false);
 
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [uploadErr, setUploadErr] = useState("");
+  const [pending, setPending] = useState<PendingUpload[]>([]);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const uploading = pending.some((p) => p.status === "uploading");
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [globalDragOver, setGlobalDragOver] = useState(false);
@@ -659,6 +688,23 @@ export const Composer = React.memo(function Composer({
   const lastPrefillNonceRef = useRef<number | null>(null);
   const lastAutoReplaceRef = useRef<AutoReplaceRecord | null>(null);
   const resizeRafRef = useRef<number | null>(null);
+
+  // Cmd+L (Ctrl+L outside the terminal, where it clears the screen) puts the caret at the end of the composer.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.shiftKey || e.altKey || e.isComposing || e.key.toLowerCase() !== "l") return;
+      if (!e.metaKey && !e.ctrlKey) return;
+      if (!e.metaKey && (e.target as HTMLElement | null)?.closest?.(".xterm")) return;
+      const el = textareaRef.current;
+      if (!el || el.disabled) return;
+      e.preventDefault();
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   const scheduleTextareaResize = useCallback(() => {
     if (resizeRafRef.current !== null) return;
@@ -702,6 +748,8 @@ export const Composer = React.memo(function Composer({
     const draft = loadDraft(thread.id);
     setText(draft);
     setAttachments([]);
+    setPending([]);
+    setUploadNotice("");
     setMentionQuery(null);
     if (textareaRef.current) {
       textareaRef.current.style.height = "26px";
@@ -1015,38 +1063,72 @@ export const Composer = React.memo(function Composer({
     return rawName ? `${rawName}${ext}` : `pasted${ext}`;
   };
 
-  const uploadFiles = useCallback(async (files: FileList | File[]) => {
-    const list = Array.from(files);
-    if (list.length === 0) return;
-    setUploadErr("");
-    setUploading(true);
+  const runUpload = useCallback(async (item: PendingUpload) => {
     try {
-      const uploaded: UploadedAttachment[] = [];
-      for (const file of list.slice(0, 6)) {
-        const dataUrl = await readFileAsDataUrl(file);
-        const res = await api.uploadFile(inferUploadFilename(file), dataUrl);
-        uploaded.push(res);
+      let res;
+      if (item.file) {
+        const file = await downscaleImageFile(item.file);
+        res = await api.uploadFile(inferUploadFilename(file), await readFileAsDataUrl(file));
+      } else {
+        res = await api.uploadFile(item.name, item.dataUrl ?? "");
       }
-      setAttachments((prev) => [...prev, ...uploaded]);
+      // The photo is kept as soon as it is on the server, whatever happens to the other files
+      setAttachments((prev) => [...prev, res]);
+      setPending((prev) => prev.filter((p) => p.id !== item.id));
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     } catch (ex) {
-      setUploadErr(ex instanceof Error ? ex.message : tr("첨부 업로드 실패", "Failed to upload attachment"));
-    } finally {
-      setUploading(false);
+      setPending((prev) =>
+        prev.map((p) => (p.id === item.id ? { ...p, status: "error", error: uploadErrorMessage(ex) } : p))
+      );
     }
   }, []);
 
-  const uploadBase64Image = useCallback(async (name: string, dataUrl: string) => {
-    setUploadErr("");
-    setUploading(true);
-    try {
-      const res = await api.uploadFile(name, dataUrl);
-      setAttachments((prev) => [...prev, res]);
-    } catch (ex) {
-      setUploadErr(ex instanceof Error ? ex.message : tr("클립보드 이미지 업로드 실패", "Failed to upload clipboard image"));
-    } finally {
-      setUploading(false);
-    }
-  }, []);
+  const removePending = (item: PendingUpload) => {
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    setPending((prev) => prev.filter((p) => p.id !== item.id));
+  };
+
+  const retryUpload = (item: PendingUpload) => {
+    setPending((prev) => prev.map((p) => (p.id === item.id ? { ...p, status: "uploading", error: undefined } : p)));
+    void runUpload(item);
+  };
+
+  const uploadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const all = Array.from(files);
+      if (all.length === 0) return;
+      const list = all.slice(0, MAX_FILES_PER_PICK);
+      setUploadNotice(
+        all.length > MAX_FILES_PER_PICK
+          ? tr(
+              `한 번에 ${MAX_FILES_PER_PICK}개까지 첨부할 수 있어 ${MAX_FILES_PER_PICK}개만 올렸습니다.`,
+              `You can attach up to ${MAX_FILES_PER_PICK} files at once, so only ${MAX_FILES_PER_PICK} were uploaded.`
+            )
+          : ""
+      );
+      const items: PendingUpload[] = list.map((file) => ({
+        id: nextPendingId(),
+        name: file.name || inferUploadFilename(file),
+        status: "uploading",
+        file,
+        previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
+      }));
+      setPending((prev) => [...prev, ...items]);
+      // One at a time keeps phone memory and bandwidth in check; every chip already shows its state
+      for (const item of items) await runUpload(item);
+    },
+    [runUpload]
+  );
+
+  const uploadBase64Image = useCallback(
+    async (name: string, dataUrl: string) => {
+      setUploadNotice("");
+      const item: PendingUpload = { id: nextPendingId(), name, status: "uploading", dataUrl, previewUrl: dataUrl };
+      setPending((prev) => [...prev, item]);
+      await runUpload(item);
+    },
+    [runUpload]
+  );
 
   const extractClipboardFiles = (dt: DataTransfer | null): File[] => {
     if (!dt) return [];
@@ -1166,11 +1248,30 @@ export const Composer = React.memo(function Composer({
     };
   }, [uploadFiles]);
 
+  // A failed send hands the message back: the text and photos return to the composer unless the user already typed anew
+  const restoreDraft = (prompt: string, sent: UploadedAttachment[]) => {
+    setText((cur) => {
+      if (cur.trim()) return cur;
+      saveDraft(thread.id, prompt);
+      return prompt;
+    });
+    setAttachments((cur) => (cur.length > 0 ? cur : sent));
+    // Grow the box once React has put the text back
+    setTimeout(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = "26px";
+      el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+    }, 50);
+  };
+
   const submit = () => {
     const trimmed = text.trim();
     const effectivePrompt =
       trimmed || (attachments.length > 0 ? t("첨부한 이미지를 확인해 주세요.", "Please inspect the attached image.") : "");
     if (!effectivePrompt) return;
+    // Hold the send until every photo is on the server, so the message never goes out without it
+    if (uploading) return;
 
     // Immediate slash commands work even during an active turn (/go, /diff, /env, /split, /stop, etc.)
     if (trimmed && executeSlashCommand(trimmed)) {
@@ -1195,6 +1296,8 @@ export const Composer = React.memo(function Composer({
       setText("");
       saveDraft(thread.id, "");
       setAttachments([]);
+      setPending([]);
+      setUploadNotice("");
       setMentionQuery(null);
       setOpenPop(null);
       if (textareaRef.current) textareaRef.current.style.height = "26px";
@@ -1206,20 +1309,23 @@ export const Composer = React.memo(function Composer({
         effectiveMode === "interrupt" ? { interrupt: true } : effectiveMode === "steer" ? { steer: true } : undefined;
       void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, flags)).then((ok) => {
         if (ok !== false) return;
-        setText((cur) => (cur.trim() ? cur : effectivePrompt));
-        setAttachments((cur) => (cur.length > 0 ? cur : sentAttachments));
+        restoreDraft(effectivePrompt, sentAttachments);
       });
       return;
     }
 
     setOpenPop(null);
     setMentionQuery(null);
-    onSend(effectivePrompt, sendTarget, paths);
+    const sentAttachments = attachments;
     setText("");
     saveDraft(thread.id, "");
     setAttachments([]);
-    setUploadErr("");
+    setPending([]);
+    setUploadNotice("");
     if (textareaRef.current) textareaRef.current.style.height = "26px";
+    void Promise.resolve(onSend(effectivePrompt, sendTarget, paths)).then((ok) => {
+      if (ok === false) restoreDraft(effectivePrompt, sentAttachments);
+    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2202,7 +2308,7 @@ export const Composer = React.memo(function Composer({
             onClose={() => setPreviewIndex(null)}
           />
         )}
-        {(attachments.length > 0 || uploadErr) && (
+        {(attachments.length > 0 || pending.length > 0 || uploadNotice) && (
           <div className="attach-strip">
             {attachments.map((att) => (
               <div key={att.filename} className={`attach-item${att.isImage ? " is-image" : ""}`} title={att.name}>
@@ -2232,7 +2338,55 @@ export const Composer = React.memo(function Composer({
                 </button>
               </div>
             ))}
-            {uploadErr && <span style={{ color: "var(--danger)", fontSize: 11.5 }}>{uploadErr}</span>}
+            {pending.map((item) =>
+              item.status === "uploading" ? (
+                <div
+                  key={item.id}
+                  className={`attach-item attach-pending${item.previewUrl ? " is-image" : ""}`}
+                  title={t("올리는 중…", "Uploading...")}
+                >
+                  {item.previewUrl ? (
+                    <img src={item.previewUrl} alt={item.name} className="attach-thumb" decoding="async" />
+                  ) : (
+                    <>
+                      <Paperclip size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                      <span className="attach-name">{item.name}</span>
+                    </>
+                  )}
+                  <span className="attach-spinner">
+                    <Loader2 size={item.previewUrl ? 20 : 13} className="spin" />
+                  </span>
+                </div>
+              ) : (
+                <div key={item.id} className="attach-item attach-failed" title={item.name}>
+                  <div className="attach-failed-head">
+                    {item.previewUrl ? (
+                      <img src={item.previewUrl} alt="" className="attach-thumb" decoding="async" />
+                    ) : (
+                      <Paperclip size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                    )}
+                    <span className="attach-name">{item.name}</span>
+                    <button
+                      type="button"
+                      className="attach-remove"
+                      onClick={() => removePending(item)}
+                      title={t("첨부 제거", "Remove attachment")}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                  <span className="attach-error">{item.error}</span>
+                  <button type="button" className="attach-retry" onClick={() => retryUpload(item)}>
+                    <RotateCcw size={11} />
+                    {t("다시 시도", "Retry")}
+                  </button>
+                </div>
+              )
+            )}
+            {uploading && (
+              <span className="attach-note">{t("사진 올리는 중… 끝나면 보낼 수 있습니다.", "Uploading photos... you can send once they finish.")}</span>
+            )}
+            {uploadNotice && <span className="attach-note">{uploadNotice}</span>}
           </div>
         )}
 
@@ -2355,9 +2509,12 @@ export const Composer = React.memo(function Composer({
                   <button
                     type="button"
                     className="send-btn"
+                    disabled={uploading}
                     onClick={submit}
                     title={
-                      busySendMode === "interrupt"
+                      uploading
+                        ? t("사진 올리는 중…", "Uploading photos...")
+                        : busySendMode === "interrupt"
                         ? t("중단 후 바로 보내기", "Interrupt and send now")
                         : busySendMode === "steer" &&
                             (thread.primary_provider === "agy" || thread.primary_provider === "claude")
@@ -2381,9 +2538,9 @@ export const Composer = React.memo(function Composer({
               <button
                 type="button"
                 className="send-btn"
-                disabled={!text.trim() && attachments.length === 0}
+                disabled={uploading || (!text.trim() && attachments.length === 0)}
                 onClick={submit}
-                title={t("전송 (Enter)", "Send (Enter)")}
+                title={uploading ? t("사진 올리는 중…", "Uploading photos...") : t("전송 (Enter)", "Send (Enter)")}
               >
                 <ArrowUp size={15} />
               </button>

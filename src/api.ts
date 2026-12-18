@@ -39,20 +39,85 @@ import type {
   WorktreeMergePreview,
   WorktreeMergeResult,
 } from "./types";
+import { tr } from "./i18n";
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `요청 실패 (${res.status})`);
+const REQUEST_TIMEOUT_MS = 10_000;
+const LONG_REQUEST_TIMEOUT_MS = 120_000;
+
+/** The server did not answer (network error or timeout). An HTTP error response is not one of these. */
+export class NetworkError extends Error {
+  constructor(message = tr("서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.", "Could not reach the server. Check the connection and try again.")) {
+    super(message);
+    this.name = "NetworkError";
   }
-  return data as T;
+}
+
+export interface ConnectionState {
+  down: boolean;
+  /** Time of the last successful response, when the connection went down. */
+  lastOkAt: number | null;
+}
+
+let connection: ConnectionState = { down: false, lastOkAt: null };
+let lastOkAt: number | null = null;
+const connectionListeners = new Set<() => void>();
+
+function setConnectionDown(down: boolean) {
+  if (connection.down === down) return;
+  connection = { down, lastOkAt: down ? lastOkAt : null };
+  for (const fn of connectionListeners) fn();
+}
+
+export const getConnectionState = () => connection;
+export function subscribeConnection(fn: () => void) {
+  connectionListeners.add(fn);
+  return () => {
+    connectionListeners.delete(fn);
+  };
+}
+
+async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {};
+  const ac = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, timeoutMs);
+  const outer = fetchInit.signal;
+  const onOuterAbort = () => ac.abort();
+  if (outer) {
+    if (outer.aborted) ac.abort();
+    else outer.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  try {
+    const res = await fetch(url, {
+      ...fetchInit,
+      signal: ac.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(fetchInit.headers ?? {}),
+      },
+    });
+    const data = await res.json().catch(() => ({}));
+    lastOkAt = Date.now();
+    setConnectionDown(false);
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `요청 실패 (${res.status})`);
+    }
+    return data as T;
+  } catch (err) {
+    // A caller-initiated abort keeps its own AbortError; only a timeout or a failed fetch means "unreachable".
+    if (outer?.aborted && !timedOut) throw err;
+    if (timedOut || err instanceof TypeError) {
+      setConnectionDown(true);
+      throw new NetworkError();
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", onOuterAbort);
+  }
 }
 
 export const api = {
@@ -61,13 +126,17 @@ export const api = {
   getUsage: () => req<UsageReport>("/api/usage"),
 
   getUsageLimits: (refresh = false) =>
-    req<UsageLimitsReport>(refresh ? "/api/usage/limits?refresh=1" : "/api/usage/limits"),
+    req<UsageLimitsReport>(
+      refresh ? "/api/usage/limits?refresh=1" : "/api/usage/limits",
+      refresh ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : undefined
+    ),
 
-  getCliVersions: () => req<CliVersionsReport>("/api/cli-versions"),
+  getCliVersions: () => req<CliVersionsReport>("/api/cli-versions", { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   listProviders: (refresh = false) =>
     req<{ providers: ProviderInfo[]; defaultProvider?: Provider }>(
-      refresh ? "/api/providers?refresh=1" : "/api/providers"
+      refresh ? "/api/providers?refresh=1" : "/api/providers",
+      refresh ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : undefined
     ),
 
   listSkills: (projectId?: string) =>
@@ -144,6 +213,7 @@ export const api = {
       importedSchedules: string[];
     }>("/api/import/claude-code", {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify(body ?? {}),
     }),
 
@@ -175,6 +245,7 @@ export const api = {
     req<UploadedAttachment>("/api/uploads", {
       method: "POST",
       body: JSON.stringify({ name, dataBase64 }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
 
   listClaudeSessions: (projectId: string) =>
@@ -190,7 +261,10 @@ export const api = {
   getThreadArtifacts: (id: string) => req<{ artifacts: ThreadArtifactItem[] }>(`/api/threads/${id}/artifacts`),
 
   autoTitleThread: (id: string) =>
-    req<{ thread: ThreadRecord; title: string }>(`/api/threads/${id}/auto-title`, { method: "POST" }),
+    req<{ thread: ThreadRecord; title: string }>(`/api/threads/${id}/auto-title`, {
+      method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
 
   createThread: (body: {
     project_id: string;
@@ -231,6 +305,7 @@ export const api = {
   runDiagnostics: (threadId: string) =>
     req<{ ok: boolean; diagnostics: DiagnosticsReport | null }>(`/api/threads/${threadId}/diagnostics/run`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
 
   dismissWatchdogAlert: (threadId: string) =>
@@ -324,6 +399,7 @@ export const api = {
       undoToken: string;
     }>(`/api/threads/${threadId}/rewind`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ turnId }),
     }),
 
@@ -335,6 +411,7 @@ export const api = {
       handoffs: HandoffRecord[];
     }>(`/api/threads/${threadId}/rewind/undo`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ undoToken }),
     }),
 
@@ -344,12 +421,14 @@ export const api = {
   ) =>
     req<{ accepted: boolean }>(`/api/threads/${threadId}/handoff`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify(body),
     }),
 
   retryTurn: (threadId: string, turnId: string) =>
     req<{ accepted: boolean }>(`/api/threads/${threadId}/retry`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ turnId }),
     }),
 
@@ -365,12 +444,14 @@ export const api = {
   resetSession: (threadId: string, role: "primary" | "verifier" | "both") =>
     req<{ thread: ThreadRecord; clearTurn?: TurnRecord }>(`/api/threads/${threadId}/reset-session`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ role }),
     }),
 
   compactSession: (threadId: string, body?: { role?: "primary" | "verifier"; focus?: string }) =>
     req<{ ok: boolean; provider: Provider; message: string }>(`/api/threads/${threadId}/compact`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify(body ?? {}),
     }),
 
@@ -413,7 +494,9 @@ export const api = {
   getReviewQueue: () => req<{ items: ReviewQueueItem[] }>("/api/review-queue"),
 
   getWorktreeMergePreview: (threadId: string) =>
-    req<{ preview: WorktreeMergePreview }>(`/api/threads/${threadId}/worktree/merge-preview`),
+    req<{ preview: WorktreeMergePreview }>(`/api/threads/${threadId}/worktree/merge-preview`, {
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
 
   mergeWorktree: (
     threadId: string,
@@ -421,6 +504,7 @@ export const api = {
   ) =>
     req<WorktreeMergeResult>(`/api/threads/${threadId}/worktree/merge`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify(body),
     }),
 
@@ -529,11 +613,13 @@ export const api = {
   runScheduleNow: (id: string) =>
     req<{ ok?: boolean; skipped?: boolean; threadId?: string }>(`/api/schedules/${id}/run`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
 
   forkClaude: (threadId: string, role: "primary" | "verifier", sourceSessionId: string) =>
     req<{ ok: boolean }>(`/api/threads/${threadId}/fork-claude`, {
       method: "POST",
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ role, sourceSessionId }),
     }),
 };

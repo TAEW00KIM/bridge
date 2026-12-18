@@ -82,6 +82,7 @@ import {
   runAgyUsageCommand,
 } from "./usage-limits.js";
 import { killAllTrackedChildren } from "./adapters/proc.js";
+import { ListenerSlot, portAccepts } from "./listener-slot.js";
 import {
   getTailscaleHostInfo,
   isLoopbackIp,
@@ -280,6 +281,39 @@ async function convertImageToJpegWithSips(inputPath: string, outputPath: string)
   await execFileAsync("/usr/bin/sips", sipsArgs, { timeout: 25_000 });
 }
 
+const UPLOAD_MAX_EDGE = 2048;
+const PNG_PHOTO_MIN_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Phone photos are scaled to a 2048 px long edge. JPEG always; PNG only when it is large (a photo saved as PNG, not a
+ * screenshot). Images already within the limit stay untouched, and any sips failure keeps the original file.
+ */
+async function downscaleUploadedImage(filePath: string, ext: string, bytes: number): Promise<number> {
+  const isJpeg = ext === ".jpg" || ext === ".jpeg";
+  const isLargePng = ext === ".png" && bytes > PNG_PHOTO_MIN_BYTES;
+  if (!isJpeg && !isLargePng) return bytes;
+  const tmpOut = path.join(path.dirname(filePath), `${crypto.randomUUID()}-resized${ext}`);
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
+      timeout: 10_000,
+    });
+    const w = Number(stdout.match(/pixelWidth:\s*(\d+)/)?.[1] || 0);
+    const h = Number(stdout.match(/pixelHeight:\s*(\d+)/)?.[1] || 0);
+    if (Math.max(w, h) <= UPLOAD_MAX_EDGE) return bytes;
+    const args = ["-Z", String(UPLOAD_MAX_EDGE)];
+    if (isJpeg) args.push("-s", "formatOptions", "85");
+    await execFileAsync("/usr/bin/sips", [...args, filePath, "--out", tmpOut], { timeout: 25_000 });
+    const resized = fs.statSync(tmpOut).size;
+    if (resized === 0 || resized >= bytes) return bytes;
+    fs.renameSync(tmpOut, filePath);
+    return resized;
+  } catch {
+    return bytes;
+  } finally {
+    fs.rmSync(tmpOut, { force: true });
+  }
+}
+
 function buildAllowedHosts(remoteInfo?: TailscaleHostInfo | null): Set<string> {
   const hosts = new Set<string>(["127.0.0.1", "localhost"]);
   if (remoteInfo?.ip) hosts.add(remoteInfo.ip.toLowerCase());
@@ -418,6 +452,8 @@ export function createApp(
   // Tailscale may not be up yet when the server starts (after a reboot). The main entry fills it in later.
   const setRemoteInfo = (info: TailscaleHostInfo) => {
     remoteInfo = info;
+    // Replace, not add: an old Tailscale address or name must stop being accepted once it changes
+    allowedHosts.clear();
     for (const h of buildAllowedHosts(info)) allowedHosts.add(h);
   };
 
@@ -793,12 +829,13 @@ export function createApp(
     const filename = `${crypto.randomUUID()}${ext}`;
     const fullPath = path.join(uploadsDir, filename);
     fs.writeFileSync(fullPath, buf);
+    const storedSize = await downscaleUploadedImage(fullPath, ext, buf.length);
     return c.json({
       filename,
       name: body.name,
       path: fullPath,
       url: `/api/uploads/${filename}`,
-      size: buf.length,
+      size: storedSize,
       isImage: IMAGE_UPLOAD_EXTS.has(ext),
     });
   });
@@ -3367,11 +3404,11 @@ if (isMain) {
     });
     servers.push(localServer);
 
-    let tsServer: ReturnType<typeof serve> | null = null;
+    const tsSlot = new ListenerSlot<ReturnType<typeof serve>>();
     const syncRemoteListener = () => {
       const ri = remoteInfo;
       const want = getSettings().advanced.remoteAccess && Boolean(ri?.ip);
-      if (want && !tsServer && ri?.ip) {
+      if (tsSlot.needsOpen(want && ri?.ip ? ri.ip : null) && ri?.ip) {
         try {
           const srv = serve({ fetch: app.fetch, port, hostname: ri.ip }, (info) => {
             remoteListenerState.listening = true;
@@ -3383,15 +3420,13 @@ if (isMain) {
             remoteListenerState.listening = false;
             console.warn(`[bridge-server] tailscale listener skipped: ${err.message}`);
           });
-          tsServer = srv;
+          tsSlot.adopt(srv, ri.ip);
         } catch (err) {
           console.warn(
             `[bridge-server] tailscale listener failed: ${err instanceof Error ? err.message : String(err)}`
           );
         }
-      } else if (!want && tsServer) {
-        tsServer.close();
-        tsServer = null;
+      } else if (!want && remoteListenerState.listening) {
         remoteListenerState.listening = false;
         console.log("[bridge-server] tailscale remote listener closed");
       }
@@ -3399,16 +3434,15 @@ if (isMain) {
     // HTTPS on the tailnet name (port+1) so the phone gets a secure origin for Web Push. Same app, same
     // owner-only check: requests still come from the peer's Tailscale address.
     const httpsPort = httpsPortFor(port);
-    let httpsServer: https.Server | null = null;
+    const httpsSlot = new ListenerSlot<https.Server>();
     let httpsStarting = false;
     const syncHttpsListener = async () => {
       const ri = remoteInfo;
       const { remoteAccess, phoneHttps } = getSettings().advanced;
       const want = remoteAccess && phoneHttps && Boolean(ri?.ip && ri?.dnsName);
       if (!want) {
-        if (httpsServer) {
-          httpsServer.close();
-          httpsServer = null;
+        if (httpsSlot.server) {
+          httpsSlot.close();
           remoteListenerState.httpsUrl = null;
           console.log("[bridge-server] tailscale https listener closed");
         }
@@ -3423,9 +3457,10 @@ if (isMain) {
         const now = getSettings().advanced;
         if (!now.remoteAccess || !now.phoneHttps) return;
         remoteListenerState.certValidTo = tls.validTo.toISOString();
-        if (httpsServer) {
+        // A new address or name needs a new listener (and its certificate); the same one only gets a renewed certificate
+        if (!httpsSlot.needsOpen(`${ri.ip}|${ri.dnsName}`)) {
           // Renewed certificate: swap it in without dropping connections
-          httpsServer.setSecureContext({ cert: tls.cert, key: tls.key });
+          httpsSlot.server?.setSecureContext({ cert: tls.cert, key: tls.key });
           return;
         }
         const srv = serve({
@@ -3443,7 +3478,7 @@ if (isMain) {
           remoteListenerState.httpsUrl = null;
           console.warn(`[bridge-server] tailscale https listener skipped: ${err.message}`);
         });
-        httpsServer = srv;
+        httpsSlot.adopt(srv, `${ri.ip}|${ri.dnsName}`);
       } catch (err) {
         console.warn(`[bridge-server] tailscale https failed: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -3472,6 +3507,43 @@ if (isMain) {
       }, 15_000);
       tsRetry.unref?.();
     }
+    // Tailscale can change the address or name, or the phone listener can die, long after the first successful read
+    // (sleep, network switch, tailscaled restart). Re-read it periodically and re-open only on a change or a dead socket.
+    const refreshTailscale = async () => {
+      const info = await getTailscaleHostInfo();
+      if (!info) return; // Tailscale is down right now: keep what is open and look again next time
+      const moved =
+        !remoteInfo || remoteInfo.ip !== info.ip || remoteInfo.dnsName !== info.dnsName || remoteInfo.ownerLogin !== info.ownerLogin;
+      if (moved) {
+        remoteInfo = info;
+        setRemoteInfo(info);
+      }
+      const { remoteAccess, phoneHttps } = getSettings().advanced;
+      let reason = moved ? "address changed" : "";
+      // A listener that errored out was cleared by its slot; it is wanted but absent, so this check re-opens it
+      if ((remoteAccess && !tsSlot.server) || (remoteAccess && phoneHttps && info.dnsName && !httpsSlot.server)) {
+        reason ||= "listener had stopped";
+      }
+      if (remoteAccess && tsSlot.server && !(await portAccepts(info.ip, port))) {
+        tsSlot.close();
+        reason ||= "listener was down";
+      }
+      if (remoteAccess && phoneHttps && httpsSlot.server && !(await portAccepts(info.ip, httpsPort))) {
+        httpsSlot.close();
+        remoteListenerState.httpsUrl = null;
+        reason ||= "https listener was down";
+      }
+      const before = [tsSlot.server, httpsSlot.server];
+      syncRemoteListener();
+      // `tailscale cert` runs on every https sync, so only sync when something moved or the listener is missing
+      if (moved || (remoteAccess && phoneHttps && info.dnsName && !httpsSlot.server)) await syncHttpsListener();
+      const opened = (tsSlot.server && tsSlot.server !== before[0]) || (httpsSlot.server && httpsSlot.server !== before[1]);
+      if (reason && opened) {
+        console.log(`[bridge-server] tailscale listeners re-opened on ${info.ip} (${reason})`);
+      }
+    };
+    const tsRefreshTimer = setInterval(() => void refreshTailscale().catch(() => {}), 45_000);
+    tsRefreshTimer.unref?.();
     // tailscale cert only reissues inside the last 30 days, so a daily check keeps it renewed
     const certTimer = setInterval(() => void syncHttpsListener(), 24 * 60 * 60_000);
     certTimer.unref?.();
@@ -3490,8 +3562,8 @@ if (isMain) {
       terminals.disposeAll();
       killAllTrackedChildren();
       for (const s of servers) s.close();
-      tsServer?.close();
-      httpsServer?.close();
+      tsSlot.close();
+      httpsSlot.close();
       db.close();
       process.exit(0);
     };

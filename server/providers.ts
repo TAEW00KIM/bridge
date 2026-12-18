@@ -32,6 +32,43 @@ const CLAUDE_MODELS: ModelOption[] = [
   { id: "haiku", label: "Claude Haiku", desc: "Quick edits and lightweight lookups" },
 ];
 
+// What each Claude alias resolves to. The CLI reports the real model in its stream-json init event, so the label
+// follows CLI updates; these are only the first-run defaults before any session has started.
+const CLAUDE_ALIAS_DEFAULTS: Record<string, string> = {
+  opus: "claude-opus-5-5",
+  fable: "claude-fable-5-2",
+  sonnet: "claude-sonnet-5-5",
+  haiku: "claude-haiku-5-5",
+};
+const claudeResolvedModels = new Map<string, string>();
+
+/** "opus" + "claude-opus-5-5[1m]" -> "Claude Opus 5.5"; a dated id like claude-sonnet-4-20250514 -> "Claude Sonnet 4". */
+export function formatClaudeModelLabel(alias: string, fullId?: string): string {
+  const family = alias.charAt(0).toUpperCase() + alias.slice(1);
+  const m = (fullId || "")
+    .toLowerCase()
+    .replace(/\[.*$/, "")
+    .match(/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-|$)/);
+  if (!m || m[1] !== alias) return `Claude ${family}`;
+  return `Claude ${family} ${m[2]}${m[3] ? `.${m[3]}` : ""}`;
+}
+
+/** Called with the alias a run asked for and the model id the CLI reported for it. */
+export function noteClaudeResolvedModel(alias: string, fullId: string): void {
+  if (!(alias in CLAUDE_ALIAS_DEFAULTS) || !fullId) return;
+  const clean = fullId.replace(/\[.*$/, "").trim();
+  if (!clean || claudeResolvedModels.get(alias) === clean) return;
+  claudeResolvedModels.set(alias, clean);
+  cachedProviders = null; // next catalog read picks up the new label
+}
+
+function claudeModels(): ModelOption[] {
+  return CLAUDE_MODELS.map((m) => ({
+    ...m,
+    label: formatClaudeModelLabel(m.id, claudeResolvedModels.get(m.id) ?? CLAUDE_ALIAS_DEFAULTS[m.id]),
+  }));
+}
+
 // Used when `codex debug models` is unavailable or unparsable.
 export const FALLBACK_CODEX_MODELS: ModelOption[] = [
   { id: "gpt-6.1-sol", label: "Codex GPT-6.1 Sol", desc: "Independent code review, bug hunting, and test verification" },
@@ -232,7 +269,7 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
         installed: claudeVer.ok,
         version: claudeVer.version,
         desc: "Uses your local CLAUDE.md, MEMORY.md, skills, and MCP servers.",
-        models: CLAUDE_MODELS,
+        models: claudeModels(),
       },
       {
         id: "agy",

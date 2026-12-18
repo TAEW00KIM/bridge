@@ -3680,6 +3680,68 @@ body.is-electron .topbar {
   color: #fff;
 }
 
+/* Upload in progress, and a failed upload that stays until retried or removed */
+.attach-pending .attach-thumb {
+  opacity: 0.55;
+}
+
+.attach-spinner {
+  display: inline-flex;
+  color: var(--text-secondary);
+}
+
+.attach-item.is-image.attach-pending .attach-spinner {
+  position: absolute;
+  inset: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.attach-failed {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 5px 7px;
+  max-width: min(100%, 260px);
+  border-color: var(--danger);
+}
+
+.attach-failed-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.attach-failed-head .attach-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.attach-error {
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.attach-retry {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-1, var(--surface-0));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.attach-note {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
 /* @ mention and / slash autocomplete popover */
 .autocomplete-pop {
   position: absolute;

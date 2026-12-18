@@ -1,10 +1,10 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { SettingsModal } from "./components/SettingsPanel";
 import { useAppSettings } from "./settingsStore";
 import { currentPushSubscription, notificationPermission, playChime, showDesktopNotification } from "./notifications";
 import { shouldShowDesktopNotification } from "./utils/notifyRules";
 import { ChevronDown, ChevronUp, LayoutGrid, Minimize2, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
-import { api } from "./api";
+import { api, getConnectionState, NetworkError, subscribeConnection } from "./api";
 import { tr, useI18n } from "./i18n";
 import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
@@ -307,6 +307,9 @@ export default function App() {
   const [bandItems, setBandItems] = useState<LiveToolItem[]>([]);
   const runStartByThreadRef = useRef<Map<string, number>>(new Map());
   const [streamReconnectKey, setStreamReconnectKey] = useState(0);
+  const eventsRef = useRef<EventSource | null>(null);
+  const eventsRetryRef = useRef(0);
+  const conn = useSyncExternalStore(subscribeConnection, getConnectionState);
   const wasRunningRef = useRef(false);
   const activeThreadTitleRef = useRef("");
   const drawerOpenRef = useRef(drawerOpen);
@@ -741,7 +744,22 @@ export default function App() {
   // Global SSE for live sidebar sync when Main spawns sessions via MCP or background sessions request approval
   useEffect(() => {
     const es = new EventSource("/api/events");
+    eventsRef.current = es;
     let threadsTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    es.onopen = () => {
+      eventsRetryRef.current = 0;
+    };
+    // The browser retries a dropped stream on its own, but gives up for good after a refused answer (a 403 right
+    // after wake, a restarted server). A closed stream is recreated with a growing delay.
+    es.onerror = () => {
+      // Tell the connection banner right away instead of waiting for the next health poll
+      if (!getConnectionState().down) void api.health().catch(() => {});
+      if (es.readyState !== es.CLOSED || retryTimer) return;
+      const delay = Math.min(1000 * 2 ** eventsRetryRef.current, 30_000);
+      eventsRetryRef.current += 1;
+      retryTimer = setTimeout(() => setStreamReconnectKey((k) => k + 1), delay);
+    };
     const refreshThreads = () => {
       if (threadsTimer) return;
       threadsTimer = setTimeout(() => {
@@ -803,6 +821,7 @@ export default function App() {
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
     return () => {
       if (threadsTimer) clearTimeout(threadsTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       navigator.serviceWorker?.removeEventListener("message", onSwMessage);
       es.close();
     };
@@ -1045,7 +1064,7 @@ export default function App() {
       }
       const sleptMs = hiddenAt ? Date.now() - hiddenAt : 0;
       hiddenAt = 0;
-      syncOnResume(sleptMs >= 15_000);
+      syncOnResume(sleptMs >= 15_000 || !eventsRef.current || eventsRef.current.readyState !== eventsRef.current.OPEN);
     };
     const onOnline = () => syncOnResume(true);
     const onPageshow = (e: PageTransitionEvent) => syncOnResume(Boolean(e.persisted));
@@ -1074,6 +1093,40 @@ export default function App() {
       window.removeEventListener("pageshow", onPageshow);
     };
   }, [selectedThreadId, loadThreadDetail]);
+
+  // Mac asleep or Tailscale off: keep probing in the background with a growing delay. The first answer clears
+  // the banner (api.ts), then everything that went stale while it was away is reloaded.
+  const wasDownRef = useRef(false);
+  useEffect(() => {
+    if (!conn.down) {
+      if (wasDownRef.current) {
+        wasDownRef.current = false;
+        setStreamReconnectKey((k) => k + 1);
+        void loadBootstrap().catch(() => {});
+        if (selectedThreadId) void loadThreadDetail(selectedThreadId).catch(() => {});
+      }
+      return;
+    }
+    wasDownRef.current = true;
+    let delay = 2000;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const probe = () => {
+      if (stopped) return;
+      const next = () => {
+        if (stopped) return;
+        delay = Math.min(delay * 2, 30_000);
+        timer = setTimeout(probe, delay);
+      };
+      if (document.hidden) return next();
+      void api.health().catch(() => {}).finally(next);
+    };
+    timer = setTimeout(probe, delay);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [conn.down, selectedThreadId, loadBootstrap, loadThreadDetail]);
 
   useEffect(() => {
     if (!drawerOpen || !activeProject?.id) return;
@@ -1749,7 +1802,10 @@ export default function App() {
       });
       return true;
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : t("메시지 전송 실패", "Failed to send message"));
+      // An unreachable server has its own banner, and the composer gets the text back
+      setErrorBanner(
+        ex instanceof NetworkError ? "" : ex instanceof Error ? ex.message : t("메시지 전송 실패", "Failed to send message")
+      );
       return false;
     }
   };
@@ -2977,7 +3033,20 @@ export default function App() {
               </div>
             )}
 
-            {errorBanner && (
+            {conn.down && (
+              <div className="error-banner conn-banner" role="status">
+                <span>
+                  {t(
+                    "Mac에 연결할 수 없습니다. 잠자기 중이거나 Tailscale이 꺼져 있을 수 있습니다.",
+                    "Cannot reach your Mac. It may be asleep, or Tailscale may be off."
+                  )}
+                  {conn.lastOkAt &&
+                    ` ${t("마지막 연결", "Last connected")} ${new Date(conn.lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`}
+                </span>
+              </div>
+            )}
+
+            {errorBanner && !(conn.down && errorBanner === new NetworkError().message) && (
               <div className="error-banner">
                 <span>{errorBanner}</span>
                 <button type="button" className="icon-btn" onClick={() => setErrorBanner("")}>
