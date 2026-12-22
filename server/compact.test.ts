@@ -253,6 +253,18 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       assert.equal(compactEvents[compactEvents.length - 1], null);
       const healthAfter = (await (await app.request("/api/health")).json()) as { compactingThreadIds?: string[] };
       assert.equal(healthAfter.compactingThreadIds?.length, 0);
+
+      // 5) a compaction run by Bridge marks the thread, so the next turn gets the project state again
+      const marked = (orchestrator as unknown as { recentlyCompactedThreads: Set<string> }).recentlyCompactedThreads;
+      assert.equal(marked.has(thread.id), true);
+
+      // 6) deleting the session during a compaction ends both cleanly (this used to throw a foreign key error)
+      const running = app.request(`/api/threads/${thread.id}/compact`, { method: "POST", headers, body: "{}" });
+      await waitFor(() => prompts().filter((p) => p.prompt === "/compact").length === 3, "third compact sent");
+      const del = await app.request(`/api/threads/${thread.id}`, { method: "DELETE", headers });
+      assert.equal(del.status, 200);
+      assert.equal((await running).ok, false);
+      assert.equal(db.getThread(thread.id), undefined);
     } finally {
       orchestrator.abortAll();
       killAllTrackedChildren();

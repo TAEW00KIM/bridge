@@ -1,6 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -17,7 +16,6 @@ import {
   RefreshCw,
   RotateCcw,
   Smartphone,
-  Sparkles,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -27,6 +25,7 @@ import { BrowserPane } from "./BrowserPane";
 import { DiffReviewPane } from "./DiffReviewPane";
 import { DocumentPreview, type InlineArtifactPayload, type PreviewFileData } from "./DocumentPreview";
 import { openFileContextMenu, resolveAbsPath } from "./FileContextMenu";
+import { phoneAddress } from "../utils/phoneAddress";
 import type {
   ClaudeCodeImportPreview,
   ClaudePermMode,
@@ -47,6 +46,7 @@ import type {
 } from "../types";
 
 const LazyTerminalPane = React.lazy(() => import("./TerminalPane"));
+import { ChunkErrorBoundary } from "./ChunkErrorBoundary";
 
 export type RightDrawerTab = "files" | "browser" | "terminal" | "diff" | "env" | "session";
 
@@ -216,6 +216,7 @@ export function RightDrawer({
   const [titleDraft, setTitleDraft] = useState(thread.title);
   const [titleBusy, setTitleBusy] = useState(false);
   const [copiedRemote, setCopiedRemote] = useState(false);
+  const phone = phoneAddress(health);
 
   useEffect(() => {
     setTitleDraft(thread.title);
@@ -856,18 +857,20 @@ export function RightDrawer({
         )}
 
         {tab === "terminal" && (
-          <Suspense
-            fallback={
-              <div className="doc-preview-empty">{t("터미널 모듈을 불러오는 중...", "Loading terminal module...")}</div>
-            }
-          >
-            <LazyTerminalPane
-              projectId={project.id}
-              threadId={thread.id}
-              cwd={activeCwd}
-              theme={theme}
-            />
-          </Suspense>
+          <ChunkErrorBoundary label={t("터미널", "Terminal")}>
+            <Suspense
+              fallback={
+                <div className="doc-preview-empty">{t("터미널 모듈을 불러오는 중...", "Loading terminal module...")}</div>
+              }
+            >
+              <LazyTerminalPane
+                projectId={project.id}
+                threadId={thread.id}
+                cwd={activeCwd}
+                theme={theme}
+              />
+            </Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {tab === "diff" && (
@@ -1102,7 +1105,7 @@ export function RightDrawer({
                 onClick={() => setMemoriesOpen((v) => !v)}
               >
                 <span className="ws-item-left">
-                  <Brain size={13} style={{ color: "var(--text-muted)" }} />
+                  <FileText size={13} style={{ color: "var(--text-muted)" }} />
                   <span>{t("메모리", "Memory")}</span>
                 </span>
                 <span className="ws-item-left" style={{ color: "var(--text-muted)" }}>
@@ -1679,7 +1682,6 @@ export function RightDrawer({
                         }
                       }}
                     >
-                      <Sparkles size={11} />
                       <span>{titleBusy ? t("생성 중...", "Generating...") : t("자동 짓기", "Auto title")}</span>
                     </button>
                   )}
@@ -1717,7 +1719,7 @@ export function RightDrawer({
               </div>
             )}
 
-            {health?.remoteUrl && (
+            {phone && (
               <div className="drawer-section">
                 <h3>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -1725,17 +1727,17 @@ export function RightDrawer({
                     {t("모바일 원격 접속 (Tailscale 전용)", "Mobile remote access (Tailscale only)")}
                   </span>
                 </h3>
-                <div className="sid-line">{health.remoteUrl}</div>
-                {health.remoteDnsUrl && (
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6, wordBreak: "break-all" }}>
-                    {health.remoteDnsUrl}
-                  </div>
-                )}
+                <div className="sid-line">{phone.primary}</div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6, wordBreak: "break-all" }}>
+                  {phone.secure
+                    ? t("푸시 알림과 홈 화면 앱이 되는 주소입니다. QR은 설정의 고급에 있습니다.", "Push and the Home Screen app work on this address. The QR code is in Settings, Advanced.")
+                    : t("https 주소가 없어 푸시와 홈 화면 앱은 쓸 수 없습니다. 설정의 고급에서 휴대폰용 https 주소를 켜세요.", "No https address, so push and the Home Screen app are off. Turn on the phone https address in Settings, Advanced.")}
+                </div>
                 <button
                   type="button"
                   className="action-link"
                   onClick={() => {
-                    void navigator.clipboard.writeText(health.remoteUrl || "").then(() => {
+                    void navigator.clipboard.writeText(phone.primary).then(() => {
                       setCopiedRemote(true);
                       setTimeout(() => setCopiedRemote(false), 1400);
                     });

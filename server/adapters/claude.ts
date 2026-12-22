@@ -14,6 +14,7 @@ import {
   trackChildProcess,
   describeSpawnError,
 } from "./proc.js";
+import { buildToolSignature } from "../watchdog.js";
 
 const VERIFIER_BASE_TOOLS = [
   "Read",
@@ -783,6 +784,7 @@ function attachTurnHandler(
                 summary: summarizeToolInput(name, input),
                 status: "running",
                 detail: keepDetail && input ? JSON.stringify(input, null, 2).slice(0, 1200) : undefined,
+                signature: buildToolSignature(name, input),
               };
               toolMap.set(id, item);
               toolEvents.push(item);

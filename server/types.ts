@@ -75,6 +75,8 @@ export interface ToolEventItem {
   summary: string;
   status: "running" | "done" | "error";
   detail?: string;
+  /** Exact argument fingerprint for watchdog loop detection (distinct from short UI summary). */
+  signature?: string;
 }
 
 export interface TurnUsage {

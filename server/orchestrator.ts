@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { BridgeDB } from "./db.js";
 import fs from "node:fs";
-import { getGitSnapshot, restoreThreadWorktree } from "./git.js";
+import { getGitCommitDiff, getGitSnapshot, restoreThreadWorktree, type GitSnapshot } from "./git.js";
+import { loadHistoryDecisionsBlock } from "./history-context.js";
 import { canSteerClaudeSession, disposeIdleClaudeWorkersForThread, runClaudeAdapter } from "./adapters/claude.js";
 import { canSteerAgySession, isAgyInvalidArgumentError, runAgyAdapter } from "./adapters/agy.js";
 import { runCodexAdapter } from "./adapters/codex.js";
@@ -10,8 +11,8 @@ import { emitLocalNotification, notify, sendPushNotification } from "./notify.js
 import { buildFallbackTitle, generateSmartSessionTitle } from "./title-gen.js";
 import { ParentReportQueue, STATUS_LABEL, type ChildReportStatus } from "./parent-report.js";
 import { formatDiagnosticsForVerify, runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
-import { evaluateTurnWatchdog, type WatchdogAlert } from "./watchdog.js";
-import { isRetryableProviderFailure, pickFallbackTarget } from "./fallback.js";
+import { EDIT_TOOL_RE, evaluateTurnWatchdog, type WatchdogAlert } from "./watchdog.js";
+import { isRetryableProviderFailure, mayHaveSideEffects, pickFallbackTarget } from "./fallback.js";
 import { getSettings } from "./settings.js";
 import type { DecisionFlag } from "./decision-flags.js";
 import type { UsageLimitsReport } from "./usage-limits.js";
@@ -87,6 +88,52 @@ type Listener = (event: StreamEvent) => void;
 /** What started a run. "child_report" runs (parent reading a child report) never report upward. */
 export type RunOrigin = "user" | "child_report" | "background";
 
+export function extractEditedTargetsFromTools(toolEvents: ToolEventItem[] | undefined): string[] {
+  if (!toolEvents || toolEvents.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ev of toolEvents) {
+    if (ev.status === "error") continue;
+    if (!EDIT_TOOL_RE.test((ev.name || "").trim())) continue;
+    const fromSig = ev.signature?.split("|")[0]?.trim();
+    const label = fromSig || ev.summary?.trim() || ev.name;
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out;
+}
+
+export function buildGitChangeDigest(git: GitSnapshot | null): string | null {
+  if (!git?.isGit) return null;
+  return `${git.headSha ?? ""}\n---\n${git.statusShort}\n---\n${git.diff}`;
+}
+
+export function shouldRunAutoVerify(opts: {
+  beforeGit: GitSnapshot | null;
+  afterGit: GitSnapshot | null;
+  toolEvents: ToolEventItem[] | undefined;
+}): {
+  run: boolean;
+  reason: "non_git" | "git_changed" | "edit_tool" | "no_change";
+  editedTargets: string[];
+} {
+  const editedTargets = extractEditedTargetsFromTools(opts.toolEvents);
+  if (!opts.beforeGit?.isGit) {
+    return { run: true, reason: "non_git", editedTargets };
+  }
+  const beforeDigest = buildGitChangeDigest(opts.beforeGit);
+  const afterDigest = buildGitChangeDigest(opts.afterGit);
+  if (afterDigest !== null && afterDigest !== beforeDigest) {
+    return { run: true, reason: "git_changed", editedTargets };
+  }
+  if (editedTargets.length > 0) {
+    return { run: true, reason: "edit_tool", editedTargets };
+  }
+  return { run: false, reason: "no_change", editedTargets };
+}
+
 export function detectVerdict(text: string): "pass" | "revise" {
   // 전체 텍스트에서 명시적 VERDICT 줄을 모두 찾아 마지막 판정을 채택
   const explicit = [...text.matchAll(/\bVERDICT\s*:\s*(PASS|REVISE)\b/gi)];
@@ -104,10 +151,49 @@ export function detectVerdict(text: string): "pass" | "revise" {
   return "revise";
 }
 
-function runProvider(provider: Provider, opts: AdapterRunOptions): Promise<AdapterRunResult> {
-  if (provider === "claude") return runClaudeAdapter(opts);
-  if (provider === "codex") return runCodexAdapter(opts);
-  return runAgyAdapter(opts);
+/** Never rejects: an adapter that throws (CLI missing, handshake timeout) ends as a normal error turn. */
+export async function runProvider(
+  provider: Provider,
+  opts: AdapterRunOptions,
+  adapters: Record<Provider, (o: AdapterRunOptions) => Promise<AdapterRunResult>> = {
+    claude: runClaudeAdapter,
+    codex: runCodexAdapter,
+    agy: runAgyAdapter,
+  }
+): Promise<AdapterRunResult> {
+  const startedAt = Date.now();
+  try {
+    return await adapters[provider](opts);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const aborted = Boolean(opts.signal?.aborted);
+    if (!aborted) console.error(`[orchestrator] ${provider} adapter threw (thread ${opts.threadId}): ${message}`);
+    return {
+      sessionId: null,
+      response: aborted ? "" : `${provider} 실행을 시작하지 못했습니다: ${message}`,
+      thinkingText: "",
+      toolEvents: [],
+      usage: { duration_ms: Date.now() - startedAt },
+      isError: !aborted,
+      aborted,
+      errorMessage: aborted ? undefined : message,
+    };
+  }
+}
+
+/**
+ * What auto-verify needs about one user request. A steer replaces the run's controller, so the steered run takes this
+ * over: otherwise edits made before the steer look like "no change" and the review is skipped.
+ */
+interface VerifyContext {
+  beforeGit: Promise<GitSnapshot | null> | null;
+  prompts: string[];
+  editedTargets: Set<string>;
+}
+
+export function verifyRequestText(prompts: string[]): string {
+  const [first = "", ...steers] = prompts;
+  return steers.length > 0 ? `${first}\n\n[진행 중 추가 지시]\n${steers.map((p) => `- ${p}`).join("\n")}` : first;
 }
 
 /**
@@ -134,6 +220,9 @@ export class Orchestrator {
   private globalListeners = new Set<(event: GlobalEvent) => void>();
   private activeControllers = new Map<string, AbortController>();
   private activeRuns = new Map<string, Promise<void>>();
+  private verifyContexts = new WeakMap<AbortController, VerifyContext>();
+  /** A turn another provider answered after a limit error; the original session has not seen it yet. */
+  private fallbackNotes = new Map<string, string>();
   private liveTurnStates = new Map<
     string,
     {
@@ -161,6 +250,7 @@ export class Orchestrator {
   private runLastTurn = new Map<AbortSignal, TurnRecord>();
   private runOrigins = new Map<AbortController, RunOrigin>();
   private inTurnCompacting = new Map<string, CompactingInfo>();
+  private recentlyCompactedThreads = new Set<string>();
   private activeWatchdogAlerts = new Map<string, WatchdogAlert>();
   private dismissedWatchdogIds = new Set<string>();
   private extraBusyCheck: ((threadId: string) => boolean) | null = null;
@@ -281,6 +371,8 @@ export class Orchestrator {
   }
 
   cleanupThread(threadId: string): void {
+    this.fallbackNotes.delete(threadId);
+    this.recentlyCompactedThreads.delete(threadId);
     this.pendingForks.delete(`${threadId}:primary`);
     this.pendingForks.delete(`${threadId}:verifier`);
     this.listeners.delete(threadId);
@@ -475,11 +567,11 @@ export class Orchestrator {
 
   private trackRun(threadId: string, promise: Promise<void>): Promise<void> {
     this.activeRuns.set(threadId, promise);
-    void promise.finally(() => {
-      if (this.activeRuns.get(threadId) === promise) {
-        this.activeRuns.delete(threadId);
-      }
-    });
+    // then(clear, clear), not finally(): finally() makes a second promise whose rejection nobody handles.
+    const clear = () => {
+      if (this.activeRuns.get(threadId) === promise) this.activeRuns.delete(threadId);
+    };
+    promise.then(clear, clear);
     return promise;
   }
 
@@ -491,6 +583,27 @@ export class Orchestrator {
       run.catch(() => {}),
       new Promise<void>((r) => setTimeout(r, timeoutMs)),
     ]);
+  }
+
+  /** Saves what running turns have streamed so far, so a restart does not leave them empty. */
+  persistLiveTurns() {
+    for (const [turnId, entry] of this.liveTurnStates.entries()) {
+      try {
+        this.db.updateTurn(turnId, {
+          response: entry.response,
+          thinking_text: entry.thinking_text,
+          tool_events_json: entry.tool_events_json,
+          status: "aborted",
+        });
+      } catch (err) {
+        console.warn(`[orchestrator] could not save live turn ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  /** The next primary turn of this thread gets the project state again. For compactions run outside a turn. */
+  markCompacted(threadId: string) {
+    this.recentlyCompactedThreads.add(threadId);
   }
 
   abortAll() {
@@ -610,6 +723,7 @@ export class Orchestrator {
       this.inTurnCompacting.set(threadId, next);
       this.emitCompactState(threadId, next);
     } else if (this.inTurnCompacting.delete(threadId)) {
+      this.recentlyCompactedThreads.add(threadId);
       this.emitCompactState(threadId, null);
     }
   }
@@ -1034,6 +1148,8 @@ export class Orchestrator {
     round: number;
     steer?: boolean;
     signal: AbortSignal;
+    /** Filled as each edit finishes. After a steer the old turn may settle later than the new one (AGY). */
+    editedTargets?: Set<string>;
   }): Promise<{ turn: TurnRecord; result: AdapterRunResult; thread: ThreadRecord }> {
     const { role, cwd, prompt, images, round, steer, signal } = params;
     let thread = this.db.getThread(params.thread.id) ?? params.thread;
@@ -1059,6 +1175,16 @@ export class Orchestrator {
     }
     const projectInstructions = (project?.instructions || "").trim();
 
+    const wasRecentlyCompacted = role === "primary" && this.recentlyCompactedThreads.delete(thread.id);
+    const historyInjectBlock =
+      role === "primary" && (!sessionIdToUse || wasRecentlyCompacted)
+        ? loadHistoryDecisionsBlock({
+            cwd,
+            provider,
+            postCompact: Boolean(sessionIdToUse && wasRecentlyCompacted),
+          }).block
+        : "";
+
     // If this thread already has imported/prior turns in Bridge DB but no live provider session yet,
     // carry recent conversation context into the first prompt so continuation feels seamless.
     // Never carry turns from before an explicit /clear boundary.
@@ -1080,6 +1206,15 @@ export class Orchestrator {
       }
       finalPrompt = `[프로젝트 환경]\n${ctxParts.join("\n\n")}\n\n${prompt}`;
     }
+    if (role === "primary") {
+      const note = this.fallbackNotes.get(thread.id);
+      this.fallbackNotes.delete(thread.id);
+      // Without a session the carryover above already holds the fallback turn.
+      if (note && sessionIdToUse) finalPrompt = `${note}\n\n${finalPrompt}`;
+    }
+    if (historyInjectBlock) {
+      finalPrompt = `${historyInjectBlock}\n\n${finalPrompt}`;
+    }
 
     const turn = this.db.createTurn({
       thread_id: thread.id,
@@ -1093,6 +1228,8 @@ export class Orchestrator {
     this.emit(thread.id, { type: "turn_start", threadId: thread.id, turn });
 
     const liveTools: ToolEventItem[] = [];
+    /** Kept apart from liveTools: signatures are for loop detection and are not sent to clients or saved. */
+    const toolSignatures = new Map<string, string>();
     let liveText = "";
     let liveThinking = "";
     const liveEntry = {
@@ -1165,7 +1302,16 @@ export class Orchestrator {
         else liveTools.push(compactTool);
         syncLiveTools();
         this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
-        this.checkWatchdog(thread.id, turn.id, liveTools);
+        if (tool.signature) toolSignatures.set(tool.id, tool.signature);
+        if (params.editedTargets && tool.status === "done") {
+          const edit = { ...tool, signature: toolSignatures.get(tool.id) };
+          for (const target of extractEditedTargetsFromTools([edit])) params.editedTargets.add(target);
+        }
+        this.checkWatchdog(
+          thread.id,
+          turn.id,
+          liveTools.map((t) => ({ ...t, signature: toolSignatures.get(t.id) }))
+        );
         if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
           this.emitGlobal({ type: "threads_changed", threadId: thread.id });
         }
@@ -1214,13 +1360,15 @@ export class Orchestrator {
       liveEntry.response = liveText;
       this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
 
-      const recoveryPrompt = this.buildCarryoverPrompt(
+      const recoveryHistory = loadHistoryDecisionsBlock({ cwd, provider: "agy" }).block;
+      const recoveryBase = this.buildCarryoverPrompt(
         thread.id,
         prompt,
         extraDirs,
         projectInstructions,
         turn.id
       );
+      const recoveryPrompt = recoveryHistory ? `${recoveryHistory}\n\n${recoveryBase}` : recoveryBase;
       const retryResult = await runProvider("agy", {
         threadId: thread.id,
         cwd,
@@ -1250,7 +1398,7 @@ export class Orchestrator {
 
     let usedFallback = false;
     const appModels = getSettings().models;
-    if (
+    const retryableFailure =
       role === "primary" &&
       !signal.aborted &&
       !result.aborted &&
@@ -1260,8 +1408,15 @@ export class Orchestrator {
         aborted: result.aborted,
         errorMessage: result.errorMessage,
         response: result.response || liveText,
-      })
-    ) {
+      });
+    if (retryableFailure && mayHaveSideEffects(liveTools.length > 0 ? liveTools : result.toolEvents)) {
+      const notice =
+        "\n\n[한도/일시 오류로 멈췄습니다. 이미 실행한 작업이 반복되지 않도록 다른 모델로 자동 전환하지 않았습니다. 이어서 진행하려면 메시지를 보내 주세요.]\n\n";
+      liveText += notice;
+      liveEntry.response = liveText;
+      result = { ...result, response: liveText };
+      this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
+    } else if (retryableFailure) {
       const target = pickFallbackTarget({
         failedProvider: provider,
         fallbackOrder: appModels.fallbackOrder,
@@ -1288,13 +1443,15 @@ export class Orchestrator {
         liveEntry.response = liveText;
         this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
 
-        const carryoverPrompt = this.buildCarryoverPrompt(
+        const fallbackHistory = loadHistoryDecisionsBlock({ cwd, provider: target.provider }).block;
+        const carryoverBase = this.buildCarryoverPrompt(
           thread.id,
           prompt,
           target.provider === "claude" ? [] : extraDirs,
           target.provider === "claude" ? "" : projectInstructions,
           turn.id
         );
+        const carryoverPrompt = fallbackHistory ? `${fallbackHistory}\n\n${carryoverBase}` : carryoverBase;
         const fbResult = await runProvider(target.provider, {
           threadId: thread.id,
           cwd,
@@ -1314,8 +1471,23 @@ export class Orchestrator {
           signal,
           ...makeAdapterCallbacks(target.provider, false),
         });
+        if (!fbResult.isError && !fbResult.aborted && result.sessionId) {
+          this.fallbackNotes.set(
+            thread.id,
+            [
+              `[직전 턴 안내] 바로 앞 요청은 ${provider} 한도/일시 오류로 ${target.provider}가 대신 처리했습니다. 이 세션에는 그 내용이 없으니 참고해 주세요.`,
+              `요청: ${prompt.slice(0, 2000)}`,
+              `처리 결과: ${fbResult.response.slice(-4000)}`,
+            ].join("\n")
+          );
+        }
+        const primaryError = result.errorMessage;
         result = {
           ...fbResult,
+          errorMessage:
+            fbResult.isError && primaryError
+              ? `${primaryError} / ${target.provider} 폴백도 실패: ${fbResult.errorMessage ?? "알 수 없는 오류"}`
+              : fbResult.errorMessage,
           sessionId: result.sessionId,
           response: keepStreamedText(fbResult.response, liveText),
           thinkingText: fbResult.thinkingText || liveThinking,
@@ -1395,7 +1567,8 @@ export class Orchestrator {
     userRequest: string,
     primaryResponse: string,
     round: number,
-    allowTests = true
+    allowTests = true,
+    extra?: { beforeHeadSha?: string; editedTargets?: string[] }
   ) {
     const git = await getGitSnapshot(cwd);
     const statusSection = git.isGit
@@ -1406,8 +1579,24 @@ export class Orchestrator {
     const diffSection = git.isGit
       ? git.diff
         ? `현재 git diff (tracked 파일 기준):\n\`\`\`diff\n${git.diff.slice(0, 24000)}\n\`\`\``
-        : "tracked 파일의 uncommitted git diff는 없습니다(신규 untracked 파일이 있으면 위 status 목록의 파일을 직접 읽어 확인하세요)."
+        : "tracked 파일의 uncommitted git diff는 없습니다(신규 untracked 파일이나 워크스페이스 밖 수정 파일이 있으면 아래 목록을 직접 읽어 확인하세요)."
       : "";
+    let commitSection = "";
+    if (git.isGit && extra?.beforeHeadSha && git.headSha && git.headSha !== extra.beforeHeadSha) {
+      const committed = await getGitCommitDiff(cwd, extra.beforeHeadSha, git.headSha).catch(() => null);
+      if (committed && (committed.logStat || committed.diff)) {
+        const parts = [
+          `이번 턴에서 새로 커밋된 변경 (${extra.beforeHeadSha.slice(0, 7)}..${git.headSha.slice(0, 7)}):`,
+        ];
+        if (committed.logStat) parts.push(`\`\`\`\n${committed.logStat.slice(0, 4000)}\n\`\`\``);
+        if (committed.diff) parts.push(`\`\`\`diff\n${committed.diff.slice(0, 24000)}\n\`\`\``);
+        commitSection = parts.join("\n");
+      }
+    }
+    const editedSection =
+      extra?.editedTargets && extra.editedTargets.length > 0
+        ? `이번 턴에서 도구로 수정/작성된 경로:\n${extra.editedTargets.slice(0, 30).map((t) => `- ${t}`).join("\n")}`
+        : "";
     const diagReport =
       git.isGit && git.changedFiles.length > 0
         ? await runProjectDiagnostics(cwd, git.changedFiles).catch(() => null)
@@ -1423,6 +1612,8 @@ export class Orchestrator {
       "",
       statusSection,
       diffSection,
+      commitSection,
+      editedSection,
       diagSection,
       "",
       "검증 규칙:",
@@ -1450,6 +1641,8 @@ export class Orchestrator {
       origin?: RunOrigin;
       /** The Bridge session that sent this message (bridge MCP spawn/send, or the reporting child). */
       sourceThreadId?: string | null;
+      /** Called once the message is saved as a turn. If the promise rejects before that, the message was not taken. */
+      onAccepted?: () => void;
     }
   ): Promise<void> {
     const targetRole = opts?.target ?? "primary";
@@ -1460,6 +1653,10 @@ export class Orchestrator {
     const isSteering = Boolean(!opts?.interrupt && opts?.steer && this.canSteer(threadId, targetRole));
     if (this.activeControllers.has(threadId) && !isSteering) {
       throw new Error("이미 실행 중인 작업이 있습니다. 중단 후 다시 시도해 주세요.");
+    }
+    // A second CLI process on a session that is being compacted would fork it (Claude) or cancel the compaction (AGY).
+    if (!isSteering && this.extraBusyCheck?.(threadId)) {
+      throw new Error("세션을 압축하는 중입니다. 끝난 뒤 다시 시도해 주세요.");
     }
     const thread = this.db.getThread(threadId);
     if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
@@ -1521,10 +1718,19 @@ export class Orchestrator {
       this.db.updateTurn(userTurn.id, { tool_events_json: serialized });
       userTurn.tool_events_json = serialized;
     }
+    opts?.onAccepted?.();
     this.emit(threadId, { type: "turn_start", threadId, turn: userTurn });
     this.emit(threadId, { type: "turn_done", threadId, turn: userTurn });
 
     const ctrl = new AbortController();
+    const steeredCtrl = isSteering ? this.activeControllers.get(threadId) : undefined;
+    const verifyCtx: VerifyContext = (steeredCtrl && this.verifyContexts.get(steeredCtrl)) ?? {
+      beforeGit: null,
+      prompts: [],
+      editedTargets: new Set(),
+    };
+    verifyCtx.prompts.push(prompt);
+    this.verifyContexts.set(ctrl, verifyCtx);
     this.activeControllers.set(threadId, ctrl);
     this.runOrigins.set(ctrl, origin);
     const autoVerify =
@@ -1543,8 +1749,8 @@ export class Orchestrator {
     const runPromise = (async () => {
       try {
       const effectiveCwd = await this.prepareRunCwd(threadId);
-      const beforeGit = autoVerify ? await getGitSnapshot(effectiveCwd).catch(() => null) : null;
-      const beforeDigest = beforeGit?.isGit ? `${beforeGit.statusShort}\n---\n${beforeGit.diff}` : null;
+      if (autoVerify) verifyCtx.beforeGit ??= getGitSnapshot(effectiveCwd).catch(() => null);
+      const beforeGit = autoVerify ? await verifyCtx.beforeGit : null;
 
       let currentThread = this.db.getThread(threadId) ?? thread;
       let lastPrimary = await this.executeAgentTurn({
@@ -1556,9 +1762,12 @@ export class Orchestrator {
         round: autoVerify ? 1 : 0,
         steer: isSteering,
         signal: ctrl.signal,
+        editedTargets: verifyCtx.editedTargets,
       });
       currentThread = lastPrimary.thread;
+      for (const t of extractEditedTargetsFromTools(lastPrimary.result.toolEvents)) verifyCtx.editedTargets.add(t);
 
+      // Steered: the new run took over verifyCtx and reviews both parts at its end.
       if (this.activeControllers.get(threadId) !== ctrl) {
         return;
       }
@@ -1567,25 +1776,33 @@ export class Orchestrator {
         return;
       }
 
-      // 워크스페이스 파일 변경이 없는 단순 조회/질문 턴은 자동 코드 검증을 생략 (수동 '검증 보내기'는 언제든 가능)
-      if (beforeGit?.isGit) {
-        const afterGit = await getGitSnapshot(effectiveCwd).catch(() => null);
-        const afterDigest = afterGit?.isGit ? `${afterGit.statusShort}\n---\n${afterGit.diff}` : null;
-        if (afterDigest === beforeDigest) {
-          return;
-        }
+      // 파일 변경이 없는 단순 조회/질문 턴은 자동 검증 생략 (git 상태/커밋/diff 변화 또는 파일 수정 도구 호출이 있으면 실행)
+      const afterGit = beforeGit?.isGit ? await getGitSnapshot(effectiveCwd).catch(() => null) : null;
+      const verifyCheck = shouldRunAutoVerify({
+        beforeGit,
+        afterGit,
+        toolEvents: lastPrimary.result.toolEvents,
+      });
+      if (!verifyCheck.run && verifyCtx.editedTargets.size === 0) {
+        console.log(`[auto-verify] skipped for thread ${threadId}: no git change or file-edit tool`);
+        return;
       }
 
+      const seenEditedTargets = verifyCtx.editedTargets;
       for (let round = 1; round <= maxRounds; round++) {
         if (ctrl.signal.aborted) break;
 
         this.emit(threadId, { type: "run_state", threadId, running: true, round, stage: "verifier" });
         const verifyPrompt = await this.buildVerifyPrompt(
           effectiveCwd,
-          prompt,
+          verifyRequestText(verifyCtx.prompts),
           lastPrimary.turn.response,
           round,
-          Boolean(currentThread.allow_tests)
+          Boolean(currentThread.allow_tests),
+          {
+            beforeHeadSha: beforeGit?.headSha || undefined,
+            editedTargets: [...seenEditedTargets],
+          }
         );
         const verified = await this.executeAgentTurn({
           thread: currentThread,
@@ -1638,7 +1855,12 @@ export class Orchestrator {
           signal: ctrl.signal,
         });
         currentThread = lastPrimary.thread;
+        for (const t of extractEditedTargetsFromTools(lastPrimary.result.toolEvents)) {
+          seenEditedTargets.add(t);
+        }
 
+        // Steered during the revise turn: the new run continues, so this one must not start another review.
+        if (this.activeControllers.get(threadId) !== ctrl) return;
         if (lastPrimary.result.isError || lastPrimary.result.aborted) {
           break;
         }
@@ -1658,15 +1880,28 @@ export class Orchestrator {
     return this.trackRun(threadId, runPromise);
   }
 
+  /** Handoff and retry skip sendUserMessage, so they need the same checks and must be tracked for abortAndWait. */
+  private assertIdle(threadId: string) {
+    if (this.activeControllers.has(threadId)) throw new Error("이미 실행 중인 작업이 있습니다.");
+    if (this.extraBusyCheck?.(threadId)) throw new Error("세션을 압축하는 중입니다. 끝난 뒤 다시 시도해 주세요.");
+  }
+
   async handoffTurn(
     threadId: string,
     fromTurnId: string,
     target: "primary" | "verifier",
     note?: string
   ): Promise<void> {
-    if (this.activeControllers.has(threadId)) {
-      throw new Error("이미 실행 중인 작업이 있습니다.");
-    }
+    this.assertIdle(threadId);
+    return this.trackRun(threadId, this.runHandoff(threadId, fromTurnId, target, note));
+  }
+
+  private async runHandoff(
+    threadId: string,
+    fromTurnId: string,
+    target: "primary" | "verifier",
+    note?: string
+  ): Promise<void> {
     const thread = this.db.getThread(threadId);
     if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
     const project = this.db.getProject(thread.project_id);
@@ -1683,12 +1918,19 @@ export class Orchestrator {
       const effectiveCwd = await this.prepareRunCwd(threadId);
       let prompt: string;
       if (target === "verifier") {
+        let fromTools: ToolEventItem[] | undefined;
+        try {
+          fromTools = JSON.parse(fromTurn.tool_events_json || "[]") as ToolEventItem[];
+        } catch {
+          fromTools = undefined;
+        }
         const base = await this.buildVerifyPrompt(
           effectiveCwd,
           fromTurn.prompt || "(수동 핸드오프)",
           fromTurn.response,
           (fromTurn.round || 0) + 1,
-          Boolean(thread.allow_tests)
+          Boolean(thread.allow_tests),
+          { editedTargets: extractEditedTargetsFromTools(fromTools) }
         );
         prompt = note?.trim() ? `${base}\n\n추가 지시: ${note.trim()}` : base;
       } else {
@@ -1741,9 +1983,11 @@ export class Orchestrator {
   }
 
   async retryTurn(threadId: string, turnId: string): Promise<void> {
-    if (this.activeControllers.has(threadId)) {
-      throw new Error("이미 실행 중인 작업이 있습니다.");
-    }
+    this.assertIdle(threadId);
+    return this.trackRun(threadId, this.runRetry(threadId, turnId));
+  }
+
+  private async runRetry(threadId: string, turnId: string): Promise<void> {
     const thread = this.db.getThread(threadId);
     if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
     const project = this.db.getProject(thread.project_id);

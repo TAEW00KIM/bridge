@@ -56,7 +56,7 @@ struct BridgeLiveActivityWidget: Widget {
                 } else if context.state.compactingCount > 0 && context.state.activeRuns == 0 {
                     Image(systemName: "arrow.trianglehead.2.clockwise")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(.secondary)
                 } else if context.state.activeRuns > 0 {
                     Text("\(context.state.activeRuns)")
                         .font(.system(size: 12, weight: .bold).monospacedDigit())
@@ -86,10 +86,10 @@ private struct CompactLeadingView: View {
             HStack(spacing: 4) {
                 Image(systemName: iconName(for: state))
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.purple)
-                Text(state.compactingCount > 1 ? "압축 \(state.compactingCount)" : "자동 압축")
+                    .foregroundStyle(.secondary)
+                Text(state.compactingCount > 1 ? "압축 \(state.compactingCount)" : "압축 중")
                     .font(.system(size: 12.5, weight: .bold).monospacedDigit())
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -202,7 +202,7 @@ private struct StatusPill: View {
         let label: String = state.waitingApprovals > 0
             ? "승인 \(state.waitingApprovals)"
             : (state.compactingCount > 0 && state.activeRuns == 0
-                ? "자동 압축 \(state.compactingCount)"
+                ? "압축 \(state.compactingCount)"
                 : (state.activeRuns > 0
                     ? (state.compactingCount > 0 ? "\(state.activeRuns) 실행, 압축 \(state.compactingCount)" : "\(state.activeRuns) 실행")
                     : "Bridge 대기"))
@@ -434,7 +434,7 @@ private struct SessionRowView: View {
                 provider: session.provider,
                 size: 20,
                 boxWidth: 22,
-                tint: session.waitingApproval ? .orange : (session.compacting ? .purple : providerColor(session.provider))
+                tint: session.waitingApproval ? .orange : (session.compacting ? .secondary : providerColor(session.provider))
             )
             VStack(alignment: .leading, spacing: 1.5) {
                 Text(session.title)
@@ -443,7 +443,7 @@ private struct SessionRowView: View {
                     .lineLimit(1)
                 Text(subtitleText)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(session.waitingApproval ? .orange : (session.compacting ? .purple : .secondary))
+                    .foregroundStyle(session.waitingApproval ? .orange : .secondary)
                     .lineLimit(1)
             }
         }
@@ -814,7 +814,7 @@ private func ramColor(_ pct: Int, pressure: Int) -> Color {
 private func diskColor(_ pct: Int) -> Color {
     if pct >= 90 { return .red }
     if pct >= 80 { return .orange }
-    return .indigo
+    return .teal
 }
 
 private func usageColor(_ pct: Int, base: Color) -> Color {
@@ -875,7 +875,7 @@ private func iconName(for state: BridgeActivityAttributes.ContentState) -> Strin
 
 private func statusAccent(for state: BridgeActivityAttributes.ContentState) -> Color {
     if state.waitingApprovals > 0 { return .orange }
-    if state.compactingCount > 0 && state.activeRuns == 0 { return .purple }
+    if state.compactingCount > 0 && state.activeRuns == 0 { return .gray }
     if state.activeRuns > 0 { return providerColor(state.provider) }
     return systemSeverityAccent(state.stats)
 }

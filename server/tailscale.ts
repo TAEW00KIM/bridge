@@ -19,8 +19,52 @@ interface WhoisCacheEntry {
 
 const WHOIS_FRESH_TTL_MS = 10 * 60_000;
 const WHOIS_GRACE_TTL_MS = 60 * 60_000;
+const WHOIS_TIMEOUT_MS = 6_000;
 const whoisCache = new Map<string, WhoisCacheEntry>();
 const whoisInFlight = new Map<string, Promise<WhoisCacheEntry | null>>();
+
+function putWhoisEntry(ip: string, entry: WhoisCacheEntry): void {
+  whoisCache.set(ip, entry);
+  if (whoisCache.size > 100) {
+    const oldestKey = whoisCache.keys().next().value;
+    if (oldestKey !== undefined) whoisCache.delete(oldestKey);
+  }
+}
+
+interface TailscaleStatusJson {
+  BackendState?: string;
+  Self?: { TailscaleIPs?: string[]; DNSName?: string; UserID?: number | string };
+  Peer?: Record<string, { TailscaleIPs?: string[]; DNSName?: string; HostName?: string; UserID?: number | string }>;
+  User?: Record<string, { LoginName?: string }>;
+}
+
+/**
+ * Seeds whoisCache from `tailscale status --json` peer metadata so remote requests from known tailnet
+ * devices verify in 0ms without blocking on a synchronous `tailscale whois` CLI spawn.
+ */
+export function seedWhoisFromStatus(parsed: TailscaleStatusJson, now = Date.now()): number {
+  const users = parsed.User ?? {};
+  const peers = parsed.Peer ?? {};
+  let seeded = 0;
+  for (const peer of Object.values(peers)) {
+    const uid = peer.UserID !== undefined ? String(peer.UserID) : "";
+    const loginName = (users[uid]?.LoginName || "").trim();
+    if (!loginName) continue;
+    const nodeName = (peer.DNSName || peer.HostName || "").replace(/\.$/, "");
+    for (const rawIp of peer.TailscaleIPs ?? []) {
+      const ip = normalizeRemoteIp(rawIp);
+      if (!isTailscaleIpv4(ip)) continue;
+      putWhoisEntry(ip, { loginName, nodeName, verifiedAt: now });
+      seeded += 1;
+    }
+  }
+  return seeded;
+}
+
+export function clearWhoisCacheForTests(): void {
+  whoisCache.clear();
+  whoisInFlight.clear();
+}
 
 export function resolveTailscaleBin(): string {
   const candidates = [
@@ -63,11 +107,7 @@ export async function getTailscaleHostInfo(): Promise<TailscaleHostInfo | null> 
       timeout: 3500,
       maxBuffer: 2 * 1024 * 1024,
     });
-    const parsed = JSON.parse(stdout) as {
-      BackendState?: string;
-      Self?: { TailscaleIPs?: string[]; DNSName?: string; UserID?: number | string };
-      User?: Record<string, { LoginName?: string }>;
-    };
+    const parsed = JSON.parse(stdout) as TailscaleStatusJson;
     if (parsed.BackendState && parsed.BackendState !== "Running") return null;
     const ips = parsed.Self?.TailscaleIPs ?? [];
     const ipv4 = ips.find((ip) => isTailscaleIpv4(ip));
@@ -75,12 +115,57 @@ export async function getTailscaleHostInfo(): Promise<TailscaleHostInfo | null> 
     const uid = parsed.Self?.UserID !== undefined ? String(parsed.Self.UserID) : "";
     const ownerLogin = (parsed.User?.[uid]?.LoginName || process.env.BRIDGE_TAILSCALE_OWNER || "").trim();
     if (!ownerLogin) return null;
+    seedWhoisFromStatus(parsed);
     const dnsName = parsed.Self?.DNSName ? parsed.Self.DNSName.replace(/\.$/, "").toLowerCase() : null;
     const shortHost = dnsName ? dnsName.split(".")[0] : null;
     return { ip: ipv4, dnsName, shortHost, ownerLogin };
   } catch {
     return null;
   }
+}
+
+function startWhoisRefresh(ip: string): Promise<WhoisCacheEntry | null> {
+  const existing = whoisInFlight.get(ip);
+  if (existing) return existing;
+  const bin = resolveTailscaleBin();
+  const pending = execFileAsync(bin, ["whois", "--json", ip], {
+    timeout: WHOIS_TIMEOUT_MS,
+    maxBuffer: 1024 * 1024,
+  })
+    .then(({ stdout }) => {
+      const parsed = JSON.parse(stdout) as {
+        Node?: { Name?: string };
+        UserProfile?: { LoginName?: string };
+      };
+      const loginName = (parsed.UserProfile?.LoginName || "").trim();
+      const nodeName = (parsed.Node?.Name || "").replace(/\.$/, "");
+      if (!loginName) {
+        whoisCache.delete(ip);
+        return null;
+      }
+      const entry: WhoisCacheEntry = { loginName, nodeName, verifiedAt: Date.now() };
+      putWhoisEntry(ip, entry);
+      return entry;
+    })
+    .catch((err: { code?: number | string; killed?: boolean }) => {
+      // Explicit peer-not-found exit (rc=1 without timeout kill) clears cache immediately
+      const isNotFound = !err.killed && Number(err.code) === 1;
+      if (isNotFound) {
+        whoisCache.delete(ip);
+        return null;
+      }
+      // Transient CLI timeout/signal: fall back to last verified identity up to grace window
+      const prev = whoisCache.get(ip);
+      if (prev && Date.now() - prev.verifiedAt < WHOIS_GRACE_TTL_MS) {
+        return prev;
+      }
+      return null;
+    })
+    .finally(() => {
+      whoisInFlight.delete(ip);
+    });
+  whoisInFlight.set(ip, pending);
+  return pending;
 }
 
 export async function verifyTailscalePeer(
@@ -100,53 +185,17 @@ export async function verifyTailscalePeer(
     };
   }
 
-  let pending = whoisInFlight.get(ip);
-  if (!pending) {
-    const bin = resolveTailscaleBin();
-    pending = execFileAsync(bin, ["whois", "--json", ip], {
-      timeout: 3500,
-      maxBuffer: 1024 * 1024,
-    })
-      .then(({ stdout }) => {
-        const parsed = JSON.parse(stdout) as {
-          Node?: { Name?: string };
-          UserProfile?: { LoginName?: string };
-        };
-        const loginName = (parsed.UserProfile?.LoginName || "").trim();
-        const nodeName = (parsed.Node?.Name || "").replace(/\.$/, "");
-        if (!loginName) {
-          whoisCache.delete(ip);
-          return null;
-        }
-        const entry: WhoisCacheEntry = { loginName, nodeName, verifiedAt: Date.now() };
-        whoisCache.set(ip, entry);
-        if (whoisCache.size > 100) {
-          const oldestKey = whoisCache.keys().next().value;
-          if (oldestKey !== undefined) whoisCache.delete(oldestKey);
-        }
-        return entry;
-      })
-      .catch((err: { code?: number | string; killed?: boolean }) => {
-        // Explicit peer-not-found exit (rc=1 without timeout kill) clears cache immediately
-        const isNotFound = !err.killed && Number(err.code) === 1;
-        if (isNotFound) {
-          whoisCache.delete(ip);
-          return null;
-        }
-        // Transient CLI timeout/signal: fall back to last verified identity up to grace window
-        const prev = whoisCache.get(ip);
-        if (prev && Date.now() - prev.verifiedAt < WHOIS_GRACE_TTL_MS) {
-          return prev;
-        }
-        return null;
-      })
-      .finally(() => {
-        whoisInFlight.delete(ip);
-      });
-    whoisInFlight.set(ip, pending);
+  // Stale-while-revalidate: within grace window, return immediately (0ms) and refresh in the background
+  if (cached && now - cached.verifiedAt < WHOIS_GRACE_TTL_MS) {
+    void startWhoisRefresh(ip);
+    return {
+      ok: cached.loginName.toLowerCase() === expectedOwner.toLowerCase(),
+      loginName: cached.loginName,
+      nodeName: cached.nodeName,
+    };
   }
 
-  const entry = await pending;
+  const entry = await startWhoisRefresh(ip);
   if (!entry) return { ok: false };
   return {
     ok: entry.loginName.toLowerCase() === expectedOwner.toLowerCase(),

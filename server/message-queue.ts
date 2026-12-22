@@ -196,7 +196,14 @@ export class MessageQueue {
     if (this.suppressed.delete(threadId)) return;
     this.held.delete(threadId);
     if (aborted) {
-      const timer = setTimeout(() => void this.drain(threadId), this.deps.abortedDrainDelayMs ?? 300);
+      // A timer can outlive the store (app shutdown, a test closing its db): log instead of throwing from a timer.
+      const timer = setTimeout(() => {
+        try {
+          this.drain(threadId);
+        } catch (err) {
+          console.warn(`[message-queue] delayed drain skipped for ${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }, this.deps.abortedDrainDelayMs ?? 300);
       timer.unref?.();
       return;
     }

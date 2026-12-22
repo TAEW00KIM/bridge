@@ -1,4 +1,4 @@
-import type { Provider } from "./types.js";
+import type { Provider, ToolEventItem } from "./types.js";
 import type { ProviderLimits, UsageLimitsReport } from "./usage-limits.js";
 
 export interface FallbackCandidateResult {
@@ -31,9 +31,21 @@ export function isRetryableProviderFailure(result: {
   response?: string;
 }): boolean {
   if (result.ok || result.aborted) return false;
-  const text = `${result.errorMessage ?? ""}\n${(result.response ?? "").slice(0, 600)}`.trim();
+  // The answer text can mention "429" or "capacity" on its own, so it only counts when there is no error message.
+  const text = (result.errorMessage ?? "").trim() || (result.response ?? "").slice(0, 600).trim();
   if (!text) return false;
   return RETRYABLE_FAILURE_PATTERNS.some((re) => re.test(text));
+}
+
+const NO_SIDE_EFFECT_TOOL_RE =
+  /^(read|grep|glob|ls|webfetch|websearch|todowrite|toolsearch|read_file|view_file|grep_search|find_by_name|list_dir|search_web|read_url_content|update_steps|update_focus|view_file_outline|view_code_item|view_content_chunk|list_resources|read_resource|command_status|read_terminal|todoread|tasklist|taskget|listmcpresourcestool|readmcpresourcetool)$/i;
+
+/**
+ * A fallback provider starts the request over from the original prompt, so it must not run once a tool may already
+ * have changed something (edit, shell, commit, message). Unknown tools count as side effects.
+ */
+export function mayHaveSideEffects(tools: ToolEventItem[]): boolean {
+  return tools.some((t) => !NO_SIDE_EFFECT_TOOL_RE.test((t.name || "").trim()));
 }
 
 function isExhausted(limits: ProviderLimits | undefined, minRemainingPct: number): boolean {

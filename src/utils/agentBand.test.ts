@@ -185,9 +185,9 @@ describe("buildAgentBandItems", () => {
       ["compact:t2", "compact:t3"]
     );
     assert.equal(items[0].status, "compacting");
-    assert.equal(items[0].detail, "유휴 자동 압축 중");
+    assert.equal(items[0].detail, "압축 중");
     assert.equal(items[0].startedAt, Date.parse("2026-12-16T00:08:00Z"));
     assert.equal(items[1].status, "compacting");
-    assert.equal(items[1].detail, "자동 압축 중");
+    assert.equal(items[1].detail, "압축 중");
   });
 });

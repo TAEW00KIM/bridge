@@ -14,7 +14,8 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: "dist",
+    // install-app.mjs builds into a staging folder so the running server keeps serving its own files
+    outDir: process.env.BRIDGE_DIST_DIR || "dist",
     emptyOutDir: true,
     target: "es2022",
     rollupOptions: {

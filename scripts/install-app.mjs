@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { signWithPlan } from "./codesign-plan.mjs";
+import { swapLiveDirs } from "./dist-swap.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,7 +51,9 @@ function checkActiveBridgeRuns() {
   try {
     const parsed = JSON.parse(res.stdout.trim());
     const activeRuns = Number(parsed.activeRuns || 0);
-    const activeBackgroundTasks = Number(parsed.activeBackgroundTasks || 0);
+    // A compaction outside a turn is not in activeRuns, but a restart would still cut it off
+    const compacting = Array.isArray(parsed.compactingThreadIds) ? parsed.compactingThreadIds.length : 0;
+    const activeBackgroundTasks = Number(parsed.activeBackgroundTasks || 0) + compacting;
     const activeThreadIds = Array.isArray(parsed.activeThreadIds) ? parsed.activeThreadIds : [];
     return { status: "ok", activeRuns, activeBackgroundTasks, activeThreadIds };
   } catch {
@@ -75,7 +78,7 @@ function assertNoActiveRuns(stage) {
   }
 }
 
-function waitUntilBridgeIdle() {
+async function waitUntilBridgeIdle() {
   if (forceRestart) return;
   const deadline = Date.now() + WAIT_TIMEOUT_MIN * 60_000;
   let lastSig = "";
@@ -105,7 +108,8 @@ function waitUntilBridgeIdle() {
       console.error(`[install-app] TIMEOUT: ${WAIT_TIMEOUT_MIN}분 동안 작업이 끝나지 않아 자동 배포를 중단했습니다.`);
       process.exit(3);
     }
-    sleepMs(WAIT_INTERVAL_SEC * 1000);
+    // Not sleepMs: Atomics.wait blocks the event loop, and a blocked loop never runs the SIGTERM handler.
+    await new Promise((r) => setTimeout(r, WAIT_INTERVAL_SEC * 1000));
   }
 }
 
@@ -163,6 +167,9 @@ const APP_NAME = "Bridge";
 const BUNDLE_ID = process.env.BRIDGE_BUNDLE_ID || "dev.kimtaewoo.bridge";
 const TARGET_APP = `/Applications/${APP_NAME}.app`;
 const BUILD_DIR = path.join(ROOT, ".build");
+// Built here while Bridge keeps running, moved into place only after it has stopped
+const NEXT_DIR = path.join(BUILD_DIR, "next");
+const PREV_DIR = path.join(BUILD_DIR, "prev");
 const STAGING_APP = path.join(BUILD_DIR, `${APP_NAME}.app`);
 const ELECTRON_SRC = path.join(ROOT, "node_modules/electron/dist/Electron.app");
 const ICON_PATH = path.join(ROOT, "electron/Bridge.icns");
@@ -176,6 +183,18 @@ function run(cmd, cmdArgs, opts = {}) {
   if (res.status !== 0) {
     throw new Error(`Command failed (${res.status}): ${cmd} ${cmdArgs.join(" ")}`);
   }
+}
+
+function buildNext() {
+  fs.rmSync(NEXT_DIR, { recursive: true, force: true });
+  fs.mkdirSync(path.join(NEXT_DIR, "dist-server"), { recursive: true });
+  run("npm", ["run", "build"], {
+    env: {
+      ...process.env,
+      BRIDGE_DIST_DIR: path.join(NEXT_DIR, "dist"),
+      BRIDGE_DIST_SERVER_DIR: path.join(NEXT_DIR, "dist-server"),
+    },
+  });
 }
 
 function capture(cmd, cmdArgs) {
@@ -277,7 +296,7 @@ exec "${nodeBin}" "${ROOT}/scripts/install-app.mjs" --relaunch "$@"
   console.log(`[install-app] Installed CLI updater: ${binPath}`);
 }
 
-function main() {
+async function main() {
   if (bgMode) {
     spawnBackgroundUpdater();
     return;
@@ -310,11 +329,11 @@ function main() {
   if (!skipChecks) {
     console.log("[install-app] Running typecheck, web+server build, and tests...");
     run("npm", ["run", "typecheck"]);
-    run("npm", ["run", "build"]);
+    buildNext();
     run("npm", ["test"]);
   } else {
     console.log("[install-app] Building web and server bundles...");
-    run("npm", ["run", "build"]);
+    buildNext();
   }
 
   ensureIcon();
@@ -416,13 +435,15 @@ function main() {
 
   // Swap into /Applications/Bridge.app safely with backup
   if (waitMode) {
-    waitUntilBridgeIdle();
+    await waitUntilBridgeIdle();
   } else {
     assertNoActiveRuns("before-stop");
   }
   stopRunningBridgeApp();
   const backupApp = path.join(os.tmpdir(), `Bridge.app.bak.${Date.now()}`);
+  let swap = null;
   try {
+    swap = swapLiveDirs({ root: ROOT, nextDir: NEXT_DIR, prevDir: PREV_DIR });
     if (fs.existsSync(TARGET_APP)) {
       fs.renameSync(TARGET_APP, backupApp);
     }
@@ -430,10 +451,14 @@ function main() {
     if (fs.existsSync(backupApp)) {
       fs.rmSync(backupApp, { recursive: true, force: true });
     }
+    swap.commit();
   } catch (err) {
+    swap?.rollback();
     if (!fs.existsSync(TARGET_APP) && fs.existsSync(backupApp)) {
       fs.renameSync(backupApp, TARGET_APP);
     }
+    // The old version is back in place: do not leave the user without a running app
+    if (!noLaunch && fs.existsSync(TARGET_APP)) spawnSync("open", ["-g", TARGET_APP], { stdio: "ignore" });
     throw err;
   }
 
@@ -452,4 +477,7 @@ function main() {
   }
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

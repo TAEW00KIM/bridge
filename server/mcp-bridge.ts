@@ -144,12 +144,17 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_send_to_session",
     description:
-      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중이면 대기열에 넣고(queued: true, position) 지금 턴이 끝나면 순서대로 보냅니다. 상대의 답은 이 세션의 턴이 끝나야 들어오므로, 질문을 보낸 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출하세요.",
+      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중일 때의 동작은 mode로 고릅니다: steer(기본)는 진행 중인 턴에 바로 끼워 넣고(status: steered), 끼어들기를 받을 수 없는 상태면 대기열로 갑니다. queue는 지금 턴이 끝난 뒤 순서대로 보냅니다(status: queued, position). interrupt는 하던 작업을 멈추고 바로 보내므로 사용자가 멈추라고 했을 때만 쓰세요. 결과의 status로 실제로 어떻게 들어갔는지 사용자에게 알리세요. 상대의 답은 이 세션의 턴이 끝나야 들어오므로, 질문을 보낸 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출하세요.",
     inputSchema: {
       type: "object",
       properties: {
         threadId: { type: "string", description: "대상 세션 ID" },
         prompt: { type: "string", description: "보낼 메시지" },
+        mode: {
+          type: "string",
+          enum: ["steer", "queue", "interrupt"],
+          description: "대상이 실행 중일 때: steer(기본, 진행 중인 턴에 끼워 넣기), queue(턴이 끝난 뒤), interrupt(멈추고 바로 보내기)",
+        },
       },
       required: ["threadId", "prompt"],
     },
@@ -503,11 +508,20 @@ async function callTool(name: string, args: Record<string, unknown>) {
     const safeId = assertValidThreadId(args.threadId);
     const prompt = String(args.prompt || "").trim();
     if (!prompt) throw new Error("threadId와 prompt가 필요합니다.");
-    const res = await bridgeApi<{ queued?: boolean; position?: number; queueId?: string }>(
-      `/api/threads/${safeId}/messages`,
-      "POST",
-      { prompt, target: "primary", sourceThreadId: CALLER_THREAD_ID ?? undefined }
-    );
+    const mode = args.mode === "queue" || args.mode === "interrupt" ? args.mode : "steer";
+    const res = await bridgeApi<{
+      queued?: boolean;
+      position?: number;
+      queueId?: string;
+      steered?: boolean;
+      interrupted?: boolean;
+    }>(`/api/threads/${safeId}/messages`, "POST", {
+      prompt,
+      target: "primary",
+      sourceThreadId: CALLER_THREAD_ID ?? undefined,
+      steer: mode === "steer",
+      interrupt: mode === "interrupt",
+    });
     await recordSessionLink({
       action: "send",
       targetThreadId: safeId.toLowerCase(),
@@ -524,10 +538,14 @@ async function callTool(name: string, args: Record<string, unknown>) {
         queued: true,
         position: res.position ?? null,
         queueId: res.queueId ?? null,
-        note: "대상 세션이 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다.",
+        note:
+          mode === "steer"
+            ? "대상 세션이 지금은 끼어들기를 받을 수 없어 대기열에 넣었습니다. 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다."
+            : "대상 세션이 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다.",
       };
     }
-    return { ok: true, threadId: String(args.threadId).trim(), status: "sent", queued: false };
+    const status = res.interrupted ? "interrupted" : res.steered ? "steered" : "sent";
+    return { ok: true, threadId: String(args.threadId).trim(), status, queued: false };
   }
 
   if (name === "bridge_render_surface") {

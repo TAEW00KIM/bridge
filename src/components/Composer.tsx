@@ -7,7 +7,6 @@ import {
   ChevronRight,
   FileText,
   Loader2,
-  Minimize2,
   Paperclip,
   Plus,
   RotateCcw,
@@ -15,7 +14,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { api, NetworkError } from "../api";
+import { api, NetworkError, newClientMessageId } from "../api";
 import { tr, useI18n, type Lang } from "../i18n";
 import { pickClipboardFiles } from "../utils/mobileUi";
 import { downscaleImageFile } from "../utils/imageResize";
@@ -38,7 +37,7 @@ import type {
   ThreadRecord,
   UploadedAttachment,
 } from "../types";
-import { CODEX_FALLBACK_MODEL } from "../types";
+import { AGY_FALLBACK_MODEL, CODEX_FALLBACK_MODEL } from "../types";
 import { hasAllowedUploadExt, UPLOAD_ACCEPT_ATTR } from "../utils/uploadTypes";
 import { shouldRemoveAttachmentOnBackspace } from "../utils/composerShortcuts";
 import type { AgentBandItem } from "../utils/agentBand";
@@ -83,7 +82,7 @@ interface ComposerProps {
     prompt: string,
     target: "primary" | "verifier",
     attachments: string[],
-    opts?: { steer?: boolean; interrupt?: boolean }
+    opts?: { steer?: boolean; interrupt?: boolean; clientMessageId?: string }
   ) => Promise<boolean> | void;
   prefillRequest?: { text: string; nonce: number } | null;
   onAbort: () => void;
@@ -371,16 +370,23 @@ function splitModelLabel(label: string): { main: string; tier: string } {
 
 function pickCompactModels(providerId: Provider, models: ModelOption[], showAll: boolean): ModelOption[] {
   if (showAll || providerId !== "agy" || models.length <= 6) return models;
+  // Names without the version, so the short list keeps working when a new version ships
   const preferred = [
-    "gemini-4-neon-high",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-low",
-    "gemini-4-carbon-medium",
-    "gemini-4-hydrogen-high",
+    "gemini-neon-high",
+    "gemini-neon-medium",
+    "gemini-neon-low",
+    "gemini-carbon-medium",
+    "gemini-helium-high",
     "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
   ];
+  const version = (id: string) => Number(id.match(/-(\d+(?:\.\d+)?)(?=-)/)?.[1] ?? 0);
   const picked = preferred
-    .map((id) => models.find((m) => m.id === id))
+    .map((name) =>
+      models
+        .filter((m) => m.id.replace(/-\d+(?:\.\d+)?(?=-)/, "") === name)
+        .sort((a, b) => version(b.id) - version(a.id))[0]
+    )
     .filter((m): m is ModelOption => Boolean(m));
   return picked.length >= 4 ? picked : models.slice(0, 6);
 }
@@ -484,6 +490,43 @@ function saveDraft(threadId: string, val: string) {
       // ignore storage quota errors
     }
   }, 300);
+}
+
+const draftAttachmentsCache = new Map<string, UploadedAttachment[]>();
+const draftRetrySendIdCache = new Map<string, string>();
+
+function loadDraftAttachments(threadId: string): UploadedAttachment[] {
+  return draftAttachmentsCache.get(threadId) ?? [];
+}
+
+function saveDraftAttachments(threadId: string, list: UploadedAttachment[]) {
+  if (list.length > 0) {
+    draftAttachmentsCache.set(threadId, list);
+    if (draftAttachmentsCache.size > 40) {
+      const oldest = draftAttachmentsCache.keys().next().value;
+      if (oldest && oldest !== threadId) draftAttachmentsCache.delete(oldest);
+    }
+  } else {
+    draftAttachmentsCache.delete(threadId);
+  }
+}
+
+function takeDraftRetrySendId(threadId: string): string | null {
+  const id = draftRetrySendIdCache.get(threadId) ?? null;
+  if (id) draftRetrySendIdCache.delete(threadId);
+  return id;
+}
+
+function saveDraftRetrySendId(threadId: string, sendId: string | null) {
+  if (sendId) {
+    draftRetrySendIdCache.set(threadId, sendId);
+    if (draftRetrySendIdCache.size > 40) {
+      const oldest = draftRetrySendIdCache.keys().next().value;
+      if (oldest && oldest !== threadId) draftRetrySendIdCache.delete(oldest);
+    }
+  } else {
+    draftRetrySendIdCache.delete(threadId);
+  }
 }
 
 function QuestionPromptCard({
@@ -747,8 +790,15 @@ export const Composer = React.memo(function Composer({
   useEffect(() => {
     const draft = loadDraft(thread.id);
     setText(draft);
-    setAttachments([]);
-    setPending([]);
+    setAttachments(loadDraftAttachments(thread.id));
+    retrySendIdRef.current = takeDraftRetrySendId(thread.id);
+    // Uploads still running belong to the session that was left: stop them so they do not land here
+    for (const ac of uploadAborts.current.values()) ac.abort();
+    uploadAborts.current.clear();
+    setPending((prev) => {
+      for (const p of prev) if (p.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(p.previewUrl);
+      return [];
+    });
     setUploadNotice("");
     setMentionQuery(null);
     if (textareaRef.current) {
@@ -1063,32 +1113,56 @@ export const Composer = React.memo(function Composer({
     return rawName ? `${rawName}${ext}` : `pasted${ext}`;
   };
 
+  // One controller per upload: the cancel button and a session switch stop it, and a stopped upload never lands
+  const uploadAborts = useRef(new Map<string, AbortController>());
+  const startUpload = (id: string) => {
+    const ac = new AbortController();
+    uploadAborts.current.set(id, ac);
+    return ac;
+  };
+
   const runUpload = useCallback(async (item: PendingUpload) => {
+    const ac = uploadAborts.current.get(item.id);
+    if (!ac || ac.signal.aborted) return;
     try {
       let res;
       if (item.file) {
         const file = await downscaleImageFile(item.file);
-        res = await api.uploadFile(inferUploadFilename(file), await readFileAsDataUrl(file));
+        if (ac.signal.aborted) return;
+        const dataUrl = await readFileAsDataUrl(file);
+        if (ac.signal.aborted) return;
+        res = await api.uploadFile(inferUploadFilename(file), dataUrl, ac.signal);
       } else {
-        res = await api.uploadFile(item.name, item.dataUrl ?? "");
+        res = await api.uploadFile(item.name, item.dataUrl ?? "", ac.signal);
       }
+      if (ac.signal.aborted) return;
       // The photo is kept as soon as it is on the server, whatever happens to the other files
-      setAttachments((prev) => [...prev, res]);
+      setAttachments((prev) => {
+        const next = [...prev, res];
+        saveDraftAttachments(currentThreadIdRef.current, next);
+        return next;
+      });
       setPending((prev) => prev.filter((p) => p.id !== item.id));
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     } catch (ex) {
+      if (ac.signal.aborted) return;
       setPending((prev) =>
         prev.map((p) => (p.id === item.id ? { ...p, status: "error", error: uploadErrorMessage(ex) } : p))
       );
+    } finally {
+      if (uploadAborts.current.get(item.id) === ac) uploadAborts.current.delete(item.id);
     }
   }, []);
 
   const removePending = (item: PendingUpload) => {
+    uploadAborts.current.get(item.id)?.abort();
+    uploadAborts.current.delete(item.id);
     if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     setPending((prev) => prev.filter((p) => p.id !== item.id));
   };
 
   const retryUpload = (item: PendingUpload) => {
+    startUpload(item.id);
     setPending((prev) => prev.map((p) => (p.id === item.id ? { ...p, status: "uploading", error: undefined } : p)));
     void runUpload(item);
   };
@@ -1113,6 +1187,8 @@ export const Composer = React.memo(function Composer({
         file,
         previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
       }));
+      retrySendIdRef.current = null;
+      for (const item of items) startUpload(item.id);
       setPending((prev) => [...prev, ...items]);
       // One at a time keeps phone memory and bandwidth in check; every chip already shows its state
       for (const item of items) await runUpload(item);
@@ -1124,6 +1200,8 @@ export const Composer = React.memo(function Composer({
     async (name: string, dataUrl: string) => {
       setUploadNotice("");
       const item: PendingUpload = { id: nextPendingId(), name, status: "uploading", dataUrl, previewUrl: dataUrl };
+      retrySendIdRef.current = null;
+      startUpload(item.id);
       setPending((prev) => [...prev, item]);
       await runUpload(item);
     },
@@ -1248,16 +1326,52 @@ export const Composer = React.memo(function Composer({
     };
   }, [uploadFiles]);
 
-  // A failed send hands the message back: the text and photos return to the composer unless the user already typed anew
-  const restoreDraft = (prompt: string, sent: UploadedAttachment[]) => {
-    setText((cur) => {
-      if (cur.trim()) return cur;
-      saveDraft(thread.id, prompt);
-      return prompt;
-    });
-    setAttachments((cur) => (cur.length > 0 ? cur : sent));
+  // Id of the last send whose draft came back after a failure (the server may still have taken it). Sending that
+  // draft untouched reuses the id so the server can drop a repeat; any edit, or a new draft, gets a fresh id.
+  const retrySendIdRef = useRef<string | null>(null);
+  const currentThreadIdRef = useRef(thread.id);
+  currentThreadIdRef.current = thread.id;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // A failed send hands the message back ONLY to the session that sent it.
+  // Persist to originThreadId's draft caches BEFORE checking mount/focus: switching to an uncached thread unmounts
+  // Composer, where React state updaters inside setText() are not guaranteed to run.
+  const restoreDraft = (originThreadId: string, prompt: string, sent: UploadedAttachment[], sendId: string) => {
+    const hasDraftText = Boolean(loadDraft(originThreadId).trim());
+    const hasDraftAttachments = loadDraftAttachments(originThreadId).length > 0;
+    if (!hasDraftText) {
+      saveDraft(originThreadId, prompt);
+    }
+    if (!hasDraftAttachments && sent.length > 0) {
+      saveDraftAttachments(originThreadId, sent);
+    }
+    if (!hasDraftText && !hasDraftAttachments) {
+      saveDraftRetrySendId(originThreadId, sendId);
+    }
+
+    if (!isMountedRef.current || currentThreadIdRef.current !== originThreadId) {
+      return;
+    }
+
+    if (!hasDraftText) {
+      setText((cur) => (cur.trim() ? cur : prompt));
+    }
+    if (!hasDraftAttachments && sent.length > 0) {
+      setAttachments((cur) => (cur.length > 0 ? cur : sent));
+    }
+    if (!hasDraftText && !hasDraftAttachments) {
+      retrySendIdRef.current = sendId;
+      saveDraftRetrySendId(originThreadId, null);
+    }
     // Grow the box once React has put the text back
     setTimeout(() => {
+      if (!isMountedRef.current || currentThreadIdRef.current !== originThreadId) return;
       const el = textareaRef.current;
       if (!el) return;
       el.style.height = "26px";
@@ -1283,8 +1397,11 @@ export const Composer = React.memo(function Composer({
       return;
     }
 
+    const originThreadId = thread.id;
     const sendTarget = thread.mode === "pair" ? target : "primary";
     const paths = attachments.map((a) => a.path);
+    const clientMessageId = retrySendIdRef.current ?? newClientMessageId();
+    retrySendIdRef.current = null;
 
     // While a turn is running, dispatch according to user's chosen busySendMode (steer / queue / interrupt)
     if (running) {
@@ -1294,7 +1411,9 @@ export const Composer = React.memo(function Composer({
       const effectiveMode = busySendMode === "steer" && !canLiveSteer ? "queue" : busySendMode;
 
       setText("");
-      saveDraft(thread.id, "");
+      saveDraft(originThreadId, "");
+      saveDraftAttachments(originThreadId, []);
+      saveDraftRetrySendId(originThreadId, null);
       setAttachments([]);
       setPending([]);
       setUploadNotice("");
@@ -1306,10 +1425,10 @@ export const Composer = React.memo(function Composer({
       // (queue mode, or a steer the provider cannot take). On failure the text comes back to the input.
       const sentAttachments = attachments;
       const flags =
-        effectiveMode === "interrupt" ? { interrupt: true } : effectiveMode === "steer" ? { steer: true } : undefined;
-      void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, flags)).then((ok) => {
+        effectiveMode === "interrupt" ? { interrupt: true } : effectiveMode === "steer" ? { steer: true } : {};
+      void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { ...flags, clientMessageId })).then((ok) => {
         if (ok !== false) return;
-        restoreDraft(effectivePrompt, sentAttachments);
+        restoreDraft(originThreadId, effectivePrompt, sentAttachments, clientMessageId);
       });
       return;
     }
@@ -1318,13 +1437,15 @@ export const Composer = React.memo(function Composer({
     setMentionQuery(null);
     const sentAttachments = attachments;
     setText("");
-    saveDraft(thread.id, "");
+    saveDraft(originThreadId, "");
+    saveDraftAttachments(originThreadId, []);
+    saveDraftRetrySendId(originThreadId, null);
     setAttachments([]);
     setPending([]);
     setUploadNotice("");
     if (textareaRef.current) textareaRef.current.style.height = "26px";
-    void Promise.resolve(onSend(effectivePrompt, sendTarget, paths)).then((ok) => {
-      if (ok === false) restoreDraft(effectivePrompt, sentAttachments);
+    void Promise.resolve(onSend(effectivePrompt, sendTarget, paths, { clientMessageId })).then((ok) => {
+      if (ok === false) restoreDraft(originThreadId, effectivePrompt, sentAttachments, clientMessageId);
     });
   };
 
@@ -1417,8 +1538,13 @@ export const Composer = React.memo(function Composer({
       })
     ) {
       e.preventDefault();
+      retrySendIdRef.current = null;
       setPreviewIndex(null);
-      setAttachments((prev) => prev.slice(0, -1));
+      setAttachments((prev) => {
+        const next = prev.slice(0, -1);
+        saveDraftAttachments(currentThreadIdRef.current, next);
+        return next;
+      });
       return;
     }
 
@@ -1493,6 +1619,7 @@ export const Composer = React.memo(function Composer({
   };
 
   const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    retrySendIdRef.current = null;
     const el = e.target;
     const rawVal = el.value;
     const caret = el.selectionStart ?? rawVal.length;
@@ -1538,7 +1665,7 @@ export const Composer = React.memo(function Composer({
     const firstModel =
       info?.defaultModel ??
       info?.models[0]?.id ??
-      (provider === "claude" ? "sonnet" : provider === "codex" ? CODEX_FALLBACK_MODEL : "gemini-4-neon-high");
+      (provider === "claude" ? "sonnet" : provider === "codex" ? CODEX_FALLBACK_MODEL : AGY_FALLBACK_MODEL);
     onUpdateThread({ verifier_provider: provider, verifier_model: firstModel });
   };
 
@@ -1556,6 +1683,9 @@ export const Composer = React.memo(function Composer({
       : "";
     return t(`자동 검증 (${vName}${eff})`, `Verify (${vName}${eff})`);
   })();
+  // Phones: the shield (accent when on) already says "verify", so the label names only who verifies
+  const verifyTriggerShort =
+    thread.mode === "single" ? t("단독", "Single") : !thread.auto_verify ? t("수동", "Manual") : vName;
 
   return (
     <div className="composer-wrap" ref={wrapRef}>
@@ -1613,30 +1743,6 @@ export const Composer = React.memo(function Composer({
           </div>
         )
       )}
-
-      {/* Live compacting strip right above the input so it stays visible even when scrolled up */}
-      {thread.compacting && (() => {
-        const startMs = Date.parse(thread.compacting.startedAt) || Date.now();
-        const reasonLabel =
-          thread.compacting.reason === "auto_idle"
-            ? t("유휴 자동 압축 중", "Idle auto-compacting")
-            : thread.compacting.reason === "auto_threshold"
-              ? t("문맥 기준 자동 압축 중", "Threshold auto-compacting")
-              : thread.compacting.reason === "auto_cli"
-                ? t("자동 문맥 압축 중", "Auto-compacting")
-                : t("문맥 압축 중", "Compacting context");
-        return (
-          <div className="compact-composer-strip" role="status" aria-live="polite">
-            <span className="dot compacting" />
-            <Minimize2 size={12} className="compact-spin-icon" />
-            <span className="compact-composer-title">{reasonLabel}</span>
-            <span className="compact-composer-hint">
-              {t("지금 입력하면 압축 완료 후 자동 전송", "Messages sent now will queue until done")}
-            </span>
-            <BandElapsed startedAt={startMs} />
-          </div>
-        );
-      })()}
 
       {/* Server-side queue: sent in order when the running turn ends */}
       {queuedItems.length > 0 && (
@@ -1727,7 +1833,7 @@ export const Composer = React.memo(function Composer({
             return t(`${head} (승인 대기 중, 클릭해 이동)`, `${head} (approval needed, click to open)`);
           }
           if (item.status === "compacting") {
-            return t(`${head} (${item.detail || "자동 압축 중"}, 클릭해 이동)`, `${head} (${item.detail || "auto-compacting"}, click to open)`);
+            return t(`${head} (압축 중, 클릭해 이동)`, `${head} (compacting, click to open)`);
           }
           return item.detail
             ? t(`${head} (${item.detail}, 클릭해 이동)`, `${head} (${item.detail}, click to open)`)
@@ -1820,7 +1926,7 @@ export const Composer = React.memo(function Composer({
                             {item.status === "waiting"
                               ? t("승인 대기 중", "Waiting for approval")
                               : item.status === "compacting"
-                                ? item.detail || t("자동 압축 중", "Auto-compacting")
+                                ? t("압축 중", "Compacting")
                                 : item.detail || t("응답 생성 중", "Running")}
                           </span>
                         </span>
@@ -1897,7 +2003,7 @@ export const Composer = React.memo(function Composer({
                             {item.status === "waiting" ? (
                               <span className="band-wait-tag">{t("승인", "Approve")}</span>
                             ) : item.status === "compacting" ? (
-                              <span className="band-compact-tag">{t("자동 압축", "Compacting")}</span>
+                              <span className="band-detail">{t("압축 중", "Compacting")}</span>
                             ) : item.detail ? (
                               <span className="band-detail">{item.detail}</span>
                             ) : null}
@@ -2331,7 +2437,14 @@ export const Composer = React.memo(function Composer({
                 <button
                   type="button"
                   className="attach-remove"
-                  onClick={() => setAttachments((prev) => prev.filter((x) => x.filename !== att.filename))}
+                  onClick={() => {
+                    retrySendIdRef.current = null;
+                    setAttachments((prev) => {
+                      const next = prev.filter((x) => x.filename !== att.filename);
+                      saveDraftAttachments(currentThreadIdRef.current, next);
+                      return next;
+                    });
+                  }}
                   title={t("첨부 제거", "Remove attachment")}
                 >
                   <X size={11} />
@@ -2356,6 +2469,15 @@ export const Composer = React.memo(function Composer({
                   <span className="attach-spinner">
                     <Loader2 size={item.previewUrl ? 20 : 13} className="spin" />
                   </span>
+                  <button
+                    type="button"
+                    className="attach-remove"
+                    onClick={() => removePending(item)}
+                    title={t("업로드 취소", "Cancel upload")}
+                    aria-label={t("업로드 취소", "Cancel upload")}
+                  >
+                    <X size={11} />
+                  </button>
                 </div>
               ) : (
                 <div key={item.id} className="attach-item attach-failed" title={item.name}>
@@ -2397,8 +2519,8 @@ export const Composer = React.memo(function Composer({
           placeholder={
             thread.compacting
               ? t(
-                  "자동 압축 중입니다. 지금 보내면 압축 완료 후 자동 전송됩니다...",
-                  "Compacting context. Messages sent now will run right after..."
+                  "압축 중입니다. 지금 보내면 끝난 뒤 전송됩니다",
+                  "Compacting. Messages you send now go out when it finishes"
                 )
               : thread.mode === "pair" && target === "verifier"
                 ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
@@ -2432,7 +2554,7 @@ export const Composer = React.memo(function Composer({
               }}
             >
               <span className={`dot ${thread.primary_provider}`} />
-              <span>{curMain}</span>
+              <span className="trigger-label">{curMain}</span>
               {curTier && <span className="model-tier">{curTier}</span>}
               {!curTier && displayTier && <span className="model-tier effort-in-trigger">{displayTier}</span>}
               <ChevronDown size={12} style={{ color: "var(--text-muted)" }} />
@@ -2460,7 +2582,8 @@ export const Composer = React.memo(function Composer({
               title={t("자동 검증 및 페어 설정", "Auto-verify and pair settings")}
             >
               <ShieldCheck size={13} />
-              <span>{verifyTriggerLabel}</span>
+              <span className="trigger-label trigger-label-full">{verifyTriggerLabel}</span>
+              <span className="trigger-label trigger-label-short">{verifyTriggerShort}</span>
               <ChevronDown size={11} style={{ opacity: 0.7 }} />
             </button>
 

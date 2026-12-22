@@ -2,6 +2,8 @@ import net from "node:net";
 
 interface Closable {
   close(): unknown;
+  /** close() alone keeps open event streams alive, so a phone would stay connected after remote access is turned off. */
+  closeAllConnections?(): void;
   on(event: "error", listener: (err: Error) => void): unknown;
 }
 
@@ -41,6 +43,7 @@ export class ListenerSlot<S extends Closable> {
     this.forget();
     try {
       server?.close();
+      server?.closeAllConnections?.();
     } catch {
       // already closed
     }

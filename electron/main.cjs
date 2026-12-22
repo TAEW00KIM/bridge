@@ -154,6 +154,13 @@ function resolveNodeBin(shellEnv) {
   return "node";
 }
 
+/** Local time, the same format the server prefixes to its own server.log lines. */
+function logStamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `[${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}]`;
+}
+
 function getLogFilePath() {
   const logDir = path.join(os.homedir(), "Library", "Logs", app.getName());
   fs.mkdirSync(logDir, { recursive: true });
@@ -174,10 +181,37 @@ function checkHealth() {
   });
 }
 
+let appQuitting = false;
+/** Times of recent restarts after a crash, to stop a crash loop. */
+let serverRestarts = [];
+const SERVER_RESTART_WINDOW_MS = 10 * 60_000;
+const SERVER_RESTART_MAX = 3;
+
+/** The server went down while the app is open: start it again instead of leaving a dead window. */
+async function restartCrashedServer() {
+  const now = Date.now();
+  serverRestarts = serverRestarts.filter((t) => now - t < SERVER_RESTART_WINDOW_MS);
+  if (serverRestarts.length >= SERVER_RESTART_MAX) {
+    dialog.showErrorBox(
+      "Bridge 서버가 반복해서 종료됩니다",
+      `10분 안에 ${SERVER_RESTART_MAX}번 다시 시작했지만 계속 종료됩니다. 앱을 다시 열어 주세요.\n로그: ${getLogFilePath()}`
+    );
+    return;
+  }
+  serverRestarts.push(now);
+  await new Promise((r) => setTimeout(r, 1000));
+  if (appQuitting) return;
+  try {
+    await ensureServer();
+  } catch (err) {
+    if (!appQuitting) dialog.showErrorBox("Bridge 서버 재시작 실패", err instanceof Error ? err.message : String(err));
+  }
+}
+
 async function ensureServer() {
   const logPath = getLogFilePath();
   if (await checkHealth()) {
-    fs.appendFileSync(logPath, `[bridge-desktop] reusing running server at ${SERVER_URL}\n`);
+    fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] reusing running server at ${SERVER_URL}\n`);
     return;
   }
   const rootDir = APP_CONFIG.appRoot;
@@ -200,10 +234,11 @@ async function ensureServer() {
 
   fs.appendFileSync(
     logPath,
-    `[bridge-desktop] ${new Date().toISOString()} spawning server (${nodeBin} ${spawnArgs[0]}${useEmbeddedNode ? " [embedded-node]" : ""})\n`
+    `${logStamp()} [bridge-desktop] spawning server (${nodeBin} ${spawnArgs[0]}${useEmbeddedNode ? " [embedded-node]" : ""})\n`
   );
   const logFd = fs.openSync(logPath, "a");
   let exitedEarly = false;
+  let ready = false;
   serverChild = spawn(nodeBin, spawnArgs, {
     cwd: rootDir,
     env: childEnv,
@@ -214,21 +249,28 @@ async function ensureServer() {
   serverChild.on("error", (err) => {
     exitedEarly = true;
     serverChild = null;
-    fs.appendFileSync(logPath, `[bridge-desktop] server spawn error: ${err?.message || err}\n`);
+    fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] server spawn error: ${err?.message || err}\n`);
   });
 
   serverChild.on("exit", (code) => {
     exitedEarly = true;
     serverChild = null;
-    fs.appendFileSync(logPath, `[bridge-desktop] server exited (code=${code})\n`);
+    fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] server exited (code=${code})\n`);
+    if (ready && !appQuitting) void restartCrashedServer();
   });
 
   for (let i = 0; i < 240; i++) {
-    if (await checkHealth()) return;
+    if (await checkHealth()) {
+      ready = true;
+      return;
+    }
     if (exitedEarly) break;
     await new Promise((r) => setTimeout(r, 250));
   }
-  if (await checkHealth()) return;
+  if (await checkHealth()) {
+    ready = true;
+    return;
+  }
   const timedOutWaiting = !exitedEarly;
   if (serverChild && !serverChild.killed) {
     serverChild.kill("SIGTERM");
@@ -278,22 +320,23 @@ function runSelfUpdate() {
     cancelId: 1,
     title: "Bridge 업데이트",
     message: "최신 코드로 Bridge.app을 다시 빌드하고 설치할까요?",
-    detail: `대상 경로: ${rootDir}\n기존 대화 기록(.data)은 그대로 유지됩니다.`,
+    detail: `대상 경로: ${rootDir}\n빌드가 끝나고 실행 중인 세션이 모두 끝나면 한 번 재시작합니다. 그때까지는 계속 쓸 수 있습니다.\n진행 기록: ${path.join(rootDir, ".data/bridge-update.log")}`,
   });
   if (choice !== 0) return;
 
   const shellEnv = loadLoginShellEnv(APP_CONFIG.nodeBin);
   const nodeBin = resolveNodeBin(shellEnv);
   const logFd = fs.openSync(getLogFilePath(), "a");
-  const child = spawn(nodeBin, [installer, "--relaunch"], {
+  // --bg builds first and waits until no session is running, then quits and reopens Bridge itself
+  const child = spawn(nodeBin, [installer, "--bg"], {
     cwd: rootDir,
     env: shellEnv,
     detached: true,
     stdio: ["ignore", logFd, logFd],
   });
   fs.closeSync(logFd);
+  child.on("error", (err) => dialog.showErrorBox("업데이트를 시작하지 못했습니다", String(err?.message || err)));
   child.unref();
-  app.quit();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -377,7 +420,7 @@ function setUpdateState(patch) {
 
 function logUpdate(line) {
   try {
-    fs.appendFileSync(getLogFilePath(), `[bridge-update] ${new Date().toISOString()} ${line}\n`);
+    fs.appendFileSync(getLogFilePath(), `${logStamp()} [bridge-update] ${line}\n`);
   } catch {
     // ignore
   }
@@ -407,7 +450,8 @@ function fetchHealthJson() {
 
 function activeWorkCount(health) {
   if (!health) return 0;
-  return Number(health.activeRuns || 0) + Number(health.activeBackgroundTasks || 0);
+  const compacting = Array.isArray(health.compactingThreadIds) ? health.compactingThreadIds.length : 0;
+  return Number(health.activeRuns || 0) + Number(health.activeBackgroundTasks || 0) + compacting;
 }
 
 function updateUnsupportedReason() {
@@ -1095,6 +1139,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  appQuitting = true;
   saveWindowState(mainWindow);
   if (serverChild && !serverChild.killed) {
     serverChild.kill("SIGTERM");

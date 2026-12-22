@@ -1,6 +1,6 @@
 import { serve } from "@hono/node-server";
 import https from "node:https";
-import { ensureTailscaleCert, httpsPortFor, lastCertError, readTlsMaterial } from "./tls.js";
+import { certNeedsRenewal, ensureTailscaleCert, httpsPortFor, lastCertError, readTlsMaterial } from "./tls.js";
 import { addSubscription, initWebPush, isValidSubscription, listSubscriptions, removeSubscription, vapidPublicKey } from "./webpush.js";
 import { deliverPush, emitLocalNotification, setLocalNotificationSink } from "./notify.js";
 import { getSettings, initSettings, onSettingsChange, PERM_MODES, publicSettings, updateSettings } from "./settings.js";
@@ -30,13 +30,15 @@ import {
 import {
   createThreadWorktree,
   getGitSnapshot,
+  getWorktreeLoss,
   listProjectFiles,
   mergeThreadWorktree,
   previewWorktreeMerge,
   removeThreadWorktree,
 } from "./git.js";
 import { Orchestrator } from "./orchestrator.js";
-import { detectInstalledProvidersSync, getProvidersCatalog } from "./providers.js";
+import { followNewModels } from "./model-follow.js";
+import { detectInstalledProvidersSync, getProvidersCatalog, setCatalogListener } from "./providers.js";
 import {
   getClaudeBackgroundTaskSummary,
   getClaudeWorkerGenerationSummary,
@@ -89,7 +91,7 @@ import {
   verifyTailscalePeer,
   type TailscaleHostInfo,
 } from "./tailscale.js";
-import { MessageQueue } from "./message-queue.js";
+import { MessageQueue, type QueuedMessage } from "./message-queue.js";
 import { buildParentReportPrompt, summarizeReportText } from "./parent-report.js";
 import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
@@ -283,15 +285,47 @@ async function convertImageToJpegWithSips(inputPath: string, outputPath: string)
 
 const UPLOAD_MAX_EDGE = 2048;
 const PNG_PHOTO_MIN_BYTES = 2 * 1024 * 1024;
+/**
+ * A PNG photo is dense: a 5712x4284 camera shot stored as PNG is 2.67 bytes per pixel. Screenshots compress far better
+ * (400 macOS and iPhone screenshots on the dev Mac: median 0.15, max 0.91), so they keep their full resolution and text.
+ */
+const PNG_PHOTO_MIN_BYTES_PER_PIXEL = 1.5;
+
+/** Whether a PNG of this size is a photo worth scaling down, not a screenshot whose text must stay sharp. */
+export function isPhotoLikePng(bytes: number, width: number, height: number): boolean {
+  if (!(width > 0) || !(height > 0)) return false;
+  if (bytes <= PNG_PHOTO_MIN_BYTES || Math.max(width, height) <= UPLOAD_MAX_EDGE) return false;
+  return bytes / (width * height) >= PNG_PHOTO_MIN_BYTES_PER_PIXEL;
+}
 
 /**
- * Phone photos are scaled to a 2048 px long edge. JPEG always; PNG only when it is large (a photo saved as PNG, not a
- * screenshot). Images already within the limit stay untouched, and any sips failure keeps the original file.
+ * Upload payload: plain base64 or a base64 data URL with any (or no) media type, e.g. `data:;base64,` from some
+ * pickers or `data:image/png;name=a.png;base64,`. Anything else (a non-base64 data URL, stray characters) is null,
+ * so a broken file is refused instead of being stored as garbage.
+ */
+export function decodeUploadData(raw: string): Buffer | null {
+  let payload = raw;
+  if (/^data:/i.test(raw)) {
+    const comma = raw.indexOf(",");
+    if (comma < 0) return null;
+    const params = raw.slice(5, comma).split(";").map((x) => x.trim().toLowerCase());
+    if (!params.includes("base64")) return null;
+    payload = raw.slice(comma + 1);
+  }
+  payload = payload.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(payload)) return null;
+  const buf = Buffer.from(payload, "base64");
+  return buf.length > 0 ? buf : null;
+}
+
+/**
+ * Phone photos are scaled to a 2048 px long edge. JPEG always; PNG only when it is dense like a photo (see
+ * isPhotoLikePng), never a screenshot. Images already within the limit stay untouched, and any sips failure keeps the original file.
  */
 async function downscaleUploadedImage(filePath: string, ext: string, bytes: number): Promise<number> {
   const isJpeg = ext === ".jpg" || ext === ".jpeg";
-  const isLargePng = ext === ".png" && bytes > PNG_PHOTO_MIN_BYTES;
-  if (!isJpeg && !isLargePng) return bytes;
+  const isPng = ext === ".png" && bytes > PNG_PHOTO_MIN_BYTES;
+  if (!isJpeg && !isPng) return bytes;
   const tmpOut = path.join(path.dirname(filePath), `${crypto.randomUUID()}-resized${ext}`);
   try {
     const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
@@ -300,6 +334,7 @@ async function downscaleUploadedImage(filePath: string, ext: string, bytes: numb
     const w = Number(stdout.match(/pixelWidth:\s*(\d+)/)?.[1] || 0);
     const h = Number(stdout.match(/pixelHeight:\s*(\d+)/)?.[1] || 0);
     if (Math.max(w, h) <= UPLOAD_MAX_EDGE) return bytes;
+    if (isPng && !isPhotoLikePng(bytes, w, h)) return bytes;
     const args = ["-Z", String(UPLOAD_MAX_EDGE)];
     if (isJpeg) args.push("-s", "formatOptions", "85");
     await execFileAsync("/usr/bin/sips", [...args, filePath, "--out", tmpOut], { timeout: 25_000 });
@@ -312,6 +347,22 @@ async function downscaleUploadedImage(filePath: string, ext: string, bytes: numb
   } finally {
     fs.rmSync(tmpOut, { force: true });
   }
+}
+
+/** Socket address of the client (no proxy in front of Bridge, so headers are never trusted for this). */
+function clientIp(c: { env?: unknown }): string | undefined {
+  return (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
+}
+
+// A refused phone retries (event stream, health probe), so one line per address and reason per minute is enough
+const remoteDenyLoggedAt = new Map<string, number>();
+function logRemoteDenied(ip: string, reason: string, method: string, reqPath: string) {
+  const key = `${ip}|${reason}`;
+  const now = Date.now();
+  if (now - (remoteDenyLoggedAt.get(key) ?? 0) < 60_000) return;
+  remoteDenyLoggedAt.set(key, now);
+  if (remoteDenyLoggedAt.size > 200) remoteDenyLoggedAt.clear();
+  console.warn(`[remote] 403 ${reason}: ${ip} ${method} ${reqPath}`);
 }
 
 function buildAllowedHosts(remoteInfo?: TailscaleHostInfo | null): Set<string> {
@@ -409,6 +460,16 @@ export function createApp(
   initWebPush(db);
   db.ensureDefaultProject(resolveDefaultWorkspaceCwd());
   const orchestrator = new Orchestrator(db);
+  setCatalogListener((provider, models) => {
+    const moves = followNewModels(db, provider, models, {
+      enabled: getSettings().models.followNewModels,
+      moveDefault: ({ from, to }) => {
+        if (provider !== "claude" && getSettings().models[provider] === from) updateSettings({ models: { [provider]: to } });
+      },
+    });
+    for (const m of moves) console.log(`[bridge-server] new model ${m.from} -> ${m.to}: moved ${m.threads} session(s)`);
+    if (moves.length > 0) orchestrator.emitGlobal({ type: "threads_changed" });
+  });
   setLocalNotificationSink((n) =>
     orchestrator.emitGlobal({
       type: "notify",
@@ -474,22 +535,31 @@ export function createApp(
     return compressMw(c, next);
   });
 
-  const allowedPorts = new Set<number>([listenPort, httpsPortFor(listenPort), 5173]);
+  const allowedPorts = new Set<number>([listenPort, httpsPortFor(listenPort)]);
+  // Vite dev server (npm run dev:server). In normal use another project's page on 5173 must not reach this API.
+  if (process.env.BRIDGE_DEV === "1") allowedPorts.add(5173);
 
   // Tailscale 원격 접속 시 본인 Tailnet 기기(whois)만 허용 (fail-closed)
   app.use("*", async (c, next) => {
-    const incoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming;
-    const remoteIp = incoming?.socket?.remoteAddress;
+    const remoteIp = clientIp(c);
     if (!remoteIp) {
       if (!process.env.NODE_TEST_CONTEXT) {
+        logRemoteDenied("?", "no client address", c.req.method, c.req.path);
         return c.text("클라이언트 주소를 확인할 수 없습니다.", 403);
       }
     } else if (!isLoopbackIp(remoteIp)) {
       if (!remoteInfo?.ownerLogin || !getSettings().advanced.remoteAccess) {
+        logRemoteDenied(remoteIp, remoteInfo?.ownerLogin ? "remote access off" : "tailscale owner unknown", c.req.method, c.req.path);
         return c.text("원격 접속이 비활성화되어 있습니다.", 403);
       }
       const verified = await verifyTailscalePeer(remoteIp, remoteInfo.ownerLogin);
       if (!verified.ok) {
+        logRemoteDenied(
+          remoteIp,
+          verified.loginName ? `not the owner (${verified.loginName}${verified.nodeName ? `, ${verified.nodeName}` : ""})` : "whois failed",
+          c.req.method,
+          c.req.path
+        );
         return c.text("허용되지 않은 Tailscale 기기입니다.", 403);
       }
     }
@@ -499,6 +569,7 @@ export function createApp(
   // DNS rebinding 및 교차 포트/교차 사이트 CSRF 차단
   app.use("/api/*", async (c, next) => {
     if (!isAllowedHost(c.req.header("host"), allowedHosts, allowedPorts)) {
+      logRemoteDenied(clientIp(c) ?? "?", `host ${c.req.header("host") ?? "(none)"} not allowed`, c.req.method, c.req.path);
       return c.json({ error: "허용되지 않은 Host 헤더입니다." }, 403);
     }
     if (c.req.method !== "GET" && c.req.method !== "HEAD") {
@@ -510,7 +581,9 @@ export function createApp(
         return c.json({ error: "허용되지 않은 Origin입니다." }, 403);
       }
       const ct = (c.req.header("content-type") || "").split(";")[0].trim().toLowerCase();
-      if (ct && (ct === "text/plain" || ct === "application/x-www-form-urlencoded" || ct === "multipart/form-data")) {
+      // A browser can send a body with no Content-Type (a Blob) without a preflight, so "missing" is not allowed either.
+      const hasBody = Number(c.req.header("content-length") || 0) > 0 || Boolean(c.req.header("transfer-encoding"));
+      if (ct ? ct !== "application/json" : hasBody) {
         return c.json({ error: "허용되지 않은 Content-Type입니다." }, 415);
       }
     }
@@ -649,6 +722,7 @@ export function createApp(
       onAgyChanged: (from, to) => {
         const r = recycleAgyDaemon();
         console.log(`[bridge-server] agy ${from} -> ${to}: ACP daemon ${r}`);
+        void getProvidersCatalog(true).catch(() => {});
         return r === "recycled"
           ? "ACP 데몬 재기동"
           : r === "deferred"
@@ -756,6 +830,9 @@ export function createApp(
       };
 
       stream.onAbort(cleanup);
+      // Flush SSE headers immediately so mobile browsers transition EventSource to OPEN in 1 RTT
+      await stream.writeSSE({ event: "ping", data: "{}" }).catch(cleanup);
+      if (closed) return;
       unsub = orchestrator.subscribeGlobal((ev) => {
         if (closed) return;
         void stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }).catch(cleanup);
@@ -777,23 +854,30 @@ export function createApp(
   });
 
   app.post("/api/uploads", async (c) => {
-    const body = (await c.req.json()) as { name?: string; dataBase64?: string };
-    if (!body.name || !body.dataBase64) {
-      return c.json({ error: "파일 이름과 데이터가 필요합니다." }, 400);
-    }
-    const rawB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, "");
-    const buf = Buffer.from(rawB64, "base64");
-    const uploadMaxMB = getSettings().advanced.uploadMaxMB;
-    if (buf.length === 0 || buf.length > uploadMaxMB * 1024 * 1024) {
-      return c.json({ error: `파일 크기는 ${uploadMaxMB}MB 이하여야 합니다.` }, 400);
+    // Every refusal goes to server.log with the client address, so a failed phone upload can be traced afterwards
+    const fail = (error: string, detail: string) => {
+      console.warn(`[upload] 400 from ${clientIp(c) ?? "?"}: ${error} (${detail})`);
+      return c.json({ error }, 400);
+    };
+    const body = (await c.req.json().catch(() => null)) as { name?: string; dataBase64?: string } | null;
+    if (!body?.name || !body.dataBase64) {
+      return fail("파일 이름과 데이터가 필요합니다.", body ? "missing name or data" : "unreadable body");
     }
     const rawExt = path.extname(body.name).toLowerCase();
+    const buf = decodeUploadData(body.dataBase64);
+    if (!buf) {
+      return fail("파일 데이터를 읽지 못했습니다. 다시 첨부해 주세요.", `bad data, ext=${rawExt || "none"}, head=${body.dataBase64.slice(0, 32)}`);
+    }
+    const uploadMaxMB = getSettings().advanced.uploadMaxMB;
+    if (buf.length > uploadMaxMB * 1024 * 1024) {
+      return fail(`파일 크기는 ${uploadMaxMB}MB 이하여야 합니다.`, `${buf.length} bytes, ext=${rawExt || "none"}`);
+    }
     const sniffedExt = sniffImageExt(buf, body.dataBase64);
     const ext = sniffedExt && (!rawExt || CONVERT_TO_JPEG_EXTS.has(sniffedExt))
       ? sniffedExt
       : rawExt || sniffedExt || ".png";
     if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
-      return c.json({ error: `허용되지 않은 파일 형식입니다: ${ext}` }, 400);
+      return fail(`허용되지 않은 파일 형식입니다: ${ext}`, `${buf.length} bytes`);
     }
 
     if (CONVERT_TO_JPEG_EXTS.has(ext)) {
@@ -813,9 +897,9 @@ export function createApp(
           isImage: true,
         });
       } catch (err) {
-        return c.json(
-          { error: `이미지 변환(${ext} -> .jpg)에 실패했습니다: ${err instanceof Error ? err.message : String(err)}` },
-          400
+        return fail(
+          `이미지 변환(${ext} -> .jpg)에 실패했습니다: ${err instanceof Error ? err.message : String(err)}`,
+          `${buf.length} bytes`
         );
       } finally {
         try {
@@ -1243,7 +1327,9 @@ export function createApp(
   const SUBAGENT_TOOLS = new Set(["invoke_subagent", "Agent", "Task"]);
 
   function stripToolDetails(rawJson: string): string {
-    if (!rawJson || rawJson === "[]" || !rawJson.includes('"detail"')) return rawJson;
+    if (!rawJson || rawJson === "[]" || (!rawJson.includes('"detail"') && !rawJson.includes('"signature"'))) {
+      return rawJson;
+    }
     try {
       const arr = JSON.parse(rawJson) as Array<Record<string, unknown>>;
       if (!Array.isArray(arr)) return rawJson;
@@ -1264,7 +1350,16 @@ export function createApp(
     const thread = db.getThread(id);
     if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     const project = db.getProject(thread.project_id);
-    const turns = db.listTurns(id).map((t) => {
+    const rawLimit = Number(c.req.query("turnLimit"));
+    const hasLimit = Number.isInteger(rawLimit) && rawLimit > 0;
+    const boundedLimit = hasLimit ? Math.min(rawLimit, 5000) : 0;
+    const turnPage = hasLimit
+      ? db.listRecentTurns(id, boundedLimit)
+      : (() => {
+          const all = db.listTurns(id);
+          return { turns: all, totalTurns: all.length, hasMore: false };
+        })();
+    const turns = turnPage.turns.map((t) => {
       const base = t.status === "running" ? { ...t, ...(orchestrator.getLiveTurnOverlay(t.id) ?? {}) } : t;
       return {
         ...base,
@@ -1283,6 +1378,8 @@ export function createApp(
       },
       project,
       turns,
+      totalTurns: turnPage.totalTurns,
+      hasMoreTurns: turnPage.hasMore,
       handoffs,
       links: db.listSessionLinks(id),
       pendingPermissions: orchestrator.getPendingPermissions(id),
@@ -1760,21 +1857,87 @@ export function createApp(
   app.delete("/api/threads/:id", async (c) => {
     const id = c.req.param("id");
     const thread = db.getThread(id);
-    await orchestrator.abortAndWait(id);
-    orchestrator.cleanupThread(id);
-    lastRewindByThread.delete(id);
-    if (thread?.worktree_path) {
-      const project = db.getProject(thread.project_id);
-      if (project) await removeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch);
+    const project = thread?.worktree_path ? db.getProject(thread.project_id) : undefined;
+    if (thread?.worktree_path && project && c.req.query("force") !== "1") {
+      const loss = await getWorktreeLoss(project.cwd, thread.worktree_path, thread.worktree_branch);
+      if (loss.changedFiles > 0 || loss.unmergedCommits > 0) {
+        return c.json(
+          {
+            error: `워크트리에 커밋하지 않은 파일 ${loss.changedFiles}개, 병합하지 않은 커밋 ${loss.unmergedCommits}개가 있습니다.`,
+            code: "worktree_dirty",
+            ...loss,
+          },
+          409
+        );
+      }
     }
-    db.deleteThread(id);
+    // Queued messages must not start a turn while the run or the compaction below is winding down.
+    deletingThreads.add(id);
+    try {
+      await orchestrator.abortAndWait(id, 15_000);
+      const compaction = compactPromises.get(id);
+      if (compaction) {
+        compactAborts.get(id)?.abort();
+        await Promise.race([compaction, new Promise((r) => setTimeout(r, 15_000))]);
+      }
+      orchestrator.cleanupThread(id);
+      lastRewindByThread.delete(id);
+      if (thread?.worktree_path && project) {
+        await removeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch);
+      }
+      db.deleteThread(id);
+    } finally {
+      deletingThreads.delete(id);
+    }
     orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
     return c.json({ ok: true });
   });
 
+  const deletingThreads = new Set<string>();
+
+  /** Sends now. If the message is refused before it becomes a turn, it goes to the front of the queue, never lost. */
+  const sendOrRequeue = (msg: QueuedMessage, opts: { steer: boolean; interrupt: boolean; maxRounds?: number }) => {
+    let accepted = false;
+    void orchestrator
+      .sendUserMessage(msg.threadId, msg.prompt, {
+        target: msg.target,
+        autoVerify: msg.autoVerify ?? undefined,
+        maxRounds: opts.maxRounds,
+        attachments: msg.attachments,
+        steer: opts.steer,
+        interrupt: opts.interrupt,
+        sourceThreadId: msg.sourceThreadId,
+        onAccepted: () => {
+          accepted = true;
+        },
+      })
+      .catch((err) => {
+        console.error("[orchestrator] sendUserMessage error:", err);
+        if (accepted || deletingThreads.has(msg.threadId) || !db.getThread(msg.threadId)) return;
+        messageQueue.restoreFront(msg);
+        messageQueue.clearHold(msg.threadId);
+        messageQueue.drain(msg.threadId);
+      });
+  };
+
+  // A phone on a slow link can time out after the server already took its message; the retry carries the same
+  // clientMessageId, gets the first answer back, and the message is not sent twice.
+  const recentSends = new Map<string, { at: number; status: 202; body: Record<string, unknown> }>();
+  const SEND_DEDUPE_MS = 15 * 60_000;
+  const rememberSend = (key: string | null, body: Record<string, unknown>) => {
+    if (!key) return;
+    const now = Date.now();
+    for (const [k, v] of recentSends) {
+      if (now - v.at > SEND_DEDUPE_MS) recentSends.delete(k);
+    }
+    recentSends.set(key, { at: now, status: 202, body });
+  };
+
   app.post("/api/threads/:id/messages", async (c) => {
     const id = c.req.param("id");
     const body = (await c.req.json()) as {
+      /** Random id the client keeps for one draft across retries. */
+      clientMessageId?: string;
       prompt?: string;
       target?: "primary" | "verifier";
       autoVerify?: boolean;
@@ -1788,6 +1951,15 @@ export function createApp(
     const prompt = body.prompt?.trim();
     if (!prompt) return c.json({ error: "메시지가 비어 있습니다." }, 400);
     if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const dedupeKey =
+      typeof body.clientMessageId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(body.clientMessageId)
+        ? `${id}:${body.clientMessageId}`
+        : null;
+    const earlier = dedupeKey ? recentSends.get(dedupeKey) : undefined;
+    if (earlier && Date.now() - earlier.at <= SEND_DEDUPE_MS) {
+      console.log(`[messages] duplicate send ignored for thread ${id} (${body.clientMessageId})`);
+      return c.json({ ...earlier.body, duplicate: true }, earlier.status);
+    }
     const targetRole = body.target ?? "primary";
     const attachments = Array.isArray(body.attachments)
       ? body.attachments.filter((x): x is string => typeof x === "string")
@@ -1813,38 +1985,37 @@ export function createApp(
         source: sourceThreadId ? "session" : "user",
         sourceThreadId,
       });
-      return c.json(
-        {
-          accepted: true,
-          queued: !queued.dispatched,
-          position: queued.dispatched ? 0 : queued.position,
-          queueId: queued.message.id,
-          steered: false,
-          interrupted: false,
-          afterCompact: compacting,
-        },
-        202
-      );
+      const queuedReply = {
+        accepted: true,
+        queued: !queued.dispatched,
+        position: queued.dispatched ? 0 : queued.position,
+        queueId: queued.message.id,
+        steered: false,
+        interrupted: false,
+        afterCompact: compacting,
+      };
+      rememberSend(dedupeKey, queuedReply);
+      return c.json(queuedReply, 202);
     }
 
-    void orchestrator
-      .sendUserMessage(id, prompt, {
+    const reply = { accepted: true, queued: false, steered: wasRunning && canSteer, interrupted: willInterrupt, afterCompact: false };
+    rememberSend(dedupeKey, reply);
+    sendOrRequeue(
+      {
+        id: crypto.randomUUID(),
+        threadId: id,
+        prompt,
         target: targetRole,
-        autoVerify: body.autoVerify,
-        maxRounds: body.maxRounds,
-        attachments,
-        steer: canSteer,
-        interrupt: willInterrupt,
+        attachments: attachments ?? [],
+        autoVerify: typeof body.autoVerify === "boolean" ? body.autoVerify : null,
+        source: sourceThreadId ? "session" : "user",
         sourceThreadId,
-      })
-      .catch((err) => {
-        console.error("[orchestrator] sendUserMessage error:", err);
-      });
-
-    return c.json(
-      { accepted: true, queued: false, steered: wasRunning && canSteer, interrupted: willInterrupt, afterCompact: false },
-      202
+        createdAt: new Date().toISOString(),
+      },
+      { steer: canSteer, interrupt: willInterrupt, maxRounds: body.maxRounds }
     );
+
+    return c.json(reply, 202);
   });
 
   app.get("/api/threads/:id/queue", (c) => {
@@ -1873,25 +2044,7 @@ export function createApp(
     const canSteer = running && body.mode !== "interrupt" && orchestrator.canSteer(id, msg.target);
     messageQueue.clearHold(id);
     messageQueue.notifyDelivered(msg);
-    const turnsBefore = db.listTurns(id).length;
-    void orchestrator
-      .sendUserMessage(id, msg.prompt, {
-        target: msg.target,
-        autoVerify: msg.autoVerify ?? undefined,
-        attachments: msg.attachments,
-        steer: canSteer,
-        interrupt: running && !canSteer,
-        sourceThreadId: msg.sourceThreadId,
-      })
-      .catch((err) => {
-        console.error("[orchestrator] queued send-now error:", err);
-        // Rejected before the message became a turn (e.g. the interrupted run did not stop in time): keep it queued.
-        const delivered = db
-          .listTurns(id)
-          .slice(turnsBefore)
-          .some((t) => t.role === "user" && t.prompt === msg.prompt);
-        if (!delivered && db.getThread(id)) messageQueue.restoreFront(msg);
-      });
+    sendOrRequeue(msg, { steer: canSteer, interrupt: running && !canSteer });
     return c.json({ ok: true, steered: canSteer, interrupted: running && !canSteer }, 202);
   });
 
@@ -1904,6 +2057,7 @@ export function createApp(
     if (orchestrator.isRunning(id)) {
       await orchestrator.abortAndWait(id);
     }
+    if (orchestrator.isRunning(id)) return c.json({ error: "실행 중인 작업이 아직 멈추지 않았습니다. 잠시 후 다시 시도해 주세요." }, 409);
     const rewound = db.rewindThreadToTurn(id, turnId);
     if (!rewound) {
       return c.json({ error: "되돌릴 수 있는 사용자 메시지를 찾지 못했습니다." }, 404);
@@ -1943,6 +2097,7 @@ export function createApp(
     if (orchestrator.isRunning(id)) {
       await orchestrator.abortAndWait(id);
     }
+    if (orchestrator.isRunning(id)) return c.json({ error: "실행 중인 작업이 아직 멈추지 않았습니다. 잠시 후 다시 시도해 주세요." }, 409);
     const restored = db.restoreRewindSnapshot(id, snap);
     if (!restored) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     lastRewindByThread.delete(id);
@@ -1974,6 +2129,7 @@ export function createApp(
     if (orchestrator.isRunning(id)) {
       return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
     }
+    if (compactingThreads.has(id)) return c.json({ error: "압축이 끝난 뒤 다시 시도해 주세요." }, 409);
     void orchestrator.handoffTurn(id, body.fromTurnId, body.target, body.note).catch((err) => {
       console.error("[orchestrator] handoff error:", err);
     });
@@ -1992,6 +2148,7 @@ export function createApp(
     if (orchestrator.isRunning(id)) {
       return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
     }
+    if (compactingThreads.has(id)) return c.json({ error: "압축이 끝난 뒤 다시 시도해 주세요." }, 409);
     void orchestrator.retryTurn(id, body.turnId).catch((err) => {
       console.error("[orchestrator] retry error:", err);
     });
@@ -2104,8 +2261,13 @@ export function createApp(
             startedAt: new Date().toISOString(),
           };
     compactingThreads.set(id, compactInfo);
-    orchestrator.emitCompactState(id, compactInfo);
+    const compactAbort = new AbortController();
+    compactAborts.set(id, compactAbort);
+    // From here on the finally below must run, or the session stays marked as compacting
     try {
+      const signal = AbortSignal.any([AbortSignal.timeout(COMPACT_TIMEOUT_MS), compactAbort.signal]);
+      const deletedMeanwhile = { ok: false, status: 404, error: "압축하는 사이 세션이 삭제되었습니다." } as const;
+      orchestrator.emitCompactState(id, compactInfo);
       const runCwd = await orchestrator.prepareRunCwd(id);
       const formatTokLabel = (n: number) =>
         n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
@@ -2124,8 +2286,9 @@ export function createApp(
           sessionId: sid,
           allowTests: Boolean(thread.allow_tests),
           readOnly: role === "verifier",
-          signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
+          signal,
         });
+        if (!db.getThread(id)) return deletedMeanwhile;
         if (res.isError || res.aborted || isAgyInvalidArgumentError(res.response || "")) {
           return {
             ok: false,
@@ -2137,6 +2300,7 @@ export function createApp(
           const updated = db.updateThread(id, role === "verifier" ? { verifier_sid: res.sessionId } : { primary_sid: res.sessionId });
           if (updated) orchestrator.emitThreadUpdated(updated);
         }
+        if (role === "primary") orchestrator.markCompacted(id);
         const msg = opts?.autoIdle
           ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰)`
           : opts?.autoThreshold
@@ -2182,8 +2346,9 @@ export function createApp(
           claudePermMode: thread.claude_perm_mode,
           extraDirs,
           projectInstructions: (project.instructions || "").trim() || undefined,
-          signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
+          signal,
         });
+        if (!db.getThread(id)) return deletedMeanwhile;
         if (res.isError || res.aborted) {
           return {
             ok: false,
@@ -2191,6 +2356,7 @@ export function createApp(
             error: res.errorMessage || (res.aborted ? "Claude 압축이 중단되었거나 시간 초과되었습니다." : "Claude 압축 실패"),
           };
         }
+        if (role === "primary") orchestrator.markCompacted(id);
         const rawMsg = res.response?.trim() || `Claude 세션 문맥을 압축했습니다 (${sid.slice(0, 8)}).`;
         const msg = opts?.autoIdle
           ? `유휴 자동 압축 완료 (${opts.autoIdle.idleMinutes}분 유휴, 문맥 ${formatTokLabel(opts.autoIdle.contextTokens)} 토큰, 프롬프트 캐시 만료 전 정리)`
@@ -2217,6 +2383,7 @@ export function createApp(
       };
     } finally {
       compactingThreads.delete(id);
+      compactAborts.delete(id);
       orchestrator.emitCompactState(id, orchestrator.getCompactingInfo(id));
       // Messages queued during the compaction go first; child reports are deferred behind them.
       messageQueue.drain(id);
@@ -2226,8 +2393,14 @@ export function createApp(
   }
 
   const compactPromises = new Map<string, Promise<unknown>>();
+  const compactAborts = new Map<string, AbortController>();
+  /** Never rejects: a throw inside the compaction becomes a failed result. */
   function startThreadCompact(id: string, opts: Parameters<typeof performThreadCompact>[1]) {
-    const p = performThreadCompact(id, opts);
+    const p = performThreadCompact(id, opts).catch((err: unknown) => {
+      const error = err instanceof Error ? err.message : String(err);
+      console.error(`[bridge-server] compact threw (${id}): ${error}`);
+      return { ok: false, status: 500, error } as const;
+    });
     compactPromises.set(id, p);
     void p.finally(() => {
       if (compactPromises.get(id) === p) compactPromises.delete(id);
@@ -2264,7 +2437,7 @@ export function createApp(
     isBusy: (tid) => orchestrator.isRunning(tid) || compactingThreads.has(tid),
     canReceive: (tid) => {
       const t = db.getThread(tid);
-      return Boolean(t && !t.archived);
+      return Boolean(t && !t.archived && !deletingThreads.has(tid));
     },
     send: (tid, msg) => {
       // sendUserMessage registers the run before its first await, so isRunning is true right after the call.
@@ -2816,7 +2989,7 @@ export function createApp(
         const theme = c.req.query("theme") === "dark" ? "dark" : "light";
         const themeStyle =
           theme === "dark"
-            ? `<style data-bridge-theme>:root{color-scheme:dark;--background:#1f1e1c;--foreground:#eceae4;--card:#292724;--card-foreground:#eceae4;--popover:#292724;--popover-foreground:#eceae4;--muted:#302e2a;--muted-foreground:#a4a096;--secondary:#302e2a;--secondary-foreground:#eceae4;--accent:#36332e;--accent-foreground:#eceae4;--primary:#d97757;--primary-foreground:#ffffff;--border:#3c3934;--input:#3c3934;--ring:#d97757;--code-foreground:#eceae4;--destructive:#e05a47;--error:#e05a47;--warning:#e5a93c;--success:#3fb950;--chart-1:#d97757;--chart-2:#3fb950;--chart-3:#5b8def;--chart-4:#e5a93c;--chart-5:#a78bfa;}</style>`
+            ? `<style data-bridge-theme>:root{color-scheme:dark;--background:#1f1e1c;--foreground:#eceae4;--card:#292724;--card-foreground:#eceae4;--popover:#292724;--popover-foreground:#eceae4;--muted:#302e2a;--muted-foreground:#a4a096;--secondary:#302e2a;--secondary-foreground:#eceae4;--accent:#36332e;--accent-foreground:#eceae4;--primary:#d97757;--primary-foreground:#ffffff;--border:#3c3934;--input:#3c3934;--ring:#d97757;--code-foreground:#eceae4;--destructive:#e05a47;--error:#e05a47;--warning:#e5a93c;--success:#3fb950;--chart-1:#d97757;--chart-2:#3fb950;--chart-3:#5b8def;--chart-4:#e5a93c;--chart-5:#8fb4d9;}</style>`
             : `<style data-bridge-theme>:root{color-scheme:light;--background:#faf9f5;--foreground:#1f1e1c;--card:#ffffff;--card-foreground:#1f1e1c;--popover:#ffffff;--popover-foreground:#1f1e1c;--muted:#f2f0ea;--muted-foreground:#6b6860;--secondary:#f2f0ea;--secondary-foreground:#1f1e1c;--accent:#ece9e0;--accent-foreground:#1f1e1c;--primary:#c86443;--primary-foreground:#ffffff;--border:#e5e2d9;--input:#e5e2d9;--ring:#c86443;--code-foreground:#1f1e1c;--destructive:#c93b2b;--error:#c93b2b;--warning:#b87a14;--success:#1c7f56;--chart-1:#c86443;--chart-2:#1c7f56;--chart-3:#2f7cf6;--chart-4:#b87a14;--chart-5:#7c5ce7;}</style>`;
         const htmlStr = rawBytes.toString("utf8");
         body = /<head[^>]*>/i.test(htmlStr)
@@ -3175,12 +3348,17 @@ export function createApp(
       return { skipped: true, reason: "already_running", threadId: targetThread.id };
     }
     db.updateSchedule(sched.id, { last_run_at: new Date().toISOString(), thread_id: targetThread.id });
+    if (compactingThreads.has(targetThread.id)) {
+      // Sent when the compaction ends
+      messageQueue.enqueue(targetThread.id, { prompt: scheduleMessage(sched, late), autoVerify: false });
+      return { ok: true, threadId: targetThread.id };
+    }
     void orchestrator
       .sendUserMessage(targetThread.id, scheduleMessage(sched, late), {
         target: "primary",
         autoVerify: false,
       })
-      .catch(() => {});
+      .catch((err) => console.error(`[schedule] ${sched.name} failed to start:`, err));
     return { ok: true, threadId: targetThread.id };
   };
 
@@ -3314,6 +3492,10 @@ export function createApp(
     }, 60_000);
     idleCompactTimer.unref?.();
 
+    // New models can appear without a CLI update, and nobody may open the model list for days
+    const catalogTimer = setInterval(() => void getProvidersCatalog(true).catch(() => {}), 6 * 60 * 60_000);
+    catalogTimer.unref?.();
+
     // CLI update tracker: claude -p never self-updates, so run `claude update` and `codex update` periodically and
     // record agy's version. Mode and interval come from settings (BRIDGE_CLI_UPDATE / _HOURS are the first defaults)
     // and are rescheduled when they change.
@@ -3365,12 +3547,15 @@ export function createApp(
         c.header("Cache-Control", "no-cache");
       }
     });
-    app.use("/index.html", async (c, next) => {
-      await next();
-      if (c.res.status === 200) {
-        c.header("Cache-Control", "no-cache");
-      }
-    });
+    // index.html and the service worker must be revalidated, or a phone keeps an old shell after build:web
+    for (const route of ["/index.html", "/sw.js", "/manifest.json"]) {
+      app.use(route, async (c, next) => {
+        await next();
+        if (c.res.status === 200) {
+          c.header("Cache-Control", "no-cache");
+        }
+      });
+    }
     app.use("/*", serveStatic({ root: "./dist" }));
     app.get("*", (c) => {
       c.header("Cache-Control", "no-cache");
@@ -3384,7 +3569,21 @@ export function createApp(
 
 const isMain =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+/** server.log has no time of its own (stdout goes straight to the file), so every console line gets local time. */
+function installLogTimestamps() {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  for (const level of ["log", "info", "warn", "error"] as const) {
+    const original = console[level].bind(console);
+    console[level] = (...args: unknown[]) => original(`[${stamp()}]`, ...args);
+  }
+}
+
 if (isMain) {
+  installLogTimestamps();
   void (async () => {
     const port = Number(process.env.PORT || 4173);
     const host = "127.0.0.1";
@@ -3451,7 +3650,10 @@ if (isMain) {
       if (httpsStarting || !ri?.dnsName || !ri.ip) return;
       httpsStarting = true;
       try {
-        const tls = await ensureTailscaleCert(ri.dnsName);
+        // Use a valid on-disk certificate immediately so wake/restart never stalls HTTPS for up to 120s on `tailscale cert`.
+        const cached = readTlsMaterial(ri.dnsName);
+        const cachedValid = Boolean(cached && cached.validTo.getTime() > Date.now());
+        const tls = cachedValid ? cached : await ensureTailscaleCert(ri.dnsName);
         if (!tls) return;
         // The switch may have been turned off while the certificate was being fetched
         const now = getSettings().advanced;
@@ -3460,7 +3662,15 @@ if (isMain) {
         // A new address or name needs a new listener (and its certificate); the same one only gets a renewed certificate
         if (!httpsSlot.needsOpen(`${ri.ip}|${ri.dnsName}`)) {
           // Renewed certificate: swap it in without dropping connections
-          httpsSlot.server?.setSecureContext({ cert: tls.cert, key: tls.key });
+          if (!cachedValid || !certNeedsRenewal(tls)) {
+            httpsSlot.server?.setSecureContext({ cert: tls.cert, key: tls.key });
+            return;
+          }
+          const renewed = await ensureTailscaleCert(ri.dnsName);
+          if (renewed) {
+            remoteListenerState.certValidTo = renewed.validTo.toISOString();
+            httpsSlot.server?.setSecureContext({ cert: renewed.cert, key: renewed.key });
+          }
           return;
         }
         const srv = serve({
@@ -3479,6 +3689,17 @@ if (isMain) {
           console.warn(`[bridge-server] tailscale https listener skipped: ${err.message}`);
         });
         httpsSlot.adopt(srv, `${ri.ip}|${ri.dnsName}`);
+        // If the on-disk cert is inside the 30-day renewal window, renew asynchronously after opening the socket
+        if (cachedValid && certNeedsRenewal(tls)) {
+          const dnsName = ri.dnsName;
+          void ensureTailscaleCert(dnsName).then((renewed) => {
+            if (!renewed) return;
+            remoteListenerState.certValidTo = renewed.validTo.toISOString();
+            httpsSlot.server?.setSecureContext({ cert: renewed.cert, key: renewed.key });
+          }).catch((err) => {
+            console.warn(`[bridge-server] tailscale cert renewal failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
       } catch (err) {
         console.warn(`[bridge-server] tailscale https failed: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -3558,6 +3779,7 @@ if (isMain) {
     });
 
     const shutdown = () => {
+      orchestrator.persistLiveTurns();
       orchestrator.abortAll();
       terminals.disposeAll();
       killAllTrackedChildren();
@@ -3569,6 +3791,10 @@ if (isMain) {
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
+    // One missed catch must not end every running session: Node exits on an unhandled rejection by default.
+    process.on("unhandledRejection", (reason) => {
+      console.error("[bridge-server] unhandled rejection:", reason);
+    });
     process.on("exit", () => killAllTrackedChildren());
   })();
 }

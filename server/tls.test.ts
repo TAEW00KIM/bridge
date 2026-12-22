@@ -9,7 +9,8 @@ import { serve } from "@hono/node-server";
 import http from "node:http";
 import { createApp } from "./index.js";
 import { ListenerSlot, portAccepts } from "./listener-slot.js";
-import { httpsPortFor, readTlsMaterial, splitPemBundle } from "./tls.js";
+import { certNeedsRenewal, httpsPortFor, readTlsMaterial, splitPemBundle } from "./tls.js";
+import { clearWhoisCacheForTests, seedWhoisFromStatus, verifyTailscalePeer } from "./tailscale.js";
 
 function selfSigned(dir: string, name: string) {
   execFileSync("openssl", [
@@ -98,6 +99,26 @@ describe("phone listener self-healing", () => {
     }
   });
 
+  it("drops an open event stream when remote access is turned off", async () => {
+    const slot = new ListenerSlot<http.Server>();
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": hi\n\n");
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    slot.adopt(srv, "100.64.0.1");
+    const { port } = srv.address() as { port: number };
+    const ended = new Promise<string>((resolve) => {
+      http.get({ host: "127.0.0.1", port }, (res) => {
+        res.once("data", () => slot.needsOpen(null));
+        res.on("error", () => resolve("closed"));
+        res.on("close", () => resolve("closed"));
+      });
+    });
+    const timeout = new Promise<string>((r) => setTimeout(() => r("still open"), 10_000).unref());
+    assert.equal(await Promise.race([ended, timeout]), "closed");
+  });
+
   it("asks for a re-open after the listener errors", async () => {
     const slot = new ListenerSlot<http.Server>();
     const srv = await listen();
@@ -131,5 +152,86 @@ describe("phone listener self-healing", () => {
     assert.equal(await portAccepts("127.0.0.1", port), true);
     await new Promise((r) => srv.close(r));
     assert.equal(await portAccepts("127.0.0.1", port), false);
+  });
+});
+
+describe("remote performance and reliability helpers", () => {
+  it("certNeedsRenewal only renews inside the 30-day window", () => {
+    const now = Date.parse("2026-12-21T00:00:00Z");
+    const far = { cert: "", key: "", certPath: "", keyPath: "", validTo: new Date(now + 60 * 86_400_000) };
+    const near = { cert: "", key: "", certPath: "", keyPath: "", validTo: new Date(now + 10 * 86_400_000) };
+    assert.equal(certNeedsRenewal(far, now), false);
+    assert.equal(certNeedsRenewal(near, now), true);
+  });
+
+  it("seedWhoisFromStatus verifies known tailnet peers immediately without spawning whois", async () => {
+    clearWhoisCacheForTests();
+    const count = seedWhoisFromStatus({
+      User: { "1": { LoginName: "owner@example.com" }, "2": { LoginName: "other@example.com" } },
+      Peer: {
+        a: { TailscaleIPs: ["100.101.248.16"], DNSName: "iphone.tail.ts.net.", UserID: 1 },
+        b: { TailscaleIPs: ["100.101.248.17"], HostName: "guest", UserID: 2 },
+      },
+    });
+    assert.equal(count, 2);
+    const okRes = await verifyTailscalePeer("100.101.248.16", "owner@example.com");
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.loginName, "owner@example.com");
+    const deniedRes = await verifyTailscalePeer("100.101.248.17", "owner@example.com");
+    assert.equal(deniedRes.ok, false);
+    assert.equal(deniedRes.loginName, "other@example.com");
+    clearWhoisCacheForTests();
+  });
+
+  it("GET /api/threads/:id supports turnLimit pagination and strips internal tool signature", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-turns-"));
+    const dbPath = path.join(dir, "bridge.sqlite");
+    const { app, db } = createApp(dbPath);
+    try {
+      const proj = db.createProject({ name: "p", cwd: dir, default_mode: "single", default_provider: "claude" });
+      const thread = db.createThread({ project_id: proj.id, title: "long" });
+      for (let i = 1; i <= 5; i += 1) {
+        const tr = db.createTurn({
+          thread_id: thread.id,
+          role: "primary",
+          provider: "claude",
+          model: "test",
+          prompt: `q-${i}`,
+          response: `a-${i}`,
+          status: "done",
+        });
+        db.updateTurn(tr.id, {
+          tool_events_json: JSON.stringify([
+            { id: `t-${i}`, name: "read_file", summary: "파일 읽기: output.txt", status: "done", signature: "/secret/full/path|L:1-800" },
+          ]),
+        });
+      }
+
+      const pagedRes = await app.request(`/api/threads/${thread.id}?turnLimit=2`);
+      assert.equal(pagedRes.status, 200);
+      const paged = (await pagedRes.json()) as {
+        turns: Array<{ prompt: string; tool_events_json: string }>;
+        totalTurns: number;
+        hasMoreTurns: boolean;
+      };
+      assert.equal(paged.totalTurns, 5);
+      assert.equal(paged.hasMoreTurns, true);
+      assert.deepEqual(paged.turns.map((t) => t.prompt), ["q-4", "q-5"]);
+      assert.equal(paged.turns[0].tool_events_json.includes("signature"), false);
+
+      const fullRes = await app.request(`/api/threads/${thread.id}`);
+      assert.equal(fullRes.status, 200);
+      const full = (await fullRes.json()) as {
+        turns: Array<{ prompt: string }>;
+        totalTurns: number;
+        hasMoreTurns: boolean;
+      };
+      assert.equal(full.totalTurns, 5);
+      assert.equal(full.hasMoreTurns, false);
+      assert.equal(full.turns.length, 5);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

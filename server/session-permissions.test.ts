@@ -218,7 +218,11 @@ rl.on("line", (line) => {
       const startRun = orchestrator.sendUserMessage(worker.id, "slow 긴 작업", { target: "primary" });
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(orchestrator.isRunning(worker.id), true);
-      const sent = await callMcpTool(port, main.id, "bridge_send_to_session", { threadId: worker.id, prompt: "다음 지시" });
+      const sent = await callMcpTool(port, main.id, "bridge_send_to_session", {
+        threadId: worker.id,
+        prompt: "다음 지시",
+        mode: "queue",
+      });
       assert.equal(sent.isError, false, sent.text);
       const sentOut = JSON.parse(sent.text) as { status: string; queued: boolean; position: number };
       assert.deepEqual([sentOut.status, sentOut.queued, sentOut.position], ["queued", true, 1]);
@@ -236,6 +240,48 @@ rl.on("line", (line) => {
       const received = db.listTurns(worker.id).find((t) => t.role === "user" && t.prompt === "다음 지시");
       assert.ok(received, "sent after the turn");
       assert.deepEqual([received!.source_kind, received!.source_thread_id], ["session", main.id]);
+
+      // Default mode is steer: a running turn that can take a steer gets the message now, otherwise it is queued
+      // with a note saying why; interrupt stops the turn and sends at once.
+      for (let i = 0; i < 400 && orchestrator.isRunning(worker.id); i++) await new Promise((r) => setTimeout(r, 25));
+      const steerRun = orchestrator.sendUserMessage(worker.id, "slow 두 번째 긴 작업", { target: "primary" });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(orchestrator.isRunning(worker.id), true);
+      const steerable = orchestrator.canSteer(worker.id, "primary");
+      const steered = await callMcpTool(port, stranger.id, "bridge_send_to_session", { threadId: worker.id, prompt: "끼어들기 지시" });
+      assert.equal(steered.isError, false, steered.text);
+      const steeredOut = JSON.parse(steered.text) as { status: string; queued: boolean; note?: string };
+      if (steerable) {
+        assert.deepEqual([steeredOut.status, steeredOut.queued], ["steered", false]);
+      } else {
+        assert.deepEqual([steeredOut.status, steeredOut.queued], ["queued", true]);
+        assert.match(steeredOut.note ?? "", /끼어들기를 받을 수 없어/);
+      }
+      await steerRun.catch(() => {});
+      for (let i = 0; i < 400 && (orchestrator.isRunning(worker.id) || db.listQueuedMessages(worker.id).length > 0); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const stopRun = orchestrator.sendUserMessage(worker.id, "slow 세 번째 긴 작업", { target: "primary" });
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(orchestrator.isRunning(worker.id), true);
+      const stopped = await callMcpTool(port, stranger.id, "bridge_send_to_session", {
+        threadId: worker.id,
+        prompt: "멈추고 이것부터",
+        mode: "interrupt",
+      });
+      assert.equal(stopped.isError, false, stopped.text);
+      assert.equal((JSON.parse(stopped.text) as { status: string }).status, "interrupted");
+      await stopRun.catch(() => {});
+      // The interrupting message starts its own run after the old one stops; wait for that run, not just a gap.
+      for (let i = 0; i < 400; i++) {
+        const got = db.listTurns(worker.id).some((t) => t.role === "user" && t.prompt === "멈추고 이것부터");
+        if (got && !orchestrator.isRunning(worker.id) && db.listQueuedMessages(worker.id).length === 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(
+        db.listTurns(worker.id).some((t) => t.role === "user" && t.prompt === "멈추고 이것부터"),
+        "the interrupting message runs right away"
+      );
 
       // Spawn into another project while several sessions could be running: the caller becomes the parent.
       orchestrator.abortAll();

@@ -19,6 +19,7 @@ import {
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
 } from "./proc.js";
+import { buildToolSignature } from "../watchdog.js";
 
 function summarizeAcpTool(u: Record<string, unknown>): string {
   const name = typeof u.name === "string" ? u.name : "";
@@ -304,7 +305,36 @@ export function shouldAutoAllowAgyToolCall(
   return true;
 }
 
-function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): boolean {
+const READ_VERBS = new Set([
+  "search", "fetch", "get", "list", "read", "query", "find", "view", "show", "describe", "count", "check",
+  "summarize", "overview", "whoami", "timeline", "status",
+]);
+const WRITE_WORDS = new Set([
+  "add", "apply", "archive", "cancel", "clear", "close", "complete", "create", "delete", "drop", "edit", "forward",
+  "import", "insert", "install", "mark", "merge", "move", "patch", "post", "publish", "push", "put", "remove",
+  "rename", "reply", "reset", "restore", "run", "send", "set", "settle", "spawn", "stop", "trash", "undo", "update",
+  "upload", "write",
+]);
+
+/**
+ * True when an MCP tool name starts with a read verb and holds no write word. Whole words only: a substring test let
+ * "trash_thread" (read) and "set_budget" (get) through. A leading server name ("gmail_search") is skipped.
+ */
+export function isReadOnlyMcpToolName(toolName: string, serverName = ""): boolean {
+  const words = (s: string) =>
+    s
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  const server = new Set(words(serverName));
+  const tokens = words(toolName);
+  while (tokens.length > 1 && server.has(tokens[0])) tokens.shift();
+  if (tokens.length === 0 || !READ_VERBS.has(tokens[0])) return false;
+  return !tokens.some((t) => WRITE_WORDS.has(t));
+}
+
+export function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): boolean {
   if (!toolCall) return false;
   const kind = String(toolCall.kind || "").toLowerCase();
   const name = String(toolCall.name || "").toLowerCase();
@@ -314,8 +344,7 @@ function isReadOnlyToolCall(toolCall: Record<string, unknown> | undefined): bool
   }
   if (name === "call_mcp_tool") {
     const args = (toolCall.args ?? toolCall.rawInput) as Record<string, unknown> | undefined;
-    const tool = String(args?.ToolName || "").toLowerCase();
-    return /search|fetch|get|list|read|query|overview|summarize|whoami|timeline|status/.test(tool);
+    return isReadOnlyMcpToolName(String(args?.ToolName || ""), String(args?.ServerName || ""));
   }
   return false;
 }
@@ -569,7 +598,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.6.1" },
+        clientInfo: { name: "bridge", version: "0.7.0" },
       },
       20_000
     )
@@ -1001,6 +1030,8 @@ export class AgyAcpDaemon {
                     : "running";
               const summary = summarizeAcpTool(u);
               const toolName = typeof u.name === "string" ? u.name : "tool";
+              const rawArgs = (u.args ?? u.rawInput) as Record<string, unknown> | undefined;
+              const signature = buildToolSignature(toolName, rawArgs);
               const keepDetail = toolName === "invoke_subagent" || toolName === "Agent" || toolName === "Task";
               const existing = toolMap.get(id);
               if (!existing) {
@@ -1009,7 +1040,8 @@ export class AgyAcpDaemon {
                   name: toolName,
                   summary,
                   status,
-                  detail: keepDetail ? JSON.stringify(u.args ?? u.rawInput ?? u, null, 2).slice(0, 1200) : undefined,
+                  detail: keepDetail ? JSON.stringify(rawArgs ?? u, null, 2).slice(0, 1200) : undefined,
+                  signature,
                 };
                 toolMap.set(id, item);
                 toolEvents.push(item);
@@ -1025,8 +1057,11 @@ export class AgyAcpDaemon {
                 ) {
                   existing.summary = summary;
                 }
-                if (keepDetail && (u.args || u.rawInput)) {
-                  const richDetail = JSON.stringify(u.args ?? u.rawInput, null, 2).slice(0, 1200);
+                if (signature && (!existing.signature || signature.length > existing.signature.length)) {
+                  existing.signature = signature;
+                }
+                if (keepDetail && rawArgs) {
+                  const richDetail = JSON.stringify(rawArgs, null, 2).slice(0, 1200);
                   if (richDetail.length > (existing.detail?.length ?? 0)) {
                     existing.detail = richDetail;
                   }

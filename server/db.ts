@@ -553,6 +553,19 @@ export class BridgeDB {
     return next;
   }
 
+  /** Swap one model id for another in every session of that provider. updated_at stays, so the session order does not change. */
+  moveThreadModels(provider: Provider, from: string, to: string): number {
+    const ids = this.db
+      .prepare(
+        `SELECT id FROM threads WHERE (primary_provider = @provider AND primary_model = @from)
+           OR (verifier_provider = @provider AND verifier_model = @from)`
+      )
+      .all({ provider, from }) as Array<{ id: string }>;
+    this.db.prepare("UPDATE threads SET primary_model = ? WHERE primary_provider = ? AND primary_model = ?").run(to, provider, from);
+    this.db.prepare("UPDATE threads SET verifier_model = ? WHERE verifier_provider = ? AND verifier_model = ?").run(to, provider, from);
+    return ids.length;
+  }
+
   insertSessionLink(input: Omit<SessionLinkRecord, "id" | "created_at">): SessionLinkRecord {
     const rec: SessionLinkRecord = {
       ...input,
@@ -653,6 +666,21 @@ export class BridgeDB {
     return this.db
       .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC")
       .all(threadId) as unknown as TurnRecord[];
+  }
+
+  listRecentTurns(threadId: string, limit: number): { turns: TurnRecord[]; totalTurns: number; hasMore: boolean } {
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM turns WHERE thread_id = ?")
+      .get(threadId) as { cnt?: number } | undefined;
+    const totalTurns = Number(countRow?.cnt ?? 0);
+    if (totalTurns <= limit) {
+      return { turns: this.listTurns(threadId), totalTurns, hasMore: false };
+    }
+    const recentDesc = this.db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(threadId, limit) as unknown as TurnRecord[];
+    recentDesc.reverse();
+    return { turns: recentDesc, totalTurns, hasMore: true };
   }
 
   getTurn(id: string): TurnRecord | undefined {

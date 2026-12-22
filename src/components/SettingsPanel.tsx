@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import qrcode from "qrcode-generator";
 import {
   Bell,
   ChevronLeft,
@@ -28,6 +29,7 @@ import {
 import { useAppSettings, type DeviceSettings } from "../settingsStore";
 import { TERMINAL_FONTS, type TerminalLook } from "./terminalTheme";
 import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
+import { phoneAddress } from "../utils/phoneAddress";
 import type { AppSettings, AppSettingsPatch, DesktopUpdateState, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
 
 export type ThemePref = "system" | "light" | "dark";
@@ -211,6 +213,52 @@ function TextField({
   );
 }
 
+/** QR for the phone address, drawn locally: the tailnet name never goes to an outside QR service. */
+function PhoneQr({ url }: { url: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const path = useMemo(() => {
+    const qr = qrcode(0, "M");
+    qr.addData(url);
+    qr.make();
+    const n = qr.getModuleCount();
+    let d = "";
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c + 4} ${r + 4}h1v1h-1z`;
+    }
+    return { d, size: n + 8 };
+  }, [url]);
+  return (
+    <div className="phone-qr">
+      <svg
+        className="phone-qr-code"
+        viewBox={`0 0 ${path.size} ${path.size}`}
+        role="img"
+        aria-label={t(`${url} QR 코드`, `QR code for ${url}`)}
+        shapeRendering="crispEdges"
+      >
+        <rect width={path.size} height={path.size} fill="#ffffff" />
+        <path d={path.d} fill="#000000" />
+      </svg>
+      <div className="phone-qr-side">
+        <code className="phone-qr-url">{url}</code>
+        <button
+          type="button"
+          className="set-btn"
+          onClick={() => {
+            void navigator.clipboard.writeText(url).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1400);
+            });
+          }}
+        >
+          {copied ? t("복사됨", "Copied") : t("주소 복사", "Copy address")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ---------- data ---------- */
 
 interface Row {
@@ -326,6 +374,7 @@ function useSections(props: SettingsShellProps): Section[] {
 
   if (!server) return [];
   const s = server;
+  const phone = phoneAddress(props.health, s.advanced.remoteAccess);
   const patch = (p: AppSettingsPatch) => void updateServer(p);
   const dev = (p: Partial<DeviceSettings>) => updateDevice(p);
   const term = (p: Partial<TerminalLook>) => updateDevice({ terminal: p });
@@ -337,6 +386,7 @@ function useSections(props: SettingsShellProps): Section[] {
   const modelOptions = (id: Provider) =>
     (props.providers.find((p) => p.id === id)?.models ?? []).map((m) => ({ id: m.id, label: m.label || m.id }));
   const codexDefault = props.providers.find((p) => p.id === "codex")?.defaultModel ?? "";
+  const agyDefault = props.providers.find((p) => p.id === "agy")?.defaultModel ?? "";
   const effortOpts: Array<{ id: AppSettings["models"]["primaryEffort"]; label: string }> = [
     { id: "low", label: "low" },
     { id: "medium", label: "medium" },
@@ -585,7 +635,15 @@ function useSections(props: SettingsShellProps): Section[] {
         {
           id: "agyModel",
           label: t("Antigravity 기본 모델", "Antigravity default model"),
-          control: <Select label="agyModel" value={s.models.agy} onChange={(v) => patch({ models: { agy: v } })} options={modelOptions("agy")} />,
+          desc: t("자동은 CLI 목록에서 가장 새 Neon High를 고릅니다.", "Auto picks the newest Neon High from the CLI catalog."),
+          control: (
+            <Select
+              label="agyModel"
+              value={s.models.agy}
+              onChange={(v) => patch({ models: { agy: v } })}
+              options={[{ id: "auto", label: agyDefault ? t(`자동 (${agyDefault})`, `Auto (${agyDefault})`) : t("자동", "Auto") }, ...modelOptions("agy")]}
+            />
+          ),
         },
         {
           id: "codexModel",
@@ -599,6 +657,15 @@ function useSections(props: SettingsShellProps): Section[] {
               options={[{ id: "auto", label: codexDefault ? t(`자동 (${codexDefault})`, `Auto (${codexDefault})`) : t("자동", "Auto") }, ...modelOptions("codex")]}
             />
           ),
+        },
+        {
+          id: "followNewModels",
+          label: t("새 버전이 나오면 자동으로 바꾸기", "Switch to new versions automatically"),
+          desc: t(
+            "Codex와 Antigravity의 최신 모델을 쓰던 세션은 다음 버전으로 옮깁니다. 일부러 옛 모델을 고른 세션은 그대로 둡니다. Claude는 CLI가 늘 최신으로 연결합니다.",
+            "Codex and Antigravity sessions on the newest model move to the next version. Sessions you put on an older model stay. Claude names always point to the newest model."
+          ),
+          control: <Toggle label="followNewModels" on={s.models.followNewModels} onChange={(v) => patch({ models: { followNewModels: v } })} />,
         },
         {
           id: "primaryEffort",
@@ -1141,14 +1208,14 @@ function useSections(props: SettingsShellProps): Section[] {
               ? t("꺼져 있어 휴대폰에서 열 수 없습니다.", "Off: the phone cannot connect.")
               : props.health.remoteHttpsUrl
                 ? t(
-                    `휴대폰 주소 ${props.health.remoteHttpsUrl} (푸시 가능), ${props.health.remoteDnsUrl}. 인증서는 ${new Date(props.health.certValidTo ?? "").toLocaleDateString("ko-KR")}까지이고 만료 30일 전에 자동으로 다시 받습니다.`,
-                    `Phone: ${props.health.remoteHttpsUrl} (push works), ${props.health.remoteDnsUrl}. Certificate valid until ${new Date(props.health.certValidTo ?? "").toLocaleDateString("en-US")}, renewed 30 days before expiry.`
+                    `켜져 있습니다. https 인증서는 ${new Date(props.health.certValidTo ?? "").toLocaleDateString("ko-KR")}까지이고 만료 30일 전에 자동으로 다시 받습니다.`,
+                    `On. The https certificate is valid until ${new Date(props.health.certValidTo ?? "").toLocaleDateString("en-US")} and is renewed 30 days before expiry.`
                   )
                 : s.advanced.phoneHttps
                   ? props.health.certError
-                    ? t(`휴대폰 주소 ${props.health.remoteDnsUrl}. https 인증서를 받지 못했습니다: ${props.health.certError}`, `Phone: ${props.health.remoteDnsUrl}. Could not get the https certificate: ${props.health.certError}`)
-                    : t(`휴대폰 주소 ${props.health.remoteDnsUrl}. https 주소를 준비하고 있습니다.`, `Phone: ${props.health.remoteDnsUrl}. Preparing the https address.`)
-                  : t(`휴대폰 주소 ${props.health.remoteDnsUrl}.`, `Phone: ${props.health.remoteDnsUrl}.`),
+                    ? t(`켜져 있습니다. https 인증서를 받지 못했습니다: ${props.health.certError}`, `On. Could not get the https certificate: ${props.health.certError}`)
+                    : t("켜져 있습니다. https 주소를 준비하고 있습니다.", "On. Preparing the https address.")
+                  : t("켜져 있습니다.", "On."),
           control: <Toggle label="remote" on={s.advanced.remoteAccess} onChange={(v) => patch({ advanced: { remoteAccess: v } })} />,
         },
         {
@@ -1179,6 +1246,19 @@ function useSections(props: SettingsShellProps): Section[] {
             />
           ),
         },
+        ...(phone
+          ? [
+              {
+                id: "phoneQr",
+                label: t("휴대폰으로 열기", "Open on the phone"),
+                desc: phone.secure
+                  ? t("휴대폰 카메라로 QR을 찍어 Safari에서 연 뒤 공유, 홈 화면에 추가를 누르면 앱처럼 열리고 푸시도 받습니다.", "Scan the QR with the phone camera, open it in Safari, then Share, Add to Home Screen: it opens like an app and gets push.")
+                  : t("https 주소가 없어 푸시와 홈 화면 앱은 쓸 수 없습니다. 위의 휴대폰용 https 주소를 켜면 이 QR이 https로 바뀝니다.", "No https address, so push and the Home Screen app are off. Turn on the phone https address above and this QR switches to https."),
+                stack: true,
+                control: <PhoneQr url={phone.primary} />,
+              },
+            ]
+          : []),
         {
           id: "computerUse",
           label: t("컴퓨터 사용 도구", "Computer use tools"),

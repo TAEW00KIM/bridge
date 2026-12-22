@@ -41,7 +41,7 @@ import type {
 } from "./types";
 import { tr } from "./i18n";
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 const LONG_REQUEST_TIMEOUT_MS = 120_000;
 
 /** The server did not answer (network error or timeout). An HTTP error response is not one of these. */
@@ -50,6 +50,25 @@ export class NetworkError extends Error {
     super(message);
     this.name = "NetworkError";
   }
+}
+
+/** Structured HTTP error carrying status code and parsed JSON body (e.g. 409 worktree_dirty). */
+export class ApiError extends Error {
+  status: number;
+  data: Record<string, unknown>;
+  constructor(status: number, message: string, data: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
+/** Random id for one send of one draft. crypto.randomUUID is missing on plain http (the phone over the tailnet). */
+export function newClientMessageId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export interface ConnectionState {
@@ -76,8 +95,8 @@ export function subscribeConnection(fn: () => void) {
   };
 }
 
-async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {};
+async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number; silent?: boolean }): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, silent = false, ...fetchInit } = init ?? {};
   const ac = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -103,14 +122,16 @@ async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number }):
     lastOkAt = Date.now();
     setConnectionDown(false);
     if (!res.ok) {
-      throw new Error((data as { error?: string }).error || `요청 실패 (${res.status})`);
+      const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+      const msg = typeof obj.error === "string" && obj.error ? obj.error : `요청 실패 (${res.status})`;
+      throw new ApiError(res.status, msg, obj);
     }
     return data as T;
   } catch (err) {
     // A caller-initiated abort keeps its own AbortError; only a timeout or a failed fetch means "unreachable".
     if (outer?.aborted && !timedOut) throw err;
     if (timedOut || err instanceof TypeError) {
-      setConnectionDown(true);
+      if (!silent) setConnectionDown(true);
       throw new NetworkError();
     }
     throw err;
@@ -241,11 +262,12 @@ export const api = {
     return req<{ files: string[] }>(`/api/projects/${projectId}/files?${params.toString()}`);
   },
 
-  uploadFile: (name: string, dataBase64: string) =>
+  uploadFile: (name: string, dataBase64: string, signal?: AbortSignal) =>
     req<UploadedAttachment>("/api/uploads", {
       method: "POST",
       body: JSON.stringify({ name, dataBase64 }),
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      signal,
     }),
 
   listClaudeSessions: (projectId: string) =>
@@ -288,11 +310,24 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  getThreadDetail: (id: string, signal?: AbortSignal) =>
-    req<{
+  getThreadDetail: (
+    id: string,
+    signalOrOpts?: AbortSignal | { signal?: AbortSignal; turnLimit?: number; silent?: boolean }
+  ) => {
+    const opts =
+      signalOrOpts && "aborted" in signalOrOpts
+        ? { signal: signalOrOpts as AbortSignal }
+        : (signalOrOpts ?? {});
+    const qs =
+      typeof opts.turnLimit === "number" && opts.turnLimit > 0
+        ? `?turnLimit=${Math.floor(opts.turnLimit)}`
+        : "";
+    return req<{
       thread: ThreadRecord;
       project: ProjectRecord;
       turns: TurnRecord[];
+      totalTurns?: number;
+      hasMoreTurns?: boolean;
       handoffs: HandoffRecord[];
       links?: SessionLink[];
       pendingPermissions?: PermissionRequestItem[];
@@ -300,7 +335,8 @@ export const api = {
       surfaces?: SurfaceBlockRecord[];
       watchdogAlert?: WatchdogAlert | null;
       diagnostics?: DiagnosticsReport | null;
-    }>(`/api/threads/${id}`, signal ? { signal } : undefined),
+    }>(`/api/threads/${id}${qs}`, { signal: opts.signal, silent: opts.silent });
+  },
 
   runDiagnostics: (threadId: string) =>
     req<{ ok: boolean; diagnostics: DiagnosticsReport | null }>(`/api/threads/${threadId}/diagnostics/run`, {
@@ -357,7 +393,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  deleteThread: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}`, { method: "DELETE" }),
+  deleteThread: (id: string, opts?: { force?: boolean }) =>
+    req<{ ok: boolean }>(`/api/threads/${id}${opts?.force ? "?force=1" : ""}`, { method: "DELETE" }),
 
   sendMessage: (
     threadId: string,
@@ -369,9 +406,11 @@ export const api = {
       attachments?: string[];
       steer?: boolean;
       interrupt?: boolean;
+      /** Same id when the same draft is sent again after a timeout: the server answers a repeat without sending twice. */
+      clientMessageId?: string;
     }
   ) =>
-    req<{ accepted: boolean; queued?: boolean; position?: number; queueId?: string; steered?: boolean; interrupted?: boolean }>(
+    req<{ accepted: boolean; queued?: boolean; position?: number; queueId?: string; steered?: boolean; interrupted?: boolean; duplicate?: boolean }>(
       `/api/threads/${threadId}/messages`,
       {
         method: "POST",

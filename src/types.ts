@@ -524,6 +524,7 @@ export interface ModelOption {
 
 /** Codex model used before /api/providers answers; same as the server's fallback list default. */
 export const CODEX_FALLBACK_MODEL = "gpt-6.1-sol";
+export const AGY_FALLBACK_MODEL = "gemini-4-neon-high";
 
 export interface ProviderInfo {
   id: Provider;
@@ -645,6 +646,7 @@ export interface AppSettings {
     claude: string;
     agy: string;
     codex: string;
+    followNewModels: boolean;
     primaryEffort: EffortLevel;
     verifierEffort: EffortLevel;
     claudePermMode: ClaudePermMode;

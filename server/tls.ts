@@ -24,6 +24,11 @@ export interface TlsMaterial {
 
 /** Reissue when fewer than 30 days remain (Let's Encrypt certificates last 90 days). */
 export const MIN_VALIDITY = "720h";
+export const RENEWAL_WINDOW_MS = 30 * 24 * 60 * 60_000;
+
+export function certNeedsRenewal(tls: TlsMaterial, nowMs = Date.now()): boolean {
+  return !Number.isFinite(tls.validTo.getTime()) || tls.validTo.getTime() - nowMs < RENEWAL_WINDOW_MS;
+}
 
 export function tlsDir(): string {
   return process.env.BRIDGE_TLS_DIR ? path.resolve(process.env.BRIDGE_TLS_DIR) : path.join(os.homedir(), ".bridge", "tls");

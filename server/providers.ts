@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { compareVersions, newestByFamily } from "./model-follow.js";
 import { getSettings } from "./settings.js";
 import type { Provider } from "./types.js";
 
@@ -21,7 +22,7 @@ export interface ProviderInfo {
   version: string;
   desc: string;
   models: ModelOption[];
-  /** Codex only: model new sessions get (newest sol in the catalog), since the list itself is in priority order. */
+  /** Codex and Antigravity: model new sessions get (newest Sol, newest Neon High), whatever the list order is. */
   defaultModel?: string;
 }
 
@@ -35,14 +36,14 @@ const CLAUDE_MODELS: ModelOption[] = [
 // What each Claude alias resolves to. The CLI reports the real model in its stream-json init event, so the label
 // follows CLI updates; these are only the first-run defaults before any session has started.
 const CLAUDE_ALIAS_DEFAULTS: Record<string, string> = {
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
   fable: "claude-fable-5-2",
-  sonnet: "claude-sonnet-5-5",
+  sonnet: "claude-sonnet-5-6",
   haiku: "claude-haiku-5-5",
 };
 const claudeResolvedModels = new Map<string, string>();
 
-/** "opus" + "claude-opus-5-5[1m]" -> "Claude Opus 5.5"; a dated id like claude-sonnet-4-20250514 -> "Claude Sonnet 4". */
+/** "opus" + "claude-opus-5-6[1m]" -> "Claude Opus 5.6"; a dated id like claude-sonnet-4-20250514 -> "Claude Sonnet 4". */
 export function formatClaudeModelLabel(alias: string, fullId?: string): string {
   const family = alias.charAt(0).toUpperCase() + alias.slice(1);
   const m = (fullId || "")
@@ -76,23 +77,26 @@ export const FALLBACK_CODEX_MODELS: ModelOption[] = [
   { id: "o3", label: "OpenAI o3", desc: "Complex algorithms and deep reasoning" },
 ];
 
-const FALLBACK_AGY_MODELS: ModelOption[] = [
+export const FALLBACK_AGY_MODELS: ModelOption[] = [
   { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "Core implementation, planning, and edge-case analysis" },
   { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", desc: "Balanced speed and quality" },
   { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", desc: "Fast summaries, exploration, and tests" },
   { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", desc: "Deep debugging and complex design" },
-  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", desc: "Fast responses and writing polish" },
+  { id: "gemini-helium-high", label: "Gemini Helium (High)", desc: "Fast, high-efficiency coding and parallel work" },
   { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", desc: "Long-context analysis" },
 ];
 
-function describeAgyModel(id: string): string {
+export function describeAgyModel(id: string): string {
   if (id.includes("neon-xhigh")) return "Deep debugging and complex design";
   if (id.includes("neon-high")) return "Core implementation, planning, and edge-case analysis";
   if (id.includes("neon-medium")) return "Balanced speed and quality";
   if (id.includes("neon-low")) return "Fast summaries and lightweight exploration";
+  if (id.includes("helium-xhigh")) return "High-efficiency deep reasoning and bug discovery";
+  if (id.includes("helium")) return "Fast, high-efficiency coding and parallel work";
   if (id.includes("hydrogen")) return "Fast responses and writing polish";
   if (id.includes("carbon")) return "Long-context analysis";
-  if (id.includes("orchestrator")) return "Multi-step task orchestration";
+  if (id.includes("orchestrator-neon")) return "Neon planner with fast worker orchestration";
+  if (id.includes("orchestrator")) return "Carbon planner with fast worker orchestration";
   if (id.includes("claude")) return "Claude model via Antigravity";
   return "Antigravity model";
 }
@@ -126,14 +130,6 @@ export function parseCodexModelCatalog(stdout: string): ModelOption[] {
     }));
 }
 
-function compareVersionParts(a: number[], b: number[]): number {
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const d = (a[i] ?? 0) - (b[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
 /** Newest "gpt-<version>-sol" model (6 < 6.1 < 6.2, compared part by part); first model if there is no sol. */
 export function pickDefaultCodexModel(models: ModelOption[]): string {
   let best: { id: string; ver: number[] } | null = null;
@@ -141,7 +137,7 @@ export function pickDefaultCodexModel(models: ModelOption[]): string {
     const match = m.id.match(/^gpt-(\d+(?:\.\d+)*)-sol$/);
     if (!match) continue;
     const ver = match[1].split(".").map(Number);
-    if (!best || compareVersionParts(ver, best.ver) > 0) best = { id: m.id, ver };
+    if (!best || compareVersions(ver, best.ver) > 0) best = { id: m.id, ver };
   }
   return best?.id ?? models[0]?.id ?? FALLBACK_CODEX_MODELS[0].id;
 }
@@ -151,6 +147,33 @@ let codexDefaultModel = pickDefaultCodexModel(FALLBACK_CODEX_MODELS);
 
 export function getCodexDefaultModel(): string {
   return codexDefaultModel;
+}
+
+/** Newest "gemini-<version>-neon-high" model; first model if there is none. */
+export function pickDefaultAgyModel(models: ModelOption[]): string {
+  return newestByFamily(models)["gemini-neon-high"] ?? models[0]?.id ?? FALLBACK_AGY_MODELS[0].id;
+}
+
+let agyDefaultModel = pickDefaultAgyModel(FALLBACK_AGY_MODELS);
+
+export function getAgyDefaultModel(): string {
+  return agyDefaultModel;
+}
+
+type CatalogListener = (provider: Provider, models: ModelOption[]) => void;
+let catalogListener: CatalogListener | null = null;
+
+/** Called with each list a CLI really returned, not with the built-in fallback lists. */
+export function setCatalogListener(fn: CatalogListener | null): void {
+  catalogListener = fn;
+}
+
+function reportCatalog(provider: Provider, models: ModelOption[]): void {
+  try {
+    catalogListener?.(provider, models);
+  } catch (err) {
+    console.warn(`[bridge-server] model follow (${provider}): ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 async function loadCodexModels(codexBin: string): Promise<ModelOption[]> {
@@ -218,7 +241,7 @@ export function defaultModelForProvider(p: Provider): string {
   const models = getSettings().models;
   if (p === "claude") return models.claude || "sonnet";
   if (p === "codex") return models.codex && models.codex !== "auto" ? models.codex : getCodexDefaultModel();
-  return models.agy || "gemini-4-neon-high";
+  return models.agy && models.agy !== "auto" ? models.agy : getAgyDefaultModel();
 }
 
 let inflightProvidersRefresh: Promise<ProviderInfo[]> | null = null;
@@ -239,6 +262,7 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
 
     const codexModels = codexVer.ok ? await loadCodexModels(codexBin) : FALLBACK_CODEX_MODELS;
     codexDefaultModel = pickDefaultCodexModel(codexModels);
+    if (codexModels !== FALLBACK_CODEX_MODELS) reportCatalog("codex", codexModels);
 
     let agyModels = FALLBACK_AGY_MODELS;
     if (agyVer.ok) {
@@ -262,6 +286,9 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
       }
     }
 
+    agyDefaultModel = pickDefaultAgyModel(agyModels);
+    if (agyModels !== FALLBACK_AGY_MODELS) reportCatalog("agy", agyModels);
+
     const data: ProviderInfo[] = [
       {
         id: "claude",
@@ -278,6 +305,7 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
         version: agyVer.version,
         desc: "Uses your local ~/.gemini rules, skills, and MCP servers via persistent ACP daemon.",
         models: agyModels,
+        defaultModel: agyDefaultModel,
       },
       {
         id: "codex",

@@ -33,7 +33,7 @@ import type {
   ThreadMode,
   ThreadRecord,
 } from "../types";
-import { CODEX_FALLBACK_MODEL } from "../types";
+import { AGY_FALLBACK_MODEL, CODEX_FALLBACK_MODEL } from "../types";
 import { scoreGoMatch } from "../utils/fuzzyGo";
 
 export interface ThreadPreset {
@@ -118,7 +118,7 @@ function getDefaultModelForProvider(p: Provider, providers: ProviderInfo[]): str
   if (info && info.models.length > 0) return info.defaultModel ?? info.models[0].id;
   if (p === "claude") return "opus";
   if (p === "codex") return CODEX_FALLBACK_MODEL;
-  return "gemini-4-neon-high";
+  return AGY_FALLBACK_MODEL;
 }
 
 function getVerifierModelForProvider(p: Provider, providers: ProviderInfo[]): string {
@@ -129,10 +129,10 @@ function getVerifierModelForProvider(p: Provider, providers: ProviderInfo[]): st
   }
   if (info && info.models.length > 0) return info.defaultModel ?? info.models[0].id;
   if (p === "codex") return CODEX_FALLBACK_MODEL;
-  return "gemini-4-neon-high";
+  return AGY_FALLBACK_MODEL;
 }
 
-function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MODEL): ThreadPreset[] {
+function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MODEL, neonModel: string = AGY_FALLBACK_MODEL): ThreadPreset[] {
   return [
     {
       label: tr("페어: Claude Opus 구현 + Neon 검증", "Pair: Claude Opus + Neon verifier", lang),
@@ -146,7 +146,7 @@ function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MOD
       primary_model: "opus",
       primary_effort: "high",
       verifier_provider: "agy",
-      verifier_model: "gemini-4-neon-high",
+      verifier_model: neonModel,
       verifier_effort: "high",
       auto_verify: true,
     },
@@ -175,7 +175,7 @@ function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MOD
       ),
       mode: "pair",
       primary_provider: "agy",
-      primary_model: "gemini-4-neon-high",
+      primary_model: neonModel,
       primary_effort: "high",
       verifier_provider: "claude",
       verifier_model: "sonnet",
@@ -194,7 +194,7 @@ function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MOD
       primary_model: "opus",
       primary_effort: "high",
       verifier_provider: "agy",
-      verifier_model: "gemini-4-neon-high",
+      verifier_model: neonModel,
       verifier_effort: "high",
       auto_verify: false,
     },
@@ -210,7 +210,7 @@ function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MOD
       primary_model: "opus",
       primary_effort: "medium",
       verifier_provider: "agy",
-      verifier_model: "gemini-4-neon-high",
+      verifier_model: neonModel,
       verifier_effort: "medium",
       auto_verify: false,
     },
@@ -223,7 +223,7 @@ function getLocalizedPresets(lang: Lang, codexModel: string = CODEX_FALLBACK_MOD
       ),
       mode: "single",
       primary_provider: "agy",
-      primary_model: "gemini-4-neon-high",
+      primary_model: neonModel,
       primary_effort: "high",
       verifier_provider: "claude",
       verifier_model: "sonnet",
@@ -513,7 +513,7 @@ export function Sidebar({
       });
     }
 
-    const localized = getLocalizedPresets(lang, getDefaultModelForProvider("codex", providers));
+    const localized = getLocalizedPresets(lang, getDefaultModelForProvider("codex", providers), getDefaultModelForProvider("agy", providers));
     const curated =
       providers.length > 0
         ? [
@@ -1123,11 +1123,8 @@ export function Sidebar({
                                 ) : t.compacting ? (
                                   <span
                                     className="thread-item-sub compacting"
-                                    title={trText("문맥 압축이 진행 중입니다", "Context compaction in progress")}
                                   >
-                                    {t.compacting.reason === "manual"
-                                      ? trText("압축 중", "Compacting")
-                                      : trText("자동 압축", "Compacting")}
+                                    {trText("압축 중", "Compacting")}
                                   </span>
                                 ) : (
                                   shortcutNum && <span className="thread-item-kbd">⌘{shortcutNum}</span>

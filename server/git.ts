@@ -9,6 +9,7 @@ const MAX_DIFF_CHARS = 180_000;
 export interface GitSnapshot {
   isGit: boolean;
   branch: string;
+  headSha?: string;
   statusShort: string;
   changedFiles: string[];
   diff: string;
@@ -24,21 +25,41 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+export async function getGitCommitDiff(
+  cwd: string,
+  fromSha: string,
+  toSha = "HEAD"
+): Promise<{ logStat: string; diff: string; truncated: boolean }> {
+  const range = `${fromSha}..${toSha}`;
+  const [logStat, rawDiff] = await Promise.all([
+    runGit(cwd, ["log", "--oneline", "--stat", range]).catch(() => ""),
+    runGit(cwd, ["diff", "--no-color", range]).catch(() => ""),
+  ]);
+  const truncated = rawDiff.length > MAX_DIFF_CHARS;
+  return {
+    logStat: logStat.trimEnd(),
+    diff: truncated ? rawDiff.slice(0, MAX_DIFF_CHARS) + "\n\n... (truncated)" : rawDiff,
+    truncated,
+  };
+}
+
 export async function getGitSnapshot(cwd: string): Promise<GitSnapshot> {
   try {
     const branch = (await runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
-    const statusShort = (await runGit(cwd, ["status", "--short"])).trimEnd();
+    const [headSha, statusShort, unstaged, staged] = await Promise.all([
+      runGit(cwd, ["rev-parse", "HEAD"])
+        .then((s) => s.trim())
+        .catch(() => ""),
+      runGit(cwd, ["status", "--short"]).then((s) => s.trimEnd()),
+      runGit(cwd, ["diff", "--no-color"]).catch(() => ""),
+      runGit(cwd, ["diff", "--cached", "--no-color"]).catch(() => ""),
+    ]);
     const changedFiles = statusShort
       ? statusShort
           .split("\n")
           .map((l) => l.trim())
           .filter(Boolean)
       : [];
-
-    const [unstaged, staged] = await Promise.all([
-      runGit(cwd, ["diff", "--no-color"]).catch(() => ""),
-      runGit(cwd, ["diff", "--cached", "--no-color"]).catch(() => ""),
-    ]);
 
     const combined = [
       staged ? `# Staged changes\n${staged}` : "",
@@ -51,6 +72,7 @@ export async function getGitSnapshot(cwd: string): Promise<GitSnapshot> {
     return {
       isGit: true,
       branch,
+      headSha,
       statusShort,
       changedFiles,
       diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) + "\n\n... (truncated)" : combined,
@@ -60,6 +82,7 @@ export async function getGitSnapshot(cwd: string): Promise<GitSnapshot> {
     return {
       isGit: false,
       branch: "",
+      headSha: "",
       statusShort: "",
       changedFiles: [],
       diff: "",
@@ -365,6 +388,33 @@ export async function restoreThreadWorktree(
     return { status: "unavailable", reason: `워크트리 재생성 실패: ${msg.split("\n").filter(Boolean).pop() ?? msg}` };
   }
   return fs.existsSync(worktreePath) ? { status: "recreated" } : { status: "unavailable", reason: "워크트리 재생성 실패" };
+}
+
+export interface WorktreeLoss {
+  changedFiles: number;
+  unmergedCommits: number;
+}
+
+/** What deleting this worktree and its branch would lose: uncommitted files, and commits no other branch holds. */
+export async function getWorktreeLoss(
+  repoCwd: string,
+  worktreePath: string,
+  branch?: string | null
+): Promise<WorktreeLoss> {
+  let changedFiles = 0;
+  let unmergedCommits = 0;
+  if (fs.existsSync(worktreePath)) {
+    const status = await runGit(worktreePath, ["status", "--porcelain"]).catch(() => "");
+    changedFiles = status.split("\n").filter((l) => l.trim()).length;
+  }
+  // removeThreadWorktree only deletes bridge/ branches, so commits on any other branch stay reachable
+  if (branch?.startsWith("bridge/")) {
+    const count = await runGit(repoCwd, [
+      "rev-list", "--count", `refs/heads/${branch}`, "--not", `--exclude=${branch}`, "--branches", "--remotes",
+    ]).catch(() => "0");
+    unmergedCommits = Number(count.trim()) || 0;
+  }
+  return { changedFiles, unmergedCommits };
 }
 
 export async function removeThreadWorktree(

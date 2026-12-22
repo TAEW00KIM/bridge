@@ -6,11 +6,14 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
+const liveDir = path.join(root, "dist-server");
+// install-app.mjs builds into a staging folder so the running server keeps using its own files
+const outDir = process.env.BRIDGE_DIST_SERVER_DIR ? path.resolve(root, process.env.BRIDGE_DIST_SERVER_DIR) : liveDir;
 
 await Promise.all([
   build({
     entryPoints: [path.join(root, "server/index.ts")],
-    outfile: path.join(root, "dist-server/index.mjs"),
+    outfile: path.join(outDir, "index.mjs"),
     bundle: true,
     platform: "node",
     format: "esm",
@@ -21,7 +24,7 @@ await Promise.all([
   }),
   build({
     entryPoints: [path.join(root, "server/mcp-bridge.ts")],
-    outfile: path.join(root, "dist-server/mcp-bridge.mjs"),
+    outfile: path.join(outDir, "mcp-bridge.mjs"),
     bundle: true,
     platform: "node",
     format: "esm",
@@ -35,7 +38,15 @@ await Promise.all([
 // Compile native macOS Computer Use helper incrementally when on macOS (optional if swiftc is unavailable)
 if (process.platform === "darwin") {
   const swiftSrc = path.join(root, "scripts/mac-gui.swift");
-  const binOut = path.join(root, "dist-server/mac-gui");
+  const binOut = path.join(outDir, "mac-gui");
+  const liveBin = path.join(liveDir, "mac-gui");
+  if (outDir !== liveDir && fs.existsSync(liveBin)) {
+    // Keep the same binary (and timestamp) when the source did not change, so its macOS permissions stay valid
+    fs.copyFileSync(liveBin, binOut);
+    const { atime, mtime, mode } = fs.statSync(liveBin);
+    fs.chmodSync(binOut, mode);
+    fs.utimesSync(binOut, atime, mtime);
+  }
   if (fs.existsSync(swiftSrc)) {
     const needsBuild =
       !fs.existsSync(binOut) ||

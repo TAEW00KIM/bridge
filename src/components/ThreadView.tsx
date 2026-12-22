@@ -13,7 +13,8 @@ import xml from "highlight.js/lib/languages/xml";
 import sql from "highlight.js/lib/languages/sql";
 import diff from "highlight.js/lib/languages/diff";
 import markdown from "highlight.js/lib/languages/markdown";
-import { AlertTriangle, ArrowDown, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Minimize2, Paperclip, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw, X } from "lucide-react";
+import { compactNote } from "../utils/compactNote";
 import type {
   CompactingInfo,
   DecisionFlag,
@@ -90,6 +91,11 @@ interface ThreadViewProps {
   onSelectThread?: (threadId: string) => void;
   /** Bumped when the user sends a message: jump to the bottom and stay pinned, even if scrolled up. */
   pinRequest?: number;
+  /** True when the server sent a tail window of recent turns and older turns can be loaded on demand. */
+  hasMoreTurns?: boolean;
+  totalTurns?: number;
+  loadingMoreTurns?: boolean;
+  onLoadAllTurns?: () => void;
 }
 
 /** Cross-session messaging: links this session sent (per turn) and lookup/navigation for sender names. */
@@ -765,7 +771,6 @@ function ThinkingBlock({ text, isRunning }: { text: string; isRunning: boolean }
     <div className="thinking-block">
       <button type="button" className="tool-group-toggle" onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <Brain size={12} />
         <span>
           {isRunning
             ? t(`생각 중 (${charCount}자)`, `Thinking (${charCount} chars)`)
@@ -1215,8 +1220,8 @@ const UserMessageBubble = React.memo(function UserMessageBubble({
   );
 });
 
-function CompactingLiveCard({ info }: { info: CompactingInfo }) {
-  const { t, lang } = useI18n();
+function CompactingLine({ info }: { info: CompactingInfo }) {
+  const { t } = useI18n();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -1230,57 +1235,11 @@ function CompactingLiveCard({ info }: { info: CompactingInfo }) {
   const sec = elapsedSec % 60;
   const elapsedText = `${min}:${String(sec).padStart(2, "0")}`;
 
-  const tokStr = info.contextTokens ? formatTokenShort(info.contextTokens) : "";
-  const thrStr = info.thresholdTokens ? formatTokenShort(info.thresholdTokens) : "";
-
-  let title: string;
-  let detail: string;
-  switch (info.reason) {
-    case "auto_idle":
-      title = t("유휴 자동 압축 중", "Idle auto-compacting");
-      detail = t(
-        `${info.idleMinutes ?? 0}분 유휴, 문맥 ${tokStr || "정리"} 요약 중입니다. 지금 메시지를 보내면 압축 완료 후 자동 전송됩니다.`,
-        `Idle ${info.idleMinutes ?? 0}m, summarizing ${tokStr || "context"}. Messages sent now will be queued until compaction finishes.`
-      );
-      break;
-    case "auto_threshold":
-      title = t("문맥 기준 자동 압축 중", "Threshold auto-compacting");
-      detail = t(
-        `문맥 ${tokStr} (기준 ${thrStr}) 도달로 대화를 요약하고 있습니다. 지금 보내는 메시지는 완료 후 자동 전송됩니다.`,
-        `Reached ${tokStr} / ${thrStr} context threshold. Summarizing conversation; new messages will queue automatically.`
-      );
-      break;
-    case "auto_cli":
-      title = t("자동 문맥 압축 중", "Auto-compacting context");
-      detail = t(
-        "긴 대화 문맥을 자동으로 요약해 컨텍스트 공간을 확보하고 있습니다.",
-        "Automatically summarizing conversation history to free up context space."
-      );
-      break;
-    case "manual":
-    default:
-      title = t("문맥 압축 중", "Compacting context");
-      detail = t(
-        "대화 문맥을 요약하고 있습니다. 지금 메시지를 보내면 압축이 끝난 뒤 자동 전송됩니다.",
-        "Summarizing session context. Messages sent now will run right after compaction completes."
-      );
-      break;
-  }
-
   return (
-    <div className="compact-live-card" role="status" aria-live="polite">
-      <div className="compact-live-icon" aria-hidden="true">
-        <Minimize2 size={15} className="compact-spin-icon" />
-      </div>
-      <div className="compact-live-body">
-        <div className="compact-live-head">
-          <span className="compact-live-title">{title}</span>
-          <span className="compact-live-elapsed" title={lang === "ko" ? "경과 시간" : "Elapsed"}>
-            {elapsedText}
-          </span>
-        </div>
-        <div className="compact-live-detail">{detail}</div>
-      </div>
+    <div className="clear-divider" role="status" aria-live="polite">
+      <span>
+        {t("대화를 압축하는 중", "Compacting the conversation")} <span className="clear-divider-time">{elapsedText}</span>
+      </span>
     </div>
   );
 }
@@ -1318,8 +1277,12 @@ export const ThreadView = React.memo(function ThreadView({
   threads,
   onSelectThread,
   pinRequest = 0,
+  hasMoreTurns = false,
+  totalTurns,
+  loadingMoreTurns = false,
+  onLoadAllTurns,
 }: ThreadViewProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const linkCtx = useMemo(
     () => ({ projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
     [projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
@@ -1563,11 +1526,21 @@ export const ThreadView = React.memo(function ThreadView({
     if (el) {
       prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
     }
-    setWindowState((cur) => ({
+    const nextLimit = (windowState.threadId === thread.id ? windowState.limit : INITIAL_RENDER_TURNS) + LOAD_MORE_TURNS;
+    setWindowState({
       threadId: thread.id,
-      limit: (cur.threadId === thread.id ? cur.limit : INITIAL_RENDER_TURNS) + LOAD_MORE_TURNS,
-    }));
+      limit: nextLimit,
+    });
+    if (hasMoreTurns && !loadingMoreTurns && onLoadAllTurns && turns.length <= nextLimit) {
+      onLoadAllTurns();
+    }
   };
+
+  useEffect(() => {
+    if (searchQuery.trim() && hasMoreTurns && !loadingMoreTurns && onLoadAllTurns) {
+      onLoadAllTurns();
+    }
+  }, [searchQuery, hasMoreTurns, loadingMoreTurns, onLoadAllTurns]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -1589,7 +1562,12 @@ export const ThreadView = React.memo(function ThreadView({
     lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
     stickRef.current = nearBottom;
     setShowJumpBtn((prevShow) => (prevShow === !nearBottom ? prevShow : !nearBottom));
-    if (el.scrollTop < 220 && !searchQuery.trim() && !prependAnchorRef.current && turns.length > activeLimit) {
+    if (
+      el.scrollTop < 220 &&
+      !searchQuery.trim() &&
+      !prependAnchorRef.current &&
+      (turns.length > activeLimit || (hasMoreTurns && !loadingMoreTurns))
+    ) {
       expandOlderTurns(el);
     }
   };
@@ -1742,6 +1720,8 @@ export const ThreadView = React.memo(function ThreadView({
     return t.role === viewMode;
   });
   const hiddenWindowCount = !q && visibleTurns.length > activeLimit ? visibleTurns.length - activeLimit : 0;
+  const serverHiddenCount = !q && hasMoreTurns ? Math.max(1, (totalTurns ?? turns.length) - turns.length) : 0;
+  const totalHiddenCount = hiddenWindowCount + serverHiddenCount;
   const renderedTurns = hiddenWindowCount > 0 ? visibleTurns.slice(hiddenWindowCount) : visibleTurns;
   const visibleHoist = hoistInbox(renderedTurns);
 
@@ -1837,17 +1817,20 @@ export const ThreadView = React.memo(function ThreadView({
         onTouchCancel={handleMessagesTouchEnd}
       >
         <div className="messages-inner" ref={innerRef}>
-        {hiddenWindowCount > 0 && !q && (
+        {totalHiddenCount > 0 && !q && (
           <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}>
             <button
               type="button"
               className="action-link"
+              disabled={loadingMoreTurns}
               onClick={() => expandOlderTurns(scrollRef.current)}
             >
-              {t(
-                `이전 대화 ${hiddenWindowCount}개 더 보기`,
-                `Show ${hiddenWindowCount} earlier ${hiddenWindowCount === 1 ? "message" : "messages"}`
-              )}
+              {loadingMoreTurns
+                ? t("이전 대화 불러오는 중...", "Loading earlier messages...")
+                : t(
+                    `이전 대화 ${totalHiddenCount}개 더 보기`,
+                    `Show ${totalHiddenCount} earlier ${totalHiddenCount === 1 ? "message" : "messages"}`
+                  )}
             </button>
           </div>
         )}
@@ -1880,12 +1863,13 @@ export const ThreadView = React.memo(function ThreadView({
             return (
               <div
                 key={turn.id}
-                className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}${isCompactDone ? " is-compact" : ""}`}
+                className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}`}
                 role="separator"
               >
-                <span>
-                  {isCompactDone && <Minimize2 size={11} className="clear-divider-icon" />}
-                  {turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
+                <span title={isCompactDone ? turn.response : undefined}>
+                  {isCompactDone
+                    ? compactNote(turn.response, lang)
+                    : turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
                 </span>
               </div>
             );
@@ -1955,7 +1939,7 @@ export const ThreadView = React.memo(function ThreadView({
             </React.Fragment>
           );
         })}
-        {thread.compacting && <CompactingLiveCard info={thread.compacting} />}
+        {thread.compacting && <CompactingLine info={thread.compacting} />}
         {running && watchdogAlert && (
           <div className="watchdog-alert-card" role="alert">
             <div className="watchdog-alert-head">

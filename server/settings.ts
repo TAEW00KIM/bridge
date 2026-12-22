@@ -22,6 +22,8 @@ export interface AppSettings {
     agy: string;
     /** "auto" = newest Sol from the Codex CLI catalog */
     codex: string;
+    /** Sessions on the newest model of a family move to the next version when a CLI lists it */
+    followNewModels: boolean;
     primaryEffort: EffortLevel;
     verifierEffort: EffortLevel;
     claudePermMode: ClaudePermMode;
@@ -101,8 +103,9 @@ export function settingsDefaults(): AppSettings {
     models: {
       // Work sessions default to Opus (sessions opened from a new project or the Go palette used catalog[0])
       claude: "opus",
-      agy: "gemini-4-neon-high",
+      agy: "auto",
       codex: "auto",
+      followNewModels: true,
       primaryEffort: "medium",
       verifierEffort: "medium",
       claudePermMode: "auto",
@@ -188,6 +191,7 @@ export function sanitizePatch(raw: unknown): AppSettingsPatch {
   put("models", "claude", modelId(m.claude));
   put("models", "agy", modelId(m.agy));
   put("models", "codex", modelId(m.codex));
+  put("models", "followNewModels", bool(m.followNewModels));
   put("models", "primaryEffort", oneOf(m.primaryEffort, EFFORTS));
   put("models", "verifierEffort", oneOf(m.verifierEffort, EFFORTS));
   put("models", "claudePermMode", oneOf(m.claudePermMode, PERM_MODES));

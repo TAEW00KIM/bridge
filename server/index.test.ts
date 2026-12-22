@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createApp, findIdleCompactCandidate } from "./index.js";
+import { createApp, decodeUploadData, findIdleCompactCandidate, isPhotoLikePng } from "./index.js";
 import { detectVerdict } from "./orchestrator.js";
 import {
   AgyAcpDaemon,
@@ -1376,5 +1376,73 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+  it("decodes upload data URLs strictly, keeps screenshots sharp, and drops a repeated send of the same draft", async () => {
+    const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    const raw = Buffer.from(png1x1, "base64");
+    // An empty media type (`data:;base64,`) used to slip past the prefix strip and be stored as garbage
+    assert.deepEqual(decodeUploadData(`data:;base64,${png1x1}`), raw);
+    assert.deepEqual(decodeUploadData(`data:image/png;base64,${png1x1}`), raw);
+    assert.deepEqual(decodeUploadData(`data:image/png;name=a.png;base64,${png1x1}`), raw);
+    assert.deepEqual(decodeUploadData(png1x1), raw);
+    assert.equal(decodeUploadData("data:text/plain,hello"), null);
+    assert.equal(decodeUploadData("data:;base64"), null);
+    assert.equal(decodeUploadData("data:;base64,"), null);
+    assert.equal(decodeUploadData("data:;base64,!!!notbase64"), null);
+
+    // iPhone screenshot 1170x2532 at 2.2 MB (0.75 B/px) stays; a camera photo saved as PNG (2.4 B/px) is scaled
+    assert.equal(isPhotoLikePng(2_222_620, 1170, 2532), false);
+    assert.equal(isPhotoLikePng(12_278_928, 2600, 1950), true);
+    assert.equal(isPhotoLikePng(12_000_000, 2000, 2000), false); // within 2048 px
+    assert.equal(isPhotoLikePng(1_900_000, 3000, 400), false); // small file
+
+    const dbPath = path.join(os.tmpdir(), `bridge-dedupe-${Date.now()}.sqlite`);
+    tmpFiles.push(dbPath);
+    const { app, orchestrator } = createApp(dbPath);
+    const sent: string[] = [];
+    orchestrator.sendUserMessage = (async (_id: string, prompt: string) => {
+      sent.push(prompt);
+    }) as typeof orchestrator.sendUserMessage;
+
+    const upBroken = await app.request("/api/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "a.jpg", dataBase64: "data:;base64,!!!" }),
+    });
+    assert.equal(upBroken.status, 400);
+    const upEmptyType = await app.request("/api/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "shot.png", dataBase64: `data:;base64,${png1x1}` }),
+    });
+    assert.equal(upEmptyType.status, 200);
+    const stored = (await upEmptyType.json()) as { path: string };
+    tmpFiles.push(stored.path);
+    assert.deepEqual(fs.readFileSync(stored.path), raw);
+
+    const projects = ((await (await app.request("/api/projects")).json()) as { projects: Array<{ id: string }> }).projects;
+    const threadRes = await app.request("/api/threads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: projects[0].id, title: "dedupe", mode: "single", primary_provider: "claude" }),
+    });
+    const { thread } = (await threadRes.json()) as { thread: { id: string } };
+    const send = (body: Record<string, unknown>) =>
+      app.request(`/api/threads/${thread.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const first = await send({ prompt: "hello", clientMessageId: "draft-aaaa-1111" });
+    assert.equal(first.status, 202);
+    const again = await send({ prompt: "hello", clientMessageId: "draft-aaaa-1111" });
+    assert.equal(again.status, 202);
+    assert.equal(((await again.json()) as { duplicate?: boolean }).duplicate, true);
+    const other = await send({ prompt: "hello", clientMessageId: "draft-bbbb-2222" });
+    assert.equal(((await other.json()) as { duplicate?: boolean }).duplicate, undefined);
+    // No id (MCP senders, older clients): every send goes through as before
+    await send({ prompt: "plain" });
+    await send({ prompt: "plain" });
+    assert.deepEqual(sent, ["hello", "hello", "plain", "plain"]);
   });
 });

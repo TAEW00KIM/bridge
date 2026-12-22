@@ -27,20 +27,6 @@ export interface AgentBandItem {
   isCurrentThread?: boolean;
 }
 
-export function describeCompactingShort(info: CompactingInfo): string {
-  switch (info.reason) {
-    case "auto_idle":
-      return "유휴 자동 압축 중";
-    case "auto_threshold":
-      return "자동 압축 중";
-    case "auto_cli":
-      return "자동 압축 중";
-    case "manual":
-    default:
-      return "문맥 압축 중";
-  }
-}
-
 export interface BuildAgentBandInput {
   threads: ThreadRecord[];
   projects: ProjectRecord[];
@@ -124,7 +110,7 @@ export function buildAgentBandItems({
         label: th.title,
         threadTitle: th.title,
         projectName,
-        detail: th.compacting ? describeCompactingShort(th.compacting) : "자동 압축 중",
+        detail: "압축 중",
         provider: th.primary_provider,
         startedAt: Number.isNaN(parsedStart) ? now : parsedStart,
         status: "compacting",

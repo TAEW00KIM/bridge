@@ -14,17 +14,103 @@ export interface WatchdogAlert {
   detectedAt: string;
 }
 
-const EDIT_TOOL_RE = /^(edit|write|notebookedit|edit_file|write_file|replace_file_content|multi_replace_file_content)$/i;
+/** File-changing tools of every provider (Claude, AGY, Codex). Shared with auto-verify. */
+export const EDIT_TOOL_RE =
+  /^(edit|write|multiedit|notebookedit|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|file_change|apply_patch)$/i;
+const READ_TOOL_RE = /^(read|read_file|view_file)$/i;
+const PASSIVE_REPEAT_EXEMPT_RE = /^(read|read_file|view_file|update_steps|update_focus|todowrite|manage_task)$/i;
+const SHELL_TOOL_RE = /^(bash|run_command|command_execution)$/i;
+const SEARCH_TOOL_RE = /^(grep|grep_search|glob|find_by_name|search_web)$/i;
+
+function compactJson(value: unknown, maxLen = 180): string {
+  try {
+    return JSON.stringify(value).slice(0, maxLen);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Builds an argument-preserving signature for loop detection so distinct paths,
+ * line ranges, byte offsets, or numbered targets do not collapse into the same UI basename.
+ */
+export function buildToolSignature(
+  name: string,
+  input: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const toolName = (name || "").trim();
+
+  if (READ_TOOL_RE.test(toolName)) {
+    const filePath = input.Path ?? input.AbsolutePath ?? input.file_path ?? input.path;
+    if (typeof filePath === "string" && filePath.trim()) {
+      const parts = [filePath.trim()];
+      const startLine = input.StartLine ?? input.startLine ?? input.start_line ?? input.offset;
+      const endLine = input.EndLine ?? input.endLine ?? input.end_line ?? input.limit;
+      if (startLine !== undefined || endLine !== undefined) {
+        parts.push(`L:${startLine ?? ""}-${endLine ?? ""}`);
+      }
+      const byteOffset = input.ByteOffset ?? input.byteOffset ?? input.byte_offset;
+      if (byteOffset !== undefined) parts.push(`B:${String(byteOffset)}`);
+      if (input.DocumentOptions) parts.push(`doc:${compactJson(input.DocumentOptions, 80)}`);
+      if (input.SpreadsheetOptions) parts.push(`sheet:${compactJson(input.SpreadsheetOptions, 80)}`);
+      if (input.AudioOptions) parts.push(`aud:${compactJson(input.AudioOptions, 60)}`);
+      if (input.VideoOptions) parts.push(`vid:${compactJson(input.VideoOptions, 60)}`);
+      return parts.join("|").slice(0, 240);
+    }
+  }
+
+  if (EDIT_TOOL_RE.test(toolName)) {
+    const filePath = input.Path ?? input.TargetFile ?? input.file_path ?? input.path;
+    if (typeof filePath === "string" && filePath.trim()) {
+      const target =
+        typeof input.Target === "string"
+          ? input.Target.slice(0, 80)
+          : typeof input.old_string === "string"
+            ? input.old_string.slice(0, 80)
+            : Array.isArray(input.Edits)
+              ? compactJson(input.Edits, 100)
+              : typeof input.Content === "string"
+                ? `len:${input.Content.length}:${input.Content.slice(0, 40)}`
+                : typeof input.content === "string"
+                  ? `len:${input.content.length}:${input.content.slice(0, 40)}`
+                  : "";
+      return `${filePath.trim()}|${target}`.slice(0, 240);
+    }
+  }
+
+  if (SHELL_TOOL_RE.test(toolName)) {
+    const cmd = input.CommandLine ?? input.command;
+    if (typeof cmd === "string" && cmd.trim()) {
+      return cmd.replace(/\s+/g, " ").trim().slice(0, 200);
+    }
+  }
+
+  if (SEARCH_TOOL_RE.test(toolName)) {
+    const query = input.Query ?? input.Pattern ?? input.pattern ?? input.query;
+    const scope = input.SearchPath ?? input.path ?? input.domain ?? "";
+    if (typeof query === "string" && query.trim()) {
+      return `${query.trim()}|${typeof scope === "string" ? scope.trim() : ""}`.slice(0, 200);
+    }
+  }
+
+  if (toolName === "call_mcp_tool") {
+    const server = typeof input.ServerName === "string" ? input.ServerName : "mcp";
+    const tool = typeof input.ToolName === "string" ? input.ToolName : "tool";
+    return `${server}/${tool}|${compactJson(input.Arguments, 160)}`.slice(0, 240);
+  }
+
+  const raw = compactJson(input, 200);
+  return raw && raw !== "{}" ? raw : undefined;
+}
 
 function normalizeSignature(tool: ToolEventItem): string {
   const name = (tool.name || "").trim().toLowerCase();
-  const summary = (tool.summary || "")
-    .toLowerCase()
-    .replace(/\d+/g, "#")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 72);
-  return `${name}|${summary}`;
+  const basis =
+    typeof tool.signature === "string" && tool.signature.trim()
+      ? tool.signature.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 240)
+      : (tool.summary || "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 96);
+  return `${name}|${basis}`;
 }
 
 export function evaluateTurnWatchdog(params: {
@@ -73,24 +159,55 @@ export function evaluateTurnWatchdog(params: {
     };
   }
 
-  // 2. Identical tool + normalized summary called 5+ times in the last 10 settled tools
-  const recentWindow = settled.slice(-10);
+  // 2. Identical non-edit, non-passive tool repetition since the last successful edit:
+  //    5+ consecutive identical calls OR 6+ identical calls in the last 12 settled tools since last edit.
+  //    Successful file reads and progress/status checks (e.g. transcript.jsonl, output.txt) are exempt;
+  //    failing reads are still caught by rule 1 (repeated_error) and long spins by rule 3 (no_edit_spin).
+  let lastEditIdx = -1;
+  for (let i = settled.length - 1; i >= 0; i -= 1) {
+    if (settled[i].status === "done" && EDIT_TOOL_RE.test(settled[i].name)) {
+      lastEditIdx = i;
+      break;
+    }
+  }
+  const sinceLastEdit = settled
+    .slice(lastEditIdx + 1)
+    .filter((t) => !EDIT_TOOL_RE.test(t.name) && !(t.status === "done" && PASSIVE_REPEAT_EXEMPT_RE.test(t.name)));
+
+  let trailingSameCount = 0;
+  if (sinceLastEdit.length > 0) {
+    const tailSig = normalizeSignature(sinceLastEdit[sinceLastEdit.length - 1]);
+    for (let i = sinceLastEdit.length - 1; i >= 0; i -= 1) {
+      if (normalizeSignature(sinceLastEdit[i]) === tailSig) trailingSameCount += 1;
+      else break;
+    }
+  }
+
+  const recentRepeatWindow = sinceLastEdit.slice(-12);
   const recentCounts = new Map<string, { count: number; sample: ToolEventItem }>();
-  for (const t of recentWindow) {
+  for (const t of recentRepeatWindow) {
     const sig = normalizeSignature(t);
     const cur = recentCounts.get(sig);
     if (cur) cur.count += 1;
     else recentCounts.set(sig, { count: 1, sample: t });
   }
-  const repeatedTool = [...recentCounts.values()].find((e) => e.count >= 5);
-  if (repeatedTool) {
+  const repeatedTool = [...recentCounts.values()].find((e) => e.count >= 6);
+  if (trailingSameCount >= 5 || repeatedTool) {
+    const sample =
+      trailingSameCount >= 5
+        ? sinceLastEdit[sinceLastEdit.length - 1]
+        : repeatedTool!.sample;
+    const detail =
+      trailingSameCount >= 5
+        ? `같은 작업이 연속 ${trailingSameCount}회 반복되었습니다: ${sample.summary.slice(0, 80)}`
+        : `최근 ${recentRepeatWindow.length}회 중 같은 작업이 ${repeatedTool!.count}회 반복되었습니다: ${sample.summary.slice(0, 80)}`;
     return {
       id: `${turnId}:repeated_tool`,
       threadId,
       turnId,
       reason: "repeated_tool",
       title: "동일 도구 반복 루프 의심",
-      detail: `최근 10회 중 같은 작업이 ${repeatedTool.count}회 반복되었습니다: ${repeatedTool.sample.summary.slice(0, 80)}`,
+      detail,
       suggestedSteer:
         "동일한 조회나 명령이 반복되고 있습니다. 지금까지 확인한 내용을 정리하고 다음 단계로 넘어가거나 막힌 점을 알려 주세요.",
       toolCount: settled.length,
@@ -99,6 +216,7 @@ export function evaluateTurnWatchdog(params: {
   }
 
   // 3. Long spin without any file edits: 28+ settled tools with 0 edits AND either 2+ errors or low diversity
+  const recentWindow = settled.slice(-10);
   if (settled.length >= 28) {
     const hasEdit = settled.some((t) => EDIT_TOOL_RE.test(t.name));
     if (!hasEdit) {

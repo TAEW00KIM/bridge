@@ -1,10 +1,17 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { SettingsModal } from "./components/SettingsPanel";
 import { useAppSettings } from "./settingsStore";
-import { currentPushSubscription, notificationPermission, playChime, showDesktopNotification } from "./notifications";
+import {
+  currentPushSubscription,
+  notificationPermission,
+  playChime,
+  repairPushSubscription,
+  showDesktopNotification,
+} from "./notifications";
 import { shouldShowDesktopNotification } from "./utils/notifyRules";
-import { ChevronDown, ChevronUp, LayoutGrid, Minimize2, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
-import { api, getConnectionState, NetworkError, subscribeConnection } from "./api";
+import { ChevronDown, ChevronUp, LayoutGrid, MoreHorizontal, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
+import { ApiError, api, getConnectionState, NetworkError, newClientMessageId, subscribeConnection } from "./api";
+import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary";
 import { tr, useI18n } from "./i18n";
 import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
@@ -149,6 +156,23 @@ export default function App() {
       pushSubscribedRef.current = Boolean(sub);
     });
   }, [settingsOpen]);
+  // Permission granted but the server lost this phone's subscription: pushes stop silently. Check when the app opens
+  // or comes back (at most every 30 minutes) and send the subscription again.
+  useEffect(() => {
+    let lastOk = 0;
+    const run = () => {
+      if (document.hidden || Date.now() - lastOk < 30 * 60_000) return;
+      void repairPushSubscription()
+        .then((result) => {
+          lastOk = Date.now();
+          if (result === "re-sent" || result === "resubscribed") pushSubscribedRef.current = true;
+        })
+        .catch(() => {});
+    };
+    run();
+    document.addEventListener("visibilitychange", run);
+    return () => document.removeEventListener("visibilitychange", run);
+  }, []);
   const [themePref, setThemePref] = useState<"system" | "light" | "dark">(() => {
     const saved = localStorage.getItem("bridge-theme");
     if (saved === "dark" || saved === "light") return saved;
@@ -209,6 +233,9 @@ export default function App() {
   const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectRecord | null>(null);
   const [turns, setTurns] = useState<TurnRecord[]>([]);
+  const [hasMoreTurns, setHasMoreTurns] = useState(false);
+  const [totalTurns, setTotalTurns] = useState<number | undefined>(undefined);
+  const [loadingMoreTurns, setLoadingMoreTurns] = useState(false);
   const [threadLoading, setThreadLoading] = useState(false);
   const [sessionLinks, setSessionLinks] = useState<SessionLink[]>([]);
   const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
@@ -293,6 +320,7 @@ export default function App() {
   const [pinRequest, setPinRequest] = useState(0);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [topbarMoreOpen, setTopbarMoreOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [topbarEditingTitle, setTopbarEditingTitle] = useState(false);
   const [topbarTitleDraft, setTopbarTitleDraft] = useState("");
@@ -308,6 +336,9 @@ export default function App() {
   const runStartByThreadRef = useRef<Map<string, number>>(new Map());
   const [streamReconnectKey, setStreamReconnectKey] = useState(0);
   const eventsRef = useRef<EventSource | null>(null);
+  const [threadStreamKey, setThreadStreamKey] = useState(0);
+  const threadStreamRetryRef = useRef(0);
+  const threadStreamStaleRef = useRef(false);
   const eventsRetryRef = useRef(0);
   const conn = useSyncExternalStore(subscribeConnection, getConnectionState);
   const wasRunningRef = useRef(false);
@@ -325,6 +356,8 @@ export default function App() {
         thread: ThreadRecord;
         project: ProjectRecord;
         turns: TurnRecord[];
+        totalTurns?: number;
+        hasMoreTurns?: boolean;
         handoffs: HandoffRecord[];
         links: SessionLink[];
         decisionFlags?: DecisionFlag[];
@@ -332,6 +365,8 @@ export default function App() {
       }
     >
   >(new Map());
+  const fullLoadedThreadsRef = useRef<Set<string>>(new Set());
+  const bootstrapLoadedRef = useRef(false);
   const refreshGitRef = useRef<(projectId?: string, threadId?: string) => Promise<void>>(async () => {});
   const refreshEnvRef = useRef<(projectId?: string) => Promise<void>>(async () => {});
 
@@ -715,6 +750,7 @@ export default function App() {
     setProjects(sortProjects(pRes.projects));
     const sorted = sortThreads(tRes.threads);
     setThreads(sorted);
+    bootstrapLoadedRef.current = true;
     setSelectedThreadId((prev) => {
       if (prev && sorted.some((t) => t.id === prev && !t.archived)) return prev;
       // Opened from a push notification: /?thread=<id>
@@ -806,7 +842,7 @@ export default function App() {
         });
         if (show) {
           showDesktopNotification(n.title, n.body, () => {
-            if (data.threadId) setSelectedThreadId(data.threadId);
+            if (data.threadId) stableHandlersRef.current.handleSelectThread(data.threadId);
           });
         }
       } catch {
@@ -816,7 +852,9 @@ export default function App() {
     // A push notification was tapped while Bridge was already open
     const onSwMessage = (ev: MessageEvent) => {
       const msg = ev.data as { type?: string; threadId?: string | null };
-      if (msg?.type === "bridge:open-thread" && msg.threadId) setSelectedThreadId(msg.threadId);
+      if (msg?.type === "bridge:open-thread" && msg.threadId) {
+        stableHandlersRef.current.handleSelectThread(msg.threadId);
+      }
     };
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
     return () => {
@@ -828,7 +866,18 @@ export default function App() {
   }, [streamReconnectKey]);
 
   useEffect(() => {
-    void loadBootstrap();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    let cancelled = false;
+    const runBootstrap = () => {
+      void loadBootstrap().catch(() => {
+        if (cancelled || bootstrapLoadedRef.current) return;
+        const delay = Math.min(2000 * 2 ** attempt, 16_000);
+        attempt += 1;
+        retryTimer = setTimeout(runBootstrap, delay);
+      });
+    };
+    runBootstrap();
     const timer = setInterval(() => {
       if (document.hidden) return;
       void api
@@ -846,21 +895,33 @@ export default function App() {
         })
         .catch(() => {});
     }, 15_000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      clearInterval(timer);
+    };
   }, [loadBootstrap]);
 
-  const loadThreadDetail = useCallback(async (id: string) => {
+  const DEFAULT_TURN_LIMIT = 60;
+
+  const loadThreadDetail = useCallback(async (id: string, opts?: { full?: boolean }) => {
     detailAbortRef.current?.abort();
     const ac = new AbortController();
     detailAbortRef.current = ac;
     const reqSeq = ++detailReqSeqRef.current;
     const tracker = { threadId: id, ids: new Set<string>() };
     inFlightSseTurnsRef.current = tracker;
+    const wantFull = Boolean(opts?.full || fullLoadedThreadsRef.current.has(id));
+    if (opts?.full) setLoadingMoreTurns(true);
 
     let detail: Awaited<ReturnType<typeof api.getThreadDetail>>;
     try {
-      detail = await api.getThreadDetail(id, ac.signal);
+      detail = await api.getThreadDetail(
+        id,
+        wantFull ? { signal: ac.signal } : { signal: ac.signal, turnLimit: DEFAULT_TURN_LIMIT }
+      );
     } catch (err) {
+      if (opts?.full && selectedThreadIdRef.current === id) setLoadingMoreTurns(false);
       if (ac.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
       throw err;
     }
@@ -873,7 +934,14 @@ export default function App() {
       inFlightSseTurnsRef.current = null;
     }
 
+    const nextHasMore = Boolean(detail.hasMoreTurns);
+    const nextTotal = detail.totalTurns ?? detail.turns.length;
+    if (!nextHasMore) fullLoadedThreadsRef.current.add(id);
+
     setThreadLoading(false);
+    setLoadingMoreTurns(false);
+    setHasMoreTurns(nextHasMore);
+    setTotalTurns(nextTotal);
     setActiveThread(detail.thread);
     setActiveProject(detail.project);
     let mergedSnapshot = detail.turns;
@@ -903,6 +971,8 @@ export default function App() {
       thread: detail.thread,
       project: detail.project,
       turns: mergedSnapshot,
+      totalTurns: nextTotal,
+      hasMoreTurns: nextHasMore,
       handoffs: detail.handoffs,
       links: nextLinks,
       decisionFlags: nextFlags,
@@ -977,13 +1047,17 @@ export default function App() {
     }
   }, [turns, selectedThreadId]);
 
-  // Warm the top 5 Cmd+1..5 threads sequentially in idle time so even the first shortcut switch is instant
+  // Warm the top 5 Cmd+1..5 threads sequentially on local desktop only.
+  // On remote Tailscale / mobile connections, avoid saturating HTTP/1.1 slots and DERP bandwidth with multi-thread prefetches.
   const topWarmKey = orderedVisibleThreads
     .slice(0, 5)
     .map((th) => th.id)
     .join("|");
   useEffect(() => {
     if (!topWarmKey) return;
+    const h = window.location.hostname;
+    const isLocalHost = h === "127.0.0.1" || h === "localhost" || h === "::1";
+    if (!isLocalHost || window.innerWidth < 900) return;
     let cancelled = false;
     const ids = topWarmKey.split("|");
     const timer = setTimeout(() => {
@@ -993,7 +1067,7 @@ export default function App() {
           if (id === selectedThreadIdRef.current) continue;
           if (threadDetailCacheRef.current.has(id)) continue;
           try {
-            const detail = await api.getThreadDetail(id);
+            const detail = await api.getThreadDetail(id, { turnLimit: DEFAULT_TURN_LIMIT, silent: true });
             if (cancelled) return;
             const cache = threadDetailCacheRef.current;
             if (!cache.has(id)) {
@@ -1001,6 +1075,8 @@ export default function App() {
                 thread: detail.thread,
                 project: detail.project,
                 turns: detail.turns,
+                totalTurns: detail.totalTurns ?? detail.turns.length,
+                hasMoreTurns: Boolean(detail.hasMoreTurns),
                 handoffs: detail.handoffs,
                 links: detail.links ?? [],
                 decisionFlags: detail.decisionFlags ?? [],
@@ -1028,6 +1104,9 @@ export default function App() {
       detailAbortRef.current?.abort();
       loadedTurnsThreadIdRef.current = null;
       setThreadLoading(false);
+      setLoadingMoreTurns(false);
+      setHasMoreTurns(false);
+      setTotalTurns(undefined);
       setActiveThread(null);
       setActiveProject(null);
       setTurns([]);
@@ -1039,6 +1118,9 @@ export default function App() {
       if (cached) {
         loadedTurnsThreadIdRef.current = selectedThreadId;
         setThreadLoading(false);
+        setLoadingMoreTurns(false);
+        setHasMoreTurns(Boolean(cached.hasMoreTurns));
+        setTotalTurns(cached.totalTurns ?? cached.turns.length);
         setActiveThread(cached.thread);
         setActiveProject(cached.project);
         setTurns(cached.turns);
@@ -1046,6 +1128,8 @@ export default function App() {
         setSessionLinks(cached.links);
       } else {
         setThreadLoading(true);
+        setHasMoreTurns(false);
+        setTotalTurns(undefined);
       }
     }
     void loadThreadDetail(selectedThreadId).catch(() => {
@@ -1144,6 +1228,23 @@ export default function App() {
     }
     setBandItems((prev) => prev.filter((item) => item.threadId === selectedThreadId));
     const es = new EventSource(`/api/threads/${selectedThreadId}/stream`);
+    // Like the global stream: the browser retries a dropped connection itself but gives up after a refused answer
+    // (a 403 right after wake). A closed stream is recreated with a growing delay, and whatever it missed is reloaded.
+    let streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    es.onopen = () => {
+      threadStreamRetryRef.current = 0;
+      if (threadStreamStaleRef.current) {
+        threadStreamStaleRef.current = false;
+        void loadThreadDetail(selectedThreadId).catch(() => {});
+      }
+    };
+    es.onerror = () => {
+      threadStreamStaleRef.current = true;
+      if (es.readyState !== es.CLOSED || streamRetryTimer) return;
+      const delay = Math.min(1000 * 2 ** threadStreamRetryRef.current, 30_000);
+      threadStreamRetryRef.current += 1;
+      streamRetryTimer = setTimeout(() => setThreadStreamKey((k) => k + 1), delay);
+    };
 
     // Batch streaming delta / thinking_delta chunks at ~15fps (65ms) to cut full-tree markdown re-renders by ~75%
     const pendingDeltas = new Map<string, string>();
@@ -1451,10 +1552,11 @@ export default function App() {
         }
       }
       if (missingTurnSyncTimer !== null) clearTimeout(missingTurnSyncTimer);
+      if (streamRetryTimer !== null) clearTimeout(streamRetryTimer);
       es.close();
       setPendingPermissions([]);
     };
-  }, [selectedThreadId, streamReconnectKey, loadThreadDetail]);
+  }, [selectedThreadId, streamReconnectKey, threadStreamKey, loadThreadDetail]);
 
   // Track client-side run start timestamps as fallback when server runStartedAt is absent
   useEffect(() => {
@@ -1551,6 +1653,12 @@ export default function App() {
       setRunning(Boolean(cachedThread.running));
       wasRunningRef.current = Boolean(cachedThread.running);
       setRunStage("");
+    } else if (!cachedThread && activeThread?.id !== id) {
+      // Clear stale activeThread while an uncached thread detail is loading so composer cannot send to the old session.
+      setActiveThread(null);
+      setRunning(false);
+      wasRunningRef.current = false;
+      setRunStage("");
     }
     if (!alreadySelected) {
       if (cachedDetail) {
@@ -1614,8 +1722,9 @@ export default function App() {
     });
     setProjects((prev) => [res.project, ...prev.filter((p) => p.id !== res.project.id)]);
     setThreads((prev) => sortThreads([tRes.thread, ...prev]));
-    setSelectedThreadId(tRes.thread.id);
-    setViewMode("all");
+    setActiveProject(res.project);
+    setActiveThread(tRes.thread);
+    handleSelectThread(tRes.thread.id, "all");
   };
 
   const handleUpdateProject = async (
@@ -1638,13 +1747,21 @@ export default function App() {
         return nextMap;
       });
     }
-    setThreads((prev) => {
-      const next = prev.filter((t) => t.project_id !== id);
-      if (activeProject?.id === id) {
-        setSelectedThreadId(next[0]?.id ?? null);
+    const nextThreads = threads.filter((t) => t.project_id !== id);
+    setThreads((prev) => prev.filter((t) => t.project_id !== id));
+    if (activeProject?.id === id) {
+      const fallback = nextThreads[0];
+      if (fallback) {
+        handleSelectThread(fallback.id);
+      } else {
+        selectedThreadIdRef.current = null;
+        setSelectedThreadId(null);
+        setActiveThread(null);
+        setActiveProject(null);
+        setTurns([]);
+        setHandoffs([]);
       }
-      return next;
-    });
+    }
   };
 
   const handleReorderProjects = async (orderedProjectIds: string[]) => {
@@ -1679,8 +1796,8 @@ export default function App() {
       use_worktree: useWorktree,
     });
     setThreads((prev) => sortThreads([res.thread, ...prev]));
-    setSelectedThreadId(res.thread.id);
-    setViewMode("all");
+    setActiveThread(res.thread);
+    handleSelectThread(res.thread.id, "all");
   };
 
   const handleCreateFreshFromCurrent = async (customTitle?: string) => {
@@ -1700,8 +1817,8 @@ export default function App() {
       claude_perm_mode: activeThread.claude_perm_mode,
     });
     setThreads((prev) => sortThreads([res.thread, ...prev]));
-    setSelectedThreadId(res.thread.id);
-    setViewMode("all");
+    setActiveThread(res.thread);
+    handleSelectThread(res.thread.id, "all");
   };
 
   const handleRenameThread = async (id: string, title: string) => {
@@ -1719,11 +1836,11 @@ export default function App() {
   const handleToggleArchive = async (id: string, nextArchived: boolean) => {
     const res = await api.updateThread(id, { archived: nextArchived });
     setThreads((prev) => sortThreads(prev.map((t) => (t.id === id ? res.thread : t))));
-    if (activeThread?.id === id) {
+    if (selectedThreadIdRef.current === id) {
       setActiveThread(res.thread);
       if (nextArchived) {
         const nextActive = threads.find((t) => t.id !== id && !t.archived);
-        if (nextActive) setSelectedThreadId(nextActive.id);
+        if (nextActive) handleSelectThread(nextActive.id);
       }
     }
   };
@@ -1739,27 +1856,89 @@ export default function App() {
   };
 
   const handleDeleteThread = async (id: string) => {
-    await api.deleteThread(id);
+    const target = threads.find((th) => th.id === id) ?? (activeThread?.id === id ? activeThread : null);
+    const label = target?.title?.trim() || id.slice(0, 8);
+    const firstMsg = target?.worktree_path
+      ? t(
+          `"${label}" 세션을 삭제할까요? 대화 기록과 연결된 워크트리가 함께 제거됩니다.`,
+          `Delete session "${label}"? Conversation history and its worktree will be removed.`
+        )
+      : t(
+          `"${label}" 세션을 삭제할까요? 삭제한 대화 기록은 되돌릴 수 없습니다.`,
+          `Delete session "${label}"? Deleted conversation history cannot be undone.`
+        );
+    if (!window.confirm(firstMsg)) return;
+
+    setErrorBanner("");
+    try {
+      try {
+        await api.deleteThread(id);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && err.data.code === "worktree_dirty") {
+          const changedFiles = Number(err.data.changedFiles ?? 0);
+          const unmergedCommits = Number(err.data.unmergedCommits ?? 0);
+          const partsKo: string[] = [];
+          const partsEn: string[] = [];
+          if (changedFiles > 0) {
+            partsKo.push(`미커밋 변경 파일 ${changedFiles}개`);
+            partsEn.push(`${changedFiles} uncommitted file(s)`);
+          }
+          if (unmergedCommits > 0) {
+            partsKo.push(`미병합 커밋 ${unmergedCommits}개`);
+            partsEn.push(`${unmergedCommits} unmerged commit(s)`);
+          }
+          const detailKo = partsKo.length > 0 ? `${partsKo.join(", ")}가` : "정리되지 않은 변경 사항이";
+          const detailEn = partsEn.length > 0 ? partsEn.join(", ") : "uncommitted or unmerged changes";
+          const forceConfirm = window.confirm(
+            t(
+              `"${label}" 워크트리에 ${detailKo} 있습니다. 강제로 삭제하면 이 변경 사항이 영구 손실됩니다. 그래도 삭제할까요?`,
+              `The worktree for "${label}" has ${detailEn}. Force deleting will permanently discard them. Delete anyway?`
+            )
+          );
+          if (!forceConfirm) return;
+          await api.deleteThread(id, { force: true });
+        } else {
+          throw err;
+        }
+      }
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : t("세션 삭제 실패", "Failed to delete session"));
+      return;
+    }
+
+    threadDetailCacheRef.current.delete(id);
     setDrawerByThread((map) => {
       if (!(id in map)) return map;
       const nextMap = { ...map };
       delete nextMap[id];
       return nextMap;
     });
-    setThreads((prev) => {
-      const next = prev.filter((th) => th.id !== id);
-      if (selectedThreadId === id) setSelectedThreadId(next[0]?.id ?? null);
-      return next;
-    });
+    const remaining = threads.filter((th) => th.id !== id);
+    setThreads((prev) => prev.filter((th) => th.id !== id));
+    if (selectedThreadIdRef.current === id) {
+      const next = remaining.find((th) => !th.archived) ?? remaining[0];
+      if (next) {
+        handleSelectThread(next.id);
+      } else {
+        selectedThreadIdRef.current = null;
+        setSelectedThreadId(null);
+        setActiveThread(null);
+        setTurns([]);
+        setHandoffs([]);
+      }
+    }
   };
 
   const handleUpdateThread = async (patch: Parameters<typeof api.updateThread>[1]) => {
     if (!activeThread) return;
+    const targetId = activeThread.id;
     setErrorBanner("");
     try {
-      const res = await api.updateThread(activeThread.id, patch);
-      setActiveThread(res.thread);
+      const res = await api.updateThread(targetId, patch);
       setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
+      if (selectedThreadIdRef.current === targetId) {
+        setActiveThread(res.thread);
+      }
     } catch (ex) {
       setErrorBanner(ex instanceof Error ? ex.message : t("설정 변경 실패", "Failed to update settings"));
     }
@@ -1769,9 +1948,10 @@ export default function App() {
     prompt: string,
     target: "primary" | "verifier",
     attachments: string[],
-    opts?: { steer?: boolean; interrupt?: boolean }
+    opts?: { steer?: boolean; interrupt?: boolean; clientMessageId?: string }
   ): Promise<boolean> => {
-    if (!activeThread) return false;
+    if (!activeThread || activeThread.id !== selectedThreadIdRef.current) return false;
+    const targetId = activeThread.id;
     setPinRequest((n) => n + 1);
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
       void Notification.requestPermission().catch(() => {});
@@ -1787,19 +1967,29 @@ export default function App() {
     } else {
       setErrorBanner("");
     }
-    if (rewindUndo?.threadId === activeThread.id) {
+    if (rewindUndo?.threadId === targetId) {
       setRewindUndo(null);
       setInfoBanner("");
     }
     try {
-      await api.sendMessage(activeThread.id, {
+      const res = await api.sendMessage(targetId, {
         prompt,
         target,
         autoVerify: activeThread.mode === "pair" && Boolean(activeThread.auto_verify),
         attachments: attachments.length > 0 ? attachments : undefined,
         steer: opts?.steer,
         interrupt: opts?.interrupt,
+        // The composer keeps this id while a draft that came back after a failed send stays untouched
+        clientMessageId: opts?.clientMessageId ?? newClientMessageId(),
       });
+      if (res.duplicate && selectedThreadIdRef.current === targetId) {
+        setInfoBanner(
+          t(
+            "앞서 보낸 메시지가 이미 전달되어 있어 다시 보내지 않았습니다.",
+            "The earlier send had already arrived, so it was not sent again."
+          )
+        );
+      }
       return true;
     } catch (ex) {
       // An unreachable server has its own banner, and the composer gets the text back
@@ -1840,18 +2030,21 @@ export default function App() {
 
   const handleRewind = async (turnId: string) => {
     if (!activeThread) return;
+    const targetId = activeThread.id;
     setErrorBanner("");
     try {
-      const res = await api.rewindThread(activeThread.id, turnId);
-      setActiveThread(res.thread);
+      const res = await api.rewindThread(targetId, turnId);
+      threadDetailCacheRef.current.delete(targetId);
       setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
+      if (selectedThreadIdRef.current !== targetId) return;
+      setActiveThread(res.thread);
       setTurns(res.turns);
       setHandoffs(res.handoffs);
       setRunning(false);
       setRunStage("");
       setComposerPrefill({ text: res.restoredPrompt, nonce: Date.now() });
       setRewindUndo({
-        threadId: activeThread.id,
+        threadId: targetId,
         undoToken: res.undoToken,
         removedCount: res.removedCount,
       });
@@ -1862,23 +2055,30 @@ export default function App() {
         )
       );
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : t("메시지 되돌리기 실패", "Failed to rewind conversation"));
+      if (selectedThreadIdRef.current === targetId) {
+        setErrorBanner(ex instanceof Error ? ex.message : t("메시지 되돌리기 실패", "Failed to rewind conversation"));
+      }
     }
   };
 
   const handleUndoRewind = async () => {
     if (!activeThread || !rewindUndo || rewindUndo.threadId !== activeThread.id) return;
+    const targetId = activeThread.id;
     setErrorBanner("");
     try {
-      const res = await api.undoRewindThread(activeThread.id, rewindUndo.undoToken);
-      setActiveThread(res.thread);
+      const res = await api.undoRewindThread(targetId, rewindUndo.undoToken);
+      threadDetailCacheRef.current.delete(targetId);
       setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
+      if (selectedThreadIdRef.current !== targetId) return;
+      setActiveThread(res.thread);
       setTurns(res.turns);
       setHandoffs(res.handoffs);
       setRewindUndo(null);
       setInfoBanner(t("되돌리기를 취소해 원래 대화를 복원했습니다.", "Undid rewind and restored the original conversation."));
     } catch (ex) {
-      setErrorBanner(ex instanceof Error ? ex.message : t("되돌리기 취소 실패", "Failed to undo rewind"));
+      if (selectedThreadIdRef.current === targetId) {
+        setErrorBanner(ex instanceof Error ? ex.message : t("되돌리기 취소 실패", "Failed to undo rewind"));
+      }
     }
   };
 
@@ -2349,7 +2549,7 @@ export default function App() {
       prompt: string,
       target: "primary" | "verifier",
       attachments: string[],
-      opts?: { steer?: boolean; interrupt?: boolean }
+      opts?: { steer?: boolean; interrupt?: boolean; clientMessageId?: string }
     ) => stableHandlersRef.current.handleSend(prompt, target, attachments, opts),
     []
   );
@@ -2697,6 +2897,20 @@ export default function App() {
     setSidebarCollapsed(!shouldOpen);
   };
 
+  // Shown with or without an open session: an offline Home Screen app opens from cache before anything has loaded
+  const connBanner = conn.down ? (
+    <div className="error-banner conn-banner" role="status">
+      <span>
+        {t(
+          "Mac에 연결할 수 없습니다. 잠자기 중이거나 Tailscale이 꺼져 있을 수 있습니다.",
+          "Cannot reach your Mac. It may be asleep, or Tailscale may be off."
+        )}
+        {conn.lastOkAt &&
+          ` ${t("마지막 연결", "Last connected")} ${new Date(conn.lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`}
+      </span>
+    </div>
+  ) : null;
+
   return (
     <div
       ref={shellRef}
@@ -2815,20 +3029,6 @@ export default function App() {
                     {activeThread.worktree_branch ? ` (${activeThread.worktree_branch})` : ""}
                   </span>
                 )}
-                {activeThread.compacting && (
-                  <span
-                    className="topbar-compact-pill"
-                    role="status"
-                    title={t("문맥 자동 압축이 진행 중입니다", "Context compaction is in progress")}
-                  >
-                    <Minimize2 size={11} className="compact-spin-icon" />
-                    <span>
-                      {activeThread.compacting.reason === "manual"
-                        ? t("압축 중", "Compacting")
-                        : t("자동 압축 중", "Auto-compacting")}
-                    </span>
-                  </span>
-                )}
                 {topbarTokenLabel && (
                   <button
                     type="button"
@@ -2924,7 +3124,7 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="icon-btn topbar-desktop-only"
                   onClick={toggleLang}
                   title={t("영어로 전환 (KO / EN)", "Switch to Korean (KO / EN)")}
                   aria-label={t("언어 전환", "Switch language")}
@@ -2936,7 +3136,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className={`icon-btn ${boardOpen ? "active" : ""}`}
+                  className={`icon-btn topbar-desktop-only ${boardOpen ? "active" : ""}`}
                   onClick={() => setBoardOpen((v) => !v)}
                   title={t("통합 세션 보드 및 예약 작업 (Cmd+Shift+M)", "Session board and schedules (Cmd+Shift+M)")}
                 >
@@ -2944,12 +3144,62 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className={`icon-btn ${threadSearchOpen ? "active" : ""}`}
+                  className={`icon-btn topbar-desktop-only ${threadSearchOpen ? "active" : ""}`}
                   onClick={() => setThreadSearchOpen((v) => !v)}
                   title={t("대화 내 검색 (Cmd+F)", "Search in conversation (Cmd+F)")}
                 >
                   <Search size={14} />
                 </button>
+                {/* Phones: the title gets the room, board and search move into one menu, language lives in Settings */}
+                <div className="topbar-more">
+                  <button
+                    type="button"
+                    className={`icon-btn ${topbarMoreOpen || boardOpen || threadSearchOpen ? "active" : ""}`}
+                    onClick={() => setTopbarMoreOpen((v) => !v)}
+                    title={t("더보기", "More")}
+                    aria-label={t("더보기", "More")}
+                    aria-haspopup="menu"
+                    aria-expanded={topbarMoreOpen}
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                  {topbarMoreOpen && (
+                    <>
+                      <button
+                        type="button"
+                        className="topbar-more-backdrop"
+                        aria-label={t("닫기", "Close")}
+                        onClick={() => setTopbarMoreOpen(false)}
+                      />
+                      <div className="topbar-more-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={boardOpen ? "active" : ""}
+                          onClick={() => {
+                            setTopbarMoreOpen(false);
+                            setBoardOpen((v) => !v);
+                          }}
+                        >
+                          <LayoutGrid size={15} />
+                          <span>{t("세션 보드와 예약 작업", "Session board and schedules")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={threadSearchOpen ? "active" : ""}
+                          onClick={() => {
+                            setTopbarMoreOpen(false);
+                            setThreadSearchOpen((v) => !v);
+                          }}
+                        >
+                          <Search size={15} />
+                          <span>{t("대화 내 검색", "Search in conversation")}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
                   className={`icon-btn ${drawerOpen ? "active" : ""}`}
@@ -3033,18 +3283,7 @@ export default function App() {
               </div>
             )}
 
-            {conn.down && (
-              <div className="error-banner conn-banner" role="status">
-                <span>
-                  {t(
-                    "Mac에 연결할 수 없습니다. 잠자기 중이거나 Tailscale이 꺼져 있을 수 있습니다.",
-                    "Cannot reach your Mac. It may be asleep, or Tailscale may be off."
-                  )}
-                  {conn.lastOkAt &&
-                    ` ${t("마지막 연결", "Last connected")} ${new Date(conn.lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`}
-                </span>
-              </div>
-            )}
+            {connBanner}
 
             {errorBanner && !(conn.down && errorBanner === new NetworkError().message) && (
               <div className="error-banner">
@@ -3084,19 +3323,21 @@ export default function App() {
 
             <div className="workspace-body">
               {boardOpen ? (
-                <Suspense fallback={<div className="empty-state">{t("세션 보드를 불러오는 중...", "Loading session board...")}</div>}>
-                  <LazyMissionBoard
-                    projects={projects}
-                    onSelectThread={(id) => handleSelectThread(id)}
-                    onOpenThreadDiff={(id) => {
-                      handleSelectThread(id);
-                      setDrawerOpen(true);
-                      setDrawerTab("diff");
-                      void refreshGit(undefined, id);
-                    }}
-                    onClose={() => setBoardOpen(false)}
-                  />
-                </Suspense>
+                <ChunkErrorBoundary label={t("세션 보드", "Session board")} onClose={() => setBoardOpen(false)}>
+                  <Suspense fallback={<div className="empty-state">{t("세션 보드를 불러오는 중...", "Loading session board...")}</div>}>
+                    <LazyMissionBoard
+                      projects={projects}
+                      onSelectThread={(id) => handleSelectThread(id)}
+                      onOpenThreadDiff={(id) => {
+                        handleSelectThread(id);
+                        setDrawerOpen(true);
+                        setDrawerTab("diff");
+                        void refreshGit(undefined, id);
+                      }}
+                      onClose={() => setBoardOpen(false)}
+                    />
+                  </Suspense>
+                </ChunkErrorBoundary>
               ) : (
                 <section className="chat-column">
                   <ThreadView
@@ -3106,6 +3347,12 @@ export default function App() {
                     viewMode={viewMode}
                     running={running}
                     loading={threadLoading}
+                    hasMoreTurns={hasMoreTurns}
+                    totalTurns={totalTurns}
+                    loadingMoreTurns={loadingMoreTurns}
+                    onLoadAllTurns={() => {
+                      if (activeThread) void loadThreadDetail(activeThread.id, { full: true }).catch(() => {});
+                    }}
                     searchQuery={threadSearchOpen ? threadSearchQuery : ""}
                     activeSearchIndex={searchMatchIdx}
                     onSearchCountChange={setSearchMatchCount}
@@ -3294,6 +3541,7 @@ export default function App() {
                 </button>
               </div>
             </header>
+            {connBanner}
             <div className="empty-state">
               <h2>{t("세션을 선택하거나 새로 만들어 주세요", "Select a session or create a new one")}</h2>
               <div>
@@ -3329,17 +3577,19 @@ export default function App() {
       </main>
 
       {goPalette.open && (
-        <Suspense fallback={null}>
-          <LazyGoPalette
-            open={goPalette.open}
-            initialQuery={goPalette.query}
-            threads={threads}
-            projects={projects}
-            selectedThreadId={selectedThreadId}
-            onSelect={(id) => handleSelectThread(id)}
-            onClose={() => setGoPalette({ open: false, query: "" })}
-          />
-        </Suspense>
+        <ChunkErrorBoundary label={t("빠른 이동", "Go palette")} onClose={() => setGoPalette({ open: false, query: "" })}>
+          <Suspense fallback={null}>
+            <LazyGoPalette
+              open={goPalette.open}
+              initialQuery={goPalette.query}
+              threads={threads}
+              projects={projects}
+              selectedThreadId={selectedThreadId}
+              onSelect={(id) => handleSelectThread(id)}
+              onClose={() => setGoPalette({ open: false, query: "" })}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
       <FileContextMenuHost />
       {settingsOpen && (

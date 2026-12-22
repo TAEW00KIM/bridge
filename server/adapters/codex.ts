@@ -10,6 +10,29 @@ import {
   describeSpawnError,
 } from "./proc.js";
 
+/** Full arguments of a Codex item, so loop detection and auto-verify do not compare the shortened label. */
+export function codexToolSignature(itemType: string, item: Record<string, unknown>): string | undefined {
+  if (itemType === "command_execution" && typeof item.command === "string") {
+    return item.command.replace(/\s+/g, " ").trim().slice(0, 200) || undefined;
+  }
+  if (itemType === "file_change" && Array.isArray(item.changes)) {
+    const paths = item.changes
+      .map((ch) => (ch && typeof ch === "object" ? (ch as { path?: unknown }).path : undefined))
+      .filter((p): p is string => typeof p === "string" && p.length > 0);
+    return paths.length > 0 ? paths.join(", ").slice(0, 240) : undefined;
+  }
+  if (itemType === "mcp_tool_call") {
+    let args = "";
+    try {
+      args = JSON.stringify(item.arguments ?? "") ?? "";
+    } catch {
+      args = "";
+    }
+    return `${String(item.server ?? "")}/${String(item.tool ?? "")}|${args}`.slice(0, 240);
+  }
+  return undefined;
+}
+
 export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
   const codexBin = process.env.CODEX_BIN || "codex";
   const isReadOnly = opts.role === "verifier" || opts.readOnly;
@@ -106,7 +129,7 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
 
     const timeoutTimer = setTimeout(() => {
       isError = true;
-      errorMessage = "Codex 실행 시간이 10분을 초과해 중단했습니다.";
+      errorMessage = `Codex 실행 시간이 ${Math.round(turnTimeoutMs() / 60_000)}분을 초과해 중단했습니다.`;
       killProcessGroup(child);
     }, turnTimeoutMs());
     timeoutTimer.unref?.();
@@ -176,6 +199,7 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
               : itemType === "mcp_tool_call" && typeof item.tool === "string"
                 ? `MCP: ${item.tool}`
                 : itemType;
+          const signature = codexToolSignature(itemType, item);
           const existing = toolMap.get(itemId);
           if (!existing) {
             const t: ToolEventItem = {
@@ -183,12 +207,14 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
               name: itemType,
               summary,
               status,
+              signature,
             };
             toolMap.set(itemId, t);
             toolEvents.push(t);
             opts.onTool?.(t);
           } else {
             existing.status = status;
+            if (signature) existing.signature = signature;
             opts.onTool?.({ ...existing });
           }
         }

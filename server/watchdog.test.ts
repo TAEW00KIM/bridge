@@ -1,10 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { evaluateTurnWatchdog } from "./watchdog.js";
+import { buildToolSignature, evaluateTurnWatchdog } from "./watchdog.js";
 import type { ToolEventItem } from "./types.js";
 
-function tool(id: number, name: string, summary: string, status: ToolEventItem["status"] = "done"): ToolEventItem {
-  return { id: `t-${id}`, name, summary, status };
+function tool(
+  id: number,
+  name: string,
+  summary: string,
+  status: ToolEventItem["status"] = "done",
+  signature?: string,
+): ToolEventItem {
+  return { id: `t-${id}`, name, summary, status, signature };
 }
 
 describe("deterministic turn watchdog", () => {
@@ -30,18 +36,93 @@ describe("deterministic turn watchdog", () => {
     assert.equal(alert2.reason, "repeated_error");
   });
 
-  it("flags identical tool repetition (5+ in recent 10)", () => {
-    const tools = [
+  it("flags genuine identical tool repetition (5 consecutive or 6 in last 12 without edits)", () => {
+    const consecutiveTools = [
       tool(1, "Grep", "Grep: missingSymbol"),
       tool(2, "Grep", "Grep: missingSymbol"),
-      tool(3, "Read", "파일 읽기: app.ts"),
+      tool(3, "Grep", "Grep: missingSymbol"),
+      tool(4, "Grep", "Grep: missingSymbol"),
+      tool(5, "Grep", "Grep: missingSymbol"),
+    ];
+    const alertConsecutive = evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-3a", tools: consecutiveTools });
+    assert.ok(alertConsecutive);
+    assert.equal(alertConsecutive.reason, "repeated_tool");
+
+    const windowedTools = [
+      tool(1, "Grep", "Grep: missingSymbol"),
+      tool(2, "Read", "파일 읽기: app.ts"),
+      tool(3, "Grep", "Grep: missingSymbol"),
       tool(4, "Grep", "Grep: missingSymbol"),
       tool(5, "Grep", "Grep: missingSymbol"),
       tool(6, "Grep", "Grep: missingSymbol"),
+      tool(7, "Grep", "Grep: missingSymbol"),
     ];
-    const alert = evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-3", tools });
-    assert.ok(alert);
-    assert.equal(alert.reason, "repeated_tool");
+    const alertWindow = evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-3b", tools: windowedTools });
+    assert.ok(alertWindow);
+    assert.equal(alertWindow.reason, "repeated_tool");
+  });
+
+  it("does not false-positive when reading distinct output.txt paths or paginated chunks", () => {
+    const distinctSteps = Array.from({ length: 8 }, (_, i) =>
+      tool(
+        i + 1,
+        "read_file",
+        "파일 읽기: output.txt",
+        "done",
+        buildToolSignature("read_file", { Path: `/tmp/.system_generated/steps/${100 + i}/output.txt` }),
+      ),
+    );
+    assert.equal(evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-out-1", tools: distinctSteps }), null);
+
+    const paginated = Array.from({ length: 8 }, (_, i) =>
+      tool(
+        i + 1,
+        "read_file",
+        "파일 읽기: output.txt",
+        "done",
+        buildToolSignature("read_file", {
+          Path: "/tmp/.system_generated/steps/100/output.txt",
+          StartLine: i * 800 + 1,
+          EndLine: (i + 1) * 800,
+        }),
+      ),
+    );
+    assert.equal(evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-out-2", tools: paginated }), null);
+
+    const numberedFallback = Array.from({ length: 6 }, (_, i) =>
+      tool(i + 1, "Read", `파일 읽기: step-${i + 1}.txt`, "done"),
+    );
+    assert.equal(evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-num", tools: numberedFallback }), null);
+
+    // Repeated successful reads of the same log/transcript file (e.g. transcript.jsonl) should not warn
+    const repeatedTranscriptReads = Array.from({ length: 8 }, (_, i) =>
+      tool(i + 1, "read_file", "파일 읽기: transcript.jsonl", "done"),
+    );
+    assert.equal(
+      evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-transcript", tools: repeatedTranscriptReads }),
+      null,
+    );
+  });
+
+  it("does not false-positive on iterative edit-and-test cycles or repeated successful edits", () => {
+    const tddLoop = [
+      tool(1, "Edit", "파일 수정: app.ts"),
+      tool(2, "Bash", "Bash: npm test"),
+      tool(3, "Edit", "파일 수정: app.ts"),
+      tool(4, "Bash", "Bash: npm test"),
+      tool(5, "Edit", "파일 수정: app.ts"),
+      tool(6, "Bash", "Bash: npm test"),
+      tool(7, "Edit", "파일 수정: app.ts"),
+      tool(8, "Bash", "Bash: npm test"),
+      tool(9, "Edit", "파일 수정: app.ts"),
+      tool(10, "Bash", "Bash: npm test"),
+    ];
+    assert.equal(evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-tdd", tools: tddLoop }), null);
+
+    const repeatedEdits = Array.from({ length: 6 }, (_, i) =>
+      tool(i + 1, "edit_file", "파일 수정: index.html", "done"),
+    );
+    assert.equal(evaluateTurnWatchdog({ threadId: "th-1", turnId: "turn-edits", tools: repeatedEdits }), null);
   });
 
   it("flags long no-edit spin with errors, but does not false-positive on healthy diverse research", () => {
