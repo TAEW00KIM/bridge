@@ -90,7 +90,7 @@ function createTestHistoryDb(dir: string): string {
 const RULES = {
   companyRoots: ["Desktop/acme"],
   companyFolders: ["client work"],
-  groups: { club: { prefix: "club" }, UNIV: { prefix: "univ", alias: { 졸업논문: "thesis" } } },
+  groups: { club: { prefix: "club" }, COURSE: { prefix: "course", alias: { 기말과제: "final" } } },
   renames: { "old-name": "new-name" },
 };
 
@@ -99,7 +99,7 @@ test("mapHistoryProject applies the personal folder rules", () => {
   assert.equal(mapWithRules("/Users/me/Desktop/acme/web_app", loadHistoryProjectRules("/no/such/file")).org, "personal");
   assert.equal(mapHistoryProject("/private/tmp/claude-501/-Users-me-Desktop-acme-web-app/x").project, "web-app");
   assert.deepEqual(mapHistoryProject("/Users/me/Desktop/client work/a"), { org: "company", project: "client-work", isMainHub: false });
-  assert.equal(mapHistoryProject("/Users/me/Desktop/UNIV/졸업논문").project, "univ-thesis");
+  assert.equal(mapHistoryProject("/Users/me/Desktop/COURSE/기말과제").project, "course-final");
   assert.deepEqual(mapHistoryProject("/Users/me/Desktop"), {
     org: "personal",
     project: "desktop",
@@ -256,6 +256,26 @@ test("loadHistoryDecisionsBlock skips Claude fresh starts (hook handles both Mai
     assert.match(afterCompact.block, /\(검토 대기\)/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("decisions of one day keep the order of the log, most important first", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-history-order-"));
+  try {
+    const dbPath = createTestHistoryDb(dir);
+    const db = new DatabaseSync(dbPath);
+    const insert = db.prepare("INSERT INTO records (id, source, kind, org, project, ts, text, meta) VALUES (?, 'decision', 'summary', 'personal', ?, ?, ?, '{}')");
+    for (const n of [1, 2, 3]) insert.run(`day-${n}`, "order-app", "2026-12-22T12:00:00+09:00", `결정: ${n}번째로 중요한 일`);
+    insert.run("day-before", "order-app", "2026-12-20T12:00:00+09:00", "결정: 그제 정한 일");
+    db.close();
+    for (const cwd of ["/Users/x/Desktop/Projects/order-app", "/Users/x/Desktop"]) {
+      const { block } = loadHistoryDecisionsBlock({ cwd, provider: "agy", dbPath, env: { BRIDGE_HISTORY_WIKI: "off" } });
+      const at = ["1번째로", "2번째로", "3번째로", "그제 정한"].map((t) => block.indexOf(t));
+      assert.ok(at.every((i) => i >= 0), `${cwd}: ${at}`);
+      assert.deepEqual(at, [...at].sort((a, b) => a - b), cwd);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

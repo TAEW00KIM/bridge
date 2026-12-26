@@ -9,6 +9,24 @@ export type BusySendMode = "steer" | "queue" | "interrupt";
 export type CliUpdateMode = "on" | "record" | "off";
 export type PushEvent = "done" | "error" | "permission" | "question" | "childReport";
 
+/** Rules every outside chat service follows (server/connectors). */
+export interface ConnectorSettings {
+  /** Ids of the people who may ask. Empty means nobody. */
+  allowedUsers: string[];
+  /** The bot that answers. */
+  botId: string;
+  /** Let work in 회사 group projects go out to the service. */
+  allowCompany: boolean;
+  /** Permission mode of conversations started there. Claude only. */
+  claudePermMode: ClaudePermMode;
+}
+
+export interface OtherMac {
+  name: string;
+  /** https://<mac>.<tailnet>.ts.net:<port> */
+  url: string;
+}
+
 export interface AppSettings {
   general: {
     defaultProvider: Provider | "auto";
@@ -36,6 +54,10 @@ export interface AppSettings {
   };
   runs: {
     turnTimeoutMinutes: number;
+    /** How long an approval or question stays open. Not counted in turnTimeoutMinutes. */
+    askWaitMinutes: number;
+    /** Runs cut off by a restart, a lost connection or a limit go on by themselves when that is safe (resume.ts). */
+    autoResume: boolean;
     warmClaudeWorkers: number;
     warmWorkerIdleMinutes: number;
   };
@@ -53,6 +75,25 @@ export interface AppSettings {
     sshHost: string;
     sshEndpoint: string;
     sshTokenPath: string;
+  };
+  slack: ConnectorSettings & {
+    enabled: boolean;
+    /** xoxb-, acts as the bot user */
+    botToken: string;
+    /** xapp- with connections:write, opens the socket */
+    appToken: string;
+  };
+  /** Speech to text (server/voice.ts). */
+  voice: {
+    geminiKey: string;
+    /** Let recordings made in sessions with company work go to Google. */
+    workSessions: boolean;
+  };
+  /** Which Mac this is and which others there are, to go from one Bridge to the next (docs/devices.md). */
+  macs: {
+    /** What the user calls this Mac. "" = just Bridge. */
+    name: string;
+    others: OtherMac[];
   };
   advanced: {
     cliUpdateMode: CliUpdateMode;
@@ -118,6 +159,8 @@ export function settingsDefaults(): AppSettings {
     },
     runs: {
       turnTimeoutMinutes: Math.max(10, envNum("BRIDGE_TURN_TIMEOUT_MINUTES", 180)),
+      askWaitMinutes: 30,
+      autoResume: true,
       warmClaudeWorkers: 4,
       warmWorkerIdleMinutes: 20,
     },
@@ -135,6 +178,18 @@ export function settingsDefaults(): AppSettings {
       sshEndpoint: envStr("BRIDGE_NOTIFY_SSH_ENDPOINT") || "https://127.0.0.1:3000/internal/notify",
       sshTokenPath: envStr("BRIDGE_NOTIFY_SSH_TOKEN_PATH"),
     },
+    slack: {
+      enabled: false,
+      botToken: "",
+      appToken: "",
+      allowedUsers: [],
+      botId: "",
+      allowCompany: false,
+      // Commands ask first, with buttons. "auto" would run them without asking anyone.
+      claudePermMode: "acceptEdits",
+    },
+    voice: { geminiKey: "", workSessions: false },
+    macs: { name: "", others: [] },
     advanced: {
       cliUpdateMode: cli === "0" ? "off" : cli === "record" ? "record" : "on",
       cliUpdateHours: Math.max(1, envNum("BRIDGE_CLI_UPDATE_HOURS", 6, 1)),
@@ -148,6 +203,9 @@ export function settingsDefaults(): AppSettings {
     },
   };
 }
+
+/** Google has changed the look of its keys before, so only what no key contains is refused. */
+const GEMINI_KEY = /^[A-Za-z0-9._-]{20,300}$/;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
@@ -169,6 +227,18 @@ function str(v: unknown, max = 500): string | undefined {
 function modelId(v: unknown): string | undefined {
   return typeof v === "string" && /^[A-Za-z0-9._:\-[\]]{1,80}$/.test(v.trim()) ? v.trim() : undefined;
 }
+
+/** Https on the tailnet only: the app and the phone send their key there. The port is written out. */
+export function macUrl(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const m = v.trim().toLowerCase().match(/^(?:https:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net)(?::(\d{1,5}))?\/?$/);
+  const port = Number(m?.[2] ?? 4174);
+  // 443: Bridge never listens there, and browsers leave it out when they write the address.
+  if (!m || port < 1 || port > 65535 || port === 443) return null;
+  return `https://${m[1]}:${port}`;
+}
+/** One line without control characters. */
+const macName = (v: unknown): string | undefined => str(typeof v === "string" ? v.replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ") : v, 24);
 
 /** Keep only known keys with valid values. Unknown or invalid values are dropped, never thrown. */
 export function sanitizePatch(raw: unknown): AppSettingsPatch {
@@ -209,6 +279,8 @@ export function sanitizePatch(raw: unknown): AppSettingsPatch {
 
   const r = isObj(raw.runs) ? raw.runs : {};
   put("runs", "turnTimeoutMinutes", num(r.turnTimeoutMinutes, 10, 1440));
+  put("runs", "askWaitMinutes", num(r.askWaitMinutes, 5, 120));
+  put("runs", "autoResume", bool(r.autoResume));
   put("runs", "warmClaudeWorkers", num(r.warmClaudeWorkers, 0, 8));
   put("runs", "warmWorkerIdleMinutes", num(r.warmWorkerIdleMinutes, 1, 240));
 
@@ -235,6 +307,36 @@ export function sanitizePatch(raw: unknown): AppSettingsPatch {
   const ep = str(n.sshEndpoint, 1000);
   if (ep !== undefined && (ep === "" || /^https?:\/\//i.test(ep))) put("notify", "sshEndpoint", ep);
   put("notify", "sshTokenPath", str(n.sshTokenPath, 500));
+
+  const sl = isObj(raw.slack) ? raw.slack : {};
+  put("slack", "enabled", bool(sl.enabled));
+  for (const [key, shape] of [["botToken", /^xoxb-[A-Za-z0-9-]{8,300}$/], ["appToken", /^xapp-[A-Za-z0-9-]{8,300}$/]] as const) {
+    const token = str(sl[key], 400);
+    if (token !== undefined && (token === "" || shape.test(token))) put("slack", key, token);
+  }
+  if (Array.isArray(sl.allowedUsers)) {
+    const ids = sl.allowedUsers.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter((x) => /^[UW][A-Z0-9]{5,20}$/.test(x));
+    put("slack", "allowedUsers", Array.from(new Set(ids)).slice(0, 20));
+  }
+  if (typeof sl.botId === "string" && /^[0-9a-f-]{36}$|^$/i.test(sl.botId)) put("slack", "botId", sl.botId);
+  put("slack", "allowCompany", bool(sl.allowCompany));
+  put("slack", "claudePermMode", oneOf(sl.claudePermMode, PERM_MODES));
+
+  const v = isObj(raw.voice) ? raw.voice : {};
+  const geminiKey = str(v.geminiKey, 300);
+  if (geminiKey !== undefined && (geminiKey === "" || GEMINI_KEY.test(geminiKey))) put("voice", "geminiKey", geminiKey);
+  put("voice", "workSessions", bool(v.workSessions));
+
+  const mc = isObj(raw.macs) ? raw.macs : {};
+  put("macs", "name", macName(mc.name));
+  if (Array.isArray(mc.others)) {
+    const byUrl = new Map<string, OtherMac>();
+    for (const o of mc.others) {
+      const url = isObj(o) ? macUrl(o.url) : null;
+      if (url && !byUrl.has(url)) byUrl.set(url, { name: macName((o as { name?: unknown }).name) || url.slice(8).split(".")[0].slice(0, 24), url });
+    }
+    put("macs", "others", [...byUrl.values()].slice(0, 8));
+  }
 
   const a = isObj(raw.advanced) ? raw.advanced : {};
   put("advanced", "cliUpdateMode", oneOf(a.cliUpdateMode, ["on", "record", "off"] as const));
@@ -323,6 +425,14 @@ export function publicSettings(s: AppSettings = current) {
       webhookToken: "",
       hasWebhookToken: Boolean(s.notify.webhookToken),
     },
+    slack: {
+      ...s.slack,
+      botToken: "",
+      appToken: "",
+      hasBotToken: Boolean(s.slack.botToken),
+      hasAppToken: Boolean(s.slack.appToken),
+    },
+    voice: { ...s.voice, geminiKey: "", hasGeminiKey: Boolean(s.voice.geminiKey) },
   };
 }
 

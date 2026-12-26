@@ -4,6 +4,7 @@
 //   npm i --no-save playwright-core
 //   node scripts/demo-screenshots.mjs            # writes docs/screenshots/
 //   node scripts/demo-screenshots.mjs --serve    # seeds and keeps the demo server running for manual checks
+//   node scripts/demo-screenshots.mjs --serve --agent   # same, with a scripted claude that answers (server/fixtures/fake-claude.mjs)
 //
 // Isolation: everything lives under DEMO_ROOT (default /tmp/bridge-demo). The server runs with HOME pointed at a fake
 // home, a minimal PATH, its own data dir and port, and stub claude/agy/codex binaries that never call a model. Any
@@ -52,7 +53,15 @@ exit 1
     { mode: 0o755 }
   );
 }
-writeStub(path.join(home, ".local/bin/claude"), "claude", "2.1.400 (Claude Code)");
+if (process.argv.includes("--agent")) {
+  fs.writeFileSync(
+    path.join(home, ".local/bin/claude"),
+    `#!/bin/sh\nFAKE_CLAUDE_COMMANDS=1 exec "${process.execPath}" "${path.join(repo, "server/fixtures/fake-claude.mjs")}" "$@"\n`,
+    { mode: 0o755 }
+  );
+} else {
+  writeStub(path.join(home, ".local/bin/claude"), "claude", "2.1.400 (Claude Code)");
+}
 writeStub(path.join(home, ".local/bin/agy"), "agy", "1.6.0");
 writeStub(path.join(binDir, "codex"), "codex", "codex-cli 0.90.0");
 
@@ -137,6 +146,11 @@ const baseEnv = {
   BRIDGE_IDLE_COMPACT: "0",
   BRIDGE_PUSH: "0",
   PORT: String(port),
+  // The Chromium that takes the pictures is not an installed app: without this it would not count as the user.
+  BRIDGE_TRUST_LOCAL: "1",
+  // Local stand-ins (scripts/fake-slack.ts, scripts/fake-telegram.ts, scripts/fake-gemini.ts; Bridge itself refuses any other address) and
+  // a made-up Hermes home to import from.
+  ...Object.fromEntries(["BRIDGE_SLACK_API_BASE", "BRIDGE_TELEGRAM_API_BASE", "BRIDGE_GEMINI_API_BASE", "HERMES_HOME"].filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
 };
 const ids = JSON.parse(
   execFileSync(node, [tsxCli, "scripts/demo-seed.ts"], {
@@ -268,7 +282,7 @@ async function scrollTo(page, text) {
 }
 
 fs.mkdirSync(outDir, { recursive: true });
-const shots = (process.env.DEMO_SHOTS || "chat,drawer,mobile").split(",");
+const shots = (process.env.DEMO_SHOTS || "chat,drawer,bot,mobile").split(",");
 
 if (shots.includes("chat")) {
   const { context, page } = await open({ width: 1440, height: 900 }, ids.lead);
@@ -279,10 +293,18 @@ if (shots.includes("chat")) {
 
 if (shots.includes("drawer")) {
   const { context, page } = await open({ width: 1440, height: 900 }, ids.pair);
-  await page.getByRole("button", { name: /^Panel$/ }).click();
+  await page.getByRole("button", { name: "Right drawer" }).click();
   await page.getByRole("tab", { name: /^Diff$/ }).click();
   await page.waitForTimeout(1200);
   await page.screenshot({ path: path.join(outDir, "desktop-drawer.png") });
+  await context.close();
+}
+
+if (shots.includes("bot")) {
+  // A bot's conversation beside what it keeps: schedule, memory, user info, skills and role.
+  const { context, page } = await open({ width: 1440, height: 900 }, ids.bot);
+  await page.waitForSelector(".bot-panel");
+  await page.screenshot({ path: path.join(outDir, "desktop-bot.png") });
   await context.close();
 }
 

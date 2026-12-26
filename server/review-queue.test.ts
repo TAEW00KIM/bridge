@@ -86,7 +86,6 @@ describe("review-queue", () => {
         {
           thread: fakeThread("older-shared", { updated_at: "2026-12-16T01:00:00.000Z" }),
           project: PROJ,
-          decisionFlags: [],
           pendingPermissions: [],
           latestHandoff: null,
           lastSnippet: "old",
@@ -94,27 +93,16 @@ describe("review-queue", () => {
         {
           thread: fakeThread("newest-shared", { updated_at: "2026-12-16T03:00:00.000Z" }),
           project: PROJ,
-          decisionFlags: [],
           pendingPermissions: [],
           latestHandoff: null,
           lastSnippet: "new",
         },
         {
-          thread: fakeThread("flagged-thread", { updated_at: "2026-12-16T02:00:00.000Z" }),
+          thread: fakeThread("revised-thread", { updated_at: "2026-12-16T02:00:00.000Z" }),
           project: PROJ,
-          decisionFlags: [
-            {
-              id: "f1",
-              turnId: "t1",
-              category: "scope_reduction",
-              label: "범위 축소/보류",
-              excerpt: "일부 생략했습니다.",
-              severity: "warn",
-            },
-          ],
           pendingPermissions: [],
-          latestHandoff: null,
-          lastSnippet: "flagged",
+          latestHandoff: { id: "h1", thread_id: "revised-thread", from_turn_id: "t1", to_turn_id: "t2", round: 1, verdict: "revise", created_at: "2026-12-16T02:00:00.000Z" },
+          lastSnippet: "revised",
         },
         {
           thread: fakeThread("worktree-thread", {
@@ -123,7 +111,6 @@ describe("review-queue", () => {
             updated_at: "2026-12-16T01:30:00.000Z",
           }),
           project: PROJ,
-          decisionFlags: [],
           pendingPermissions: [],
           latestHandoff: null,
           lastSnippet: "wt",
@@ -137,11 +124,13 @@ describe("review-queue", () => {
 
     // Git inspected only once per unique cwd.
     assert.deepEqual(calls.sort(), ["/tmp/shared-repo", "/tmp/wt-1"]);
-    // older-shared has no flags and does not own shared cwd -> excluded.
+    // older-shared has no signal of its own and does not own shared cwd -> excluded.
     assert.deepEqual(
       items.map((i) => i.thread.id),
-      ["flagged-thread", "worktree-thread", "newest-shared"]
+      ["revised-thread", "worktree-thread", "newest-shared"]
     );
+    // Windows from before 12/25 read the length of this list.
+    assert.deepEqual(items.map((i) => i.decisionFlags), [[], [], []]);
     assert.equal(items[1].git.aheadCount, 3);
     assert.equal(items[1].isWorktree, true);
   });

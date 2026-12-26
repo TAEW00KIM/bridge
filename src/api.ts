@@ -1,45 +1,59 @@
 import type {
+  AppSettings,
+  AppSettingsPatch,
   BoardItem,
+  BotDetail,
+  BotDraft,
+  BotFileGroup,
+  BotFilePreview,
+  BotFileVersion,
+  BotRecord,
+  BotSummary,
   ClaudeCodeImportPreview,
   ClaudePermMode,
-  DecisionFlag,
+  CliVersionsReport,
+  ConnectorStatus,
+  DevicesReport,
   DiagnosticsReport,
   DirectoryListing,
   EffortLevel,
   GitSnapshot,
   HandoffRecord,
   HealthInfo,
+  HermesPreview,
   IdleCompactSettings,
-  AppSettings,
-  AppSettingsPatch,
-  PermissionRequestItem,
-  PushStatus,
+  Interruption,
   LocalClaudeSessionSummary,
+  PermissionRequestItem,
   ProjectEnvReport,
   ProjectGroup,
   ProjectRecord,
-  SessionLink,
-  SurfaceActionRequest,
-  SurfaceBlockRecord,
   ProjectWorkspaceDetails,
   Provider,
   ProviderInfo,
+  PushStatus,
+  PushTestResults,
   ReviewQueueItem,
   ScheduleRecord,
+  ScheduleTiming,
+  SessionLink,
+  SurfaceActionRequest,
+  SurfaceBlockRecord,
+  TelegramView,
   ThreadArtifactItem,
   ThreadContextReport,
   ThreadMode,
   ThreadRecord,
   TurnRecord,
   UploadedAttachment,
-  UsageReport,
   UsageLimitsReport,
-  CliVersionsReport,
+  UsageReport,
   WatchdogAlert,
   WorktreeMergePreview,
   WorktreeMergeResult,
 } from "./types";
 import { tr } from "./i18n";
+import { REFUSED_CODE, RefusedReads } from "./utils/refusedReads";
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const LONG_REQUEST_TIMEOUT_MS = 120_000;
@@ -73,17 +87,24 @@ export function newClientMessageId(): string {
 
 export interface ConnectionState {
   down: boolean;
+  /** The server answers, but is too busy to tell who is asking: reads wait (utils/refusedReads.ts). */
+  busy: boolean;
   /** Time of the last successful response, when the connection went down. */
   lastOkAt: number | null;
 }
 
-let connection: ConnectionState = { down: false, lastOkAt: null };
+let connection: ConnectionState = { down: false, busy: false, lastOkAt: null };
 let lastOkAt: number | null = null;
 const connectionListeners = new Set<() => void>();
 
 function setConnectionDown(down: boolean) {
   if (connection.down === down) return;
-  connection = { down, lastOkAt: down ? lastOkAt : null };
+  connection = { ...connection, down, lastOkAt: down ? lastOkAt : null };
+  for (const fn of connectionListeners) fn();
+}
+function setConnectionBusy(busy: boolean) {
+  if (connection.busy === busy) return;
+  connection = { ...connection, busy };
   for (const fn of connectionListeners) fn();
 }
 
@@ -95,8 +116,58 @@ export function subscribeConnection(fn: () => void) {
   };
 }
 
-async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number; silent?: boolean }): Promise<T> {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, silent = false, ...fetchInit } = init ?? {};
+type ReqInit = RequestInit & { timeoutMs?: number; silent?: boolean; /** A write that may go out late, too. */ waitIfRefused?: boolean };
+
+const reads = new RefusedReads({
+  probe: () => once("/api/settings", { silent: true }),
+  isRefusal: (err) => err instanceof ApiError && err.data.code === REFUSED_CODE,
+  onWaiting: setConnectionBusy,
+});
+
+/** Reads that were refused wait and ask again; a refused write is told to the user, who may want it differently by then. */
+function req<T>(url: string, init?: ReqInit): Promise<T> {
+  const read = !init?.method || init.method === "GET";
+  if (!read && !init?.waitIfRefused) return once<T>(url, init);
+  return reads.run(() => once<T>(url, init), { key: read ? url : undefined, signal: init?.signal });
+}
+
+/**
+ * A picture hidden after an error stays hidden. When the error was such a refusal it is loaded again instead, once
+ * the server knows this window.
+ */
+export async function pictureFailed(img: HTMLImageElement, giveUp: () => void) {
+  const src = img.src;
+  const url = new URL(src, window.location.href);
+  if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/")) return giveUp();
+  const res = await fetch(src, { method: "HEAD" }).catch(() => null);
+  if (res?.ok) url.searchParams.set("again", String(Date.now()));
+  else if (res?.status !== 503) return giveUp();
+  else {
+    await reads.whenOpen();
+    url.searchParams.set("again", String(Date.now()));
+  }
+  // Tried again once by itself: a file that is there but is no picture must not go round for ever.
+  if (res?.ok && new URL(src, window.location.href).searchParams.has("again")) return giveUp();
+  if (img.isConnected && img.src === src) img.src = url.href;
+}
+
+/**
+ * This device was removed on the Mac: its address now shows the registration page. Not over and over, should an old
+ * page come from the cache instead.
+ */
+function openRegistration() {
+  const KEY = "bridge.registration.opened";
+  try {
+    if (Date.now() - Number(sessionStorage.getItem(KEY) || 0) < 30_000) return;
+    sessionStorage.setItem(KEY, String(Date.now()));
+  } catch {
+    return;
+  }
+  window.location.reload();
+}
+
+async function once<T>(url: string, init?: ReqInit): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, silent = false, waitIfRefused: _, ...fetchInit } = init ?? {};
   const ac = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -124,6 +195,7 @@ async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number; si
     if (!res.ok) {
       const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
       const msg = typeof obj.error === "string" && obj.error ? obj.error : `요청 실패 (${res.status})`;
+      if (res.status === 401 && obj.code === "device_unregistered") openRegistration();
       throw new ApiError(res.status, msg, obj);
     }
     return data as T;
@@ -146,11 +218,8 @@ export const api = {
 
   getUsage: () => req<UsageReport>("/api/usage"),
 
-  getUsageLimits: (refresh = false) =>
-    req<UsageLimitsReport>(
-      refresh ? "/api/usage/limits?refresh=1" : "/api/usage/limits",
-      refresh ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : undefined
-    ),
+  getUsageLimits: (provider: "claude" | "agy", refresh = false) =>
+    req<Partial<UsageLimitsReport>>(`/api/usage/limits?provider=${provider}${refresh ? "&refresh=1" : ""}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   getCliVersions: () => req<CliVersionsReport>("/api/cli-versions", { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
@@ -238,7 +307,8 @@ export const api = {
       body: JSON.stringify(body ?? {}),
     }),
 
-  deleteProject: (id: string) => req<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
+  deleteProject: (id: string, opts?: { force?: boolean }) =>
+    req<{ ok: boolean }>(`/api/projects/${id}${opts?.force ? "?force=1" : ""}`, { method: "DELETE", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   reorder: (body: { projects?: string[]; threads?: string[] }) =>
     req<{ ok: boolean }>("/api/reorder", {
@@ -331,7 +401,6 @@ export const api = {
       handoffs: HandoffRecord[];
       links?: SessionLink[];
       pendingPermissions?: PermissionRequestItem[];
-      decisionFlags?: DecisionFlag[];
       surfaces?: SurfaceBlockRecord[];
       watchdogAlert?: WatchdogAlert | null;
       diagnostics?: DiagnosticsReport | null;
@@ -347,12 +416,6 @@ export const api = {
   dismissWatchdogAlert: (threadId: string) =>
     req<{ ok: boolean }>(`/api/threads/${threadId}/watchdog/dismiss`, {
       method: "POST",
-    }),
-
-  dismissDecisionFlag: (threadId: string, flagId?: string) =>
-    req<{ ok: boolean; decisionFlags: DecisionFlag[] }>(`/api/threads/${threadId}/decision-flags/dismiss`, {
-      method: "POST",
-      body: JSON.stringify(flagId ? { flagId } : {}),
     }),
 
   sendSurfaceAction: (threadId: string, surfaceId: string, body: SurfaceActionRequest) =>
@@ -394,7 +457,7 @@ export const api = {
     }),
 
   deleteThread: (id: string, opts?: { force?: boolean }) =>
-    req<{ ok: boolean }>(`/api/threads/${id}${opts?.force ? "?force=1" : ""}`, { method: "DELETE" }),
+    req<{ ok: boolean }>(`/api/threads/${id}${opts?.force ? "?force=1" : ""}`, { method: "DELETE", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   sendMessage: (
     threadId: string,
@@ -474,6 +537,12 @@ export const api = {
   abort: (threadId: string) =>
     req<{ stopped: boolean }>(`/api/threads/${threadId}/abort`, { method: "POST" }),
 
+  askAside: (threadId: string, question: string, signal: AbortSignal) =>
+    req<{ answer: string }>(`/api/threads/${threadId}/aside`, { method: "POST", body: JSON.stringify({ question }), timeoutMs: LONG_REQUEST_TIMEOUT_MS, signal }),
+  getInterruption: (threadId: string) => req<{ interruption: Interruption | null }>(`/api/threads/${threadId}/resume`),
+  resumeRun: (threadId: string) => req<{ ok: boolean }>(`/api/threads/${threadId}/resume`, { method: "POST" }),
+  dropInterruption: (threadId: string) => req<{ ok: boolean }>(`/api/threads/${threadId}/resume`, { method: "DELETE" }),
+
   resolvePermission: (threadId: string, requestId: string, optionId: string | null) =>
     req<{ ok: boolean }>(`/api/threads/${threadId}/permissions/${requestId}`, {
       method: "POST",
@@ -507,6 +576,15 @@ export const api = {
       body: JSON.stringify({ threshold }),
     }),
 
+  devices: () => req<DevicesReport>("/api/devices"),
+
+  allowDevice: (id: string, code: string) =>
+    req<{ ok: boolean }>(`/api/devices/requests/${id}/allow`, { method: "POST", body: JSON.stringify({ code }) }),
+
+  refuseDevice: (id: string) => req<{ ok: boolean }>(`/api/devices/requests/${id}/refuse`, { method: "POST", body: "{}" }),
+
+  removeDevice: (id: string) => req<{ ok: boolean }>(`/api/devices/${id}`, { method: "DELETE" }),
+
   pushStatus: () => req<PushStatus>("/api/push/status"),
 
   pushSubscribe: (subscription: unknown, label: string) =>
@@ -518,7 +596,7 @@ export const api = {
   notifyTest: (threadId?: string) =>
     req<{ ok: boolean }>("/api/notify/test", { method: "POST", body: JSON.stringify({ threadId }) }),
 
-  pushTest: () => req<{ ok: boolean; results: unknown }>("/api/push/test", { method: "POST", body: "{}" }),
+  pushTest: () => req<{ ok: boolean; results: PushTestResults }>("/api/push/test", { method: "POST", body: "{}" }),
 
   getIdleCompactSettings: () => req<{ settings: IdleCompactSettings }>("/api/settings/idle-compact"),
 
@@ -615,6 +693,8 @@ export const api = {
   sendTerminalInput: (id: string, data: string) =>
     req<{ ok: boolean }>(`/api/terminals/${id}/input`, {
       method: "POST",
+      // Keys typed while the Mac is busy arrive late, in order, instead of never.
+      waitIfRefused: true,
       body: JSON.stringify({ data }),
     }),
 
@@ -626,13 +706,91 @@ export const api = {
 
   deleteTerminal: (id: string) => req<{ ok: boolean }>(`/api/terminals/${id}`, { method: "DELETE" }),
 
-  createSchedule: (body: {
-    name: string;
-    project_id: string;
-    prompt: string;
-    interval_minutes?: number;
-    daily_time?: string | null;
-  }) =>
+  getConnectors: () => req<{ connectors: ConnectorStatus[]; telegram: TelegramView[] }>("/api/connectors"),
+
+  testSlack: () => req<{ ok: boolean; message: string }>("/api/connectors/slack/test", { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  /** Connects the bot to a Telegram bot, or gives it a new token. Saved only when Telegram accepts it. */
+  connectTelegram: (botId: string, token: string) =>
+    req<{ ok: boolean }>(`/api/bots/${botId}/telegram`, { method: "PUT", body: JSON.stringify({ token }), timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  updateTelegram: (botId: string, body: { removeUser?: string; allowCompany?: boolean; claudePermMode?: ClaudePermMode }) =>
+    req<{ ok: boolean }>(`/api/bots/${botId}/telegram`, { method: "PATCH", body: JSON.stringify(body) }),
+
+  disconnectTelegram: (botId: string) => req<{ ok: boolean }>(`/api/bots/${botId}/telegram`, { method: "DELETE" }),
+
+  testTelegram: (botId: string) => req<{ ok: boolean; message: string }>(`/api/bots/${botId}/telegram/test`, { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  /** A one-time link that adds whoever opens it to the people of this bot. */
+  createTelegramLink: (botId: string) => req<{ url: string; expiresAt: string }>(`/api/bots/${botId}/telegram/link`, { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  getSlackManifest: () => req<Record<string, unknown>>("/api/connectors/slack/manifest"),
+
+  /** The words said in a recording. The sound is not kept anywhere. */
+  transcribe: (body: { threadId: string; mime: string; dataBase64: string; lang: string }, signal?: AbortSignal) =>
+    req<{ text: string }>("/api/voice/transcribe", { method: "POST", body: JSON.stringify(body), timeoutMs: LONG_REQUEST_TIMEOUT_MS, signal }),
+
+  listBots: () => req<{ bots: BotSummary[] }>("/api/bots"),
+
+  getBot: (id: string) => req<BotDetail>(`/api/bots/${id}`),
+
+  draftBot: (text: string, projectId: string) =>
+    req<BotDraft>("/api/bots/draft", { method: "POST", body: JSON.stringify({ text, project_id: projectId }), timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  createBot: (
+    body: Pick<BotRecord, "name" | "mark" | "project_id" | "provider" | "model" | "effort" | "claude_perm_mode"> & {
+      role: string;
+      values?: string;
+      schedules?: Array<ScheduleTiming & { name: string; prompt: string }>;
+    }
+  ) => req<{ bot: BotRecord; thread: ThreadRecord; dropped: number }>("/api/bots", { method: "POST", body: JSON.stringify(body) }),
+
+  updateBot: (id: string, body: Partial<Omit<BotRecord, "id" | "home_thread_id" | "created_at" | "updated_at">>) =>
+    req<{ bot: BotRecord }>(`/api/bots/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+
+  deleteBot: (id: string) => req<{ ok: boolean }>(`/api/bots/${id}`, { method: "DELETE", timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+
+  /** The bot's current conversation; the server makes one if it is gone. */
+  openBot: (id: string) => req<{ thread: ThreadRecord }>(`/api/bots/${id}/open`, { method: "POST" }),
+
+  newBotConversation: (id: string) => req<{ thread: ThreadRecord }>(`/api/bots/${id}/conversations`, { method: "POST" }),
+
+  /** `file`: "role", "memory", "user" or "skill:<name>". An empty skill is deleted. */
+  readBotFile: (id: string, file: string) => req<{ content: string }>(`/api/bots/${id}/files/${encodeURIComponent(file)}`),
+
+  writeBotFile: (id: string, file: string, content: string) =>
+    req<{ content: string; dropped: number }>(`/api/bots/${id}/files/${encodeURIComponent(file)}`, { method: "PUT", body: JSON.stringify({ content }) }),
+
+  getBotHistory: (id: string, group: BotFileGroup) => req<{ versions: BotFileVersion[] }>(`/api/bots/${id}/history?group=${group}`),
+
+  listHermesProfiles: () => req<{ profiles: Array<{ name: string; folder: string }> }>("/api/bots/import/hermes"),
+
+  previewHermes: (folder: string) => req<HermesPreview>("/api/bots/import/hermes/preview", { method: "POST", body: JSON.stringify({ folder }) }),
+
+  importHermes: (
+    body: Pick<BotRecord, "name" | "mark" | "project_id" | "provider" | "model" | "effort" | "claude_perm_mode"> & {
+      folder: string;
+      digest: string;
+      skills: string[];
+      user: boolean;
+    }
+  ) => req<{ bot: BotRecord; thread: ThreadRecord }>("/api/bots/import/hermes", { method: "POST", body: JSON.stringify(body) }),
+
+  /** The bot as a file for someone else: no memory, no filled-in values. */
+  exportBot: (id: string, skills: string[]) => req<Record<string, unknown>>(`/api/bots/${id}/export?skills=${encodeURIComponent(skills.join(","))}`),
+
+  previewBotFile: (text: string) => req<BotFilePreview>("/api/bots/import/file/preview", { method: "POST", body: JSON.stringify({ text }) }),
+
+  importBotFile: (
+    body: Pick<BotRecord, "name" | "mark" | "project_id" | "provider" | "model" | "effort" | "claude_perm_mode"> & { text: string; skills: string[] }
+  ) => req<{ bot: BotRecord; thread: ThreadRecord }>("/api/bots/import/file", { method: "POST", body: JSON.stringify(body) }),
+
+  decideBotProposal: (id: string, proposalId: string, action: "save" | "discard") =>
+    req<{ ok: true }>(`/api/bots/${id}/proposals/${proposalId}`, { method: "POST", body: JSON.stringify({ action }) }),
+  revertBotFile: (id: string, versionId: string) =>
+    req<{ ok: boolean }>(`/api/bots/${id}/history/${versionId}/revert`, { method: "POST" }),
+
+  createSchedule: (body: ScheduleTiming & { name: string; project_id?: string; bot_id?: string; prompt: string }) =>
     req<{ schedule: ScheduleRecord }>("/api/schedules", {
       method: "POST",
       body: JSON.stringify(body),
@@ -640,7 +798,7 @@ export const api = {
 
   updateSchedule: (
     id: string,
-    body: Partial<{ name: string; prompt: string; interval_minutes: number; daily_time: string | null; enabled: boolean }>
+    body: Partial<ScheduleTiming & { name: string; prompt: string; enabled: boolean }>
   ) =>
     req<{ schedule: ScheduleRecord }>(`/api/schedules/${id}`, {
       method: "PATCH",
@@ -650,7 +808,7 @@ export const api = {
   deleteSchedule: (id: string) => req<{ ok: boolean }>(`/api/schedules/${id}`, { method: "DELETE" }),
 
   runScheduleNow: (id: string) =>
-    req<{ ok?: boolean; skipped?: boolean; threadId?: string }>(`/api/schedules/${id}/run`, {
+    req<{ ok?: boolean; skipped?: boolean; reason?: "already_running" | "nothing_new"; threadId?: string }>(`/api/schedules/${id}/run`, {
       method: "POST",
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),

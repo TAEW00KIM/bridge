@@ -211,7 +211,7 @@ describe("Usage limits", () => {
     assert.equal(ok.status, "ok");
     assert.equal(ok.fiveHour?.remainingPct, 98);
     const bad = await fetchAgyLimits({ runUsage: async () => JSON.stringify({ status: "ERROR", error: "Please sign in" }) });
-    assert.equal(bad.status, "login_required");
+    assert.equal(bad.status, "unavailable", "it says so also when it was only slow");
   });
 
   it("caches successes and failures separately and dedupes concurrent fetches", async () => {

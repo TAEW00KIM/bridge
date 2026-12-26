@@ -1,0 +1,118 @@
+name: BridgePhone
+options:
+  bundleIdPrefix: com.twkk0
+  developmentLanguage: ko
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 7TYL7A6LG8
+    "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+targets:
+  BridgePhone:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: Info.plist
+      properties:
+        # "Bridge" is taken on the App Store (ITMS-90129).
+        CFBundleDisplayName: 브릿지
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        # Without it the phone moves at 60 pictures a second and not at 120.
+        CADisableMinimumFrameDurationOnPhone: true
+        NSFaceIDUsageDescription: 승인을 보내기 전에 본인인지 확인합니다.
+        NSSupportsLiveActivities: true
+        KeyGroup: $(DEVELOPMENT_TEAM).com.twkk0.bridge.shared
+        OwnKeyGroup: $(DEVELOPMENT_TEAM).com.twkk0.bridge.phone
+        # For "이미지 저장" in the share sheet of a picture.
+        NSPhotoLibraryAddUsageDescription: 대화에 있는 그림을 사진 앱에 저장합니다.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # Only takes effect in builds that accept a plain address (Address.swift, DEBUG): the made-up server of the tests.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    entitlements:
+      path: BridgePhone.entitlements
+      properties:
+        # The export for TestFlight turns it into production.
+        aps-environment: development
+        keychain-access-groups: [$(DEVELOPMENT_TEAM).com.twkk0.bridge.shared]
+        com.apple.security.application-groups: [group.com.twkk0.bridge]
+    dependencies: [{target: BridgeShare}, {target: BridgeLiveWidget}]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.twkk0.bridge.phone
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  # "브릿지" in the share sheet of other apps. It has a client of its own that can only read the list and send.
+  BridgeShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share, App/Core/Address.swift, App/Core/Common.swift, App/Core/Finder.swift, App/Core/FileKind.swift, App/Core/KeyboardAway.swift, App/Net/DeviceKey.swift, App/Theme.swift, App/Tokens.swift]
+    info:
+      path: Share.plist
+      properties:
+        CFBundleDisplayName: 브릿지
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        KeyGroup: $(DEVELOPMENT_TEAM).com.twkk0.bridge.shared
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: ShareViewController
+          NSExtensionAttributes:
+            # Everything that is a file, a link or words. How many is told in the sheet: a limit here would hide it.
+            NSExtensionActivationRule: SUBQUERY(extensionItems, $e, SUBQUERY($e.attachments, $a, ANY $a.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data" OR ANY $a.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR ANY $a.registeredTypeIdentifiers UTI-CONFORMS-TO "public.text").@count == $e.attachments.@count).@count >= 1
+    entitlements:
+      path: BridgeShare.entitlements
+      properties:
+        keychain-access-groups: [$(DEVELOPMENT_TEAM).com.twkk0.bridge.shared]
+        com.apple.security.application-groups: [group.com.twkk0.bridge]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.twkk0.bridge.phone.share
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+  # The lock screen and the island. Only numbers reach it.
+  BridgeLiveWidget:
+    type: app-extension
+    platform: iOS
+    sources: [Live, App/Core/BridgeWork.swift]
+    info:
+      path: Live.plist
+      properties:
+        CFBundleDisplayName: 브릿지
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.twkk0.bridge.phone.live
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+  BridgePhoneTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests, Share/ShareClient.swift, Share/ShareItems.swift]
+    dependencies: [{target: BridgePhone}]
+    settings: {base: {GENERATE_INFOPLIST_FILE: YES, SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) IN_TESTS}}
+  BridgePhoneUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{target: BridgePhone}]
+    settings: {base: {GENERATE_INFOPLIST_FILE: YES}}
+schemes:
+  BridgePhone:
+    build: {targets: {BridgePhone: all, BridgeShare: all, BridgeLiveWidget: all, BridgePhoneTests: [test], BridgePhoneUITests: [test]}}
+    test: {targets: [BridgePhoneTests, BridgePhoneUITests]}

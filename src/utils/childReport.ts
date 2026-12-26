@@ -2,7 +2,7 @@
 // The prompt itself is written for the model and is sent unchanged; the UI shows only the per-child body
 // and a short status.
 
-export type ChildReportDisplayStatus = "done" | "failed" | "waiting";
+export type ChildReportDisplayStatus = "done" | "failed" | "waiting" | "expired";
 
 export interface ChildReportItem {
   title: string;
@@ -22,11 +22,12 @@ const STATUS_BY_LABEL: Record<string, ChildReportDisplayStatus> = {
   완료: "done",
   실패: "failed",
   "사용자 확인 대기": "waiting",
+  "답이 없어 만료됨 (거부 아님)": "expired",
 };
 
 const ITEM_RE = /^- 세션: (.+) \(threadId: ([0-9a-f-]{36})\)$/;
 const STATUS_RE = /^ {2}상태: (.+)$/;
-const LABEL_RE = /^ {2}(최종 응답 앞부분|대기 중인 요청):$/;
+const LABEL_RE = /^ {2}(최종 응답 앞부분|대기 중인 요청|만료된 요청):$/;
 const OMITTED_RE = /^- 외 (\d+)건은 /;
 const TRUNCATED_LINE = "...(이하 생략)";
 const EMPTY_BODY = "(응답 본문 없음)";

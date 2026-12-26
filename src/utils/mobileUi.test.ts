@@ -29,6 +29,21 @@ describe("computeViewportState", () => {
   });
 });
 
+describe("computeViewportState, bar above the keyboard", () => {
+  const at = (vvHeight: number, vvOffsetTop: number, keyboardHeight: number) =>
+    computeViewportState({ vvHeight, vvOffsetTop, baselineHeight: 812, keyboardHeight });
+
+  it("keeps the composer above the bar when iOS leaves the bar out of the height", () => {
+    assert.deepEqual(at(484, 328, 416), { height: 416, top: 328, kbOpen: true });
+  });
+
+  it("follows every other height: another keyboard, a closed one, and the first one seen", () => {
+    assert.equal(at(450, 362, 416).height, 450);
+    assert.equal(at(812, 0, 416).height, 812);
+    assert.equal(at(484, 328, 0).height, 484);
+  });
+});
+
 describe("sidebar swipe", () => {
   it("starts anywhere in the left half, away from the Safari back-gesture edge", () => {
     assert.equal(canStartSidebarSwipe({ x: 60, viewportWidth: 402, standalone: false }), true);

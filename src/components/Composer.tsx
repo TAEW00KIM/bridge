@@ -1,6 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { insertSpoken } from "../utils/recorder";
+import { useVoice } from "./useVoice";
 import { useAppSettings } from "../settingsStore";
+import { startModel } from "../utils/startModel";
 import {
+  Mic,
   ArrowUp,
   Check,
   ChevronDown,
@@ -26,6 +30,7 @@ import {
   applySmartNewline,
   type AutoReplaceRecord,
 } from "../utils/chatAutoFormat";
+import { connectorName, isConnector } from "../utils/connectors";
 import type {
   EffortLevel,
   ModelOption,
@@ -37,15 +42,17 @@ import type {
   ThreadRecord,
   UploadedAttachment,
 } from "../types";
-import { AGY_FALLBACK_MODEL, CODEX_FALLBACK_MODEL } from "../types";
 import { hasAllowedUploadExt, UPLOAD_ACCEPT_ATTR } from "../utils/uploadTypes";
 import { shouldRemoveAttachmentOnBackspace } from "../utils/composerShortcuts";
 import type { AgentBandItem } from "../utils/agentBand";
+import { askedFor, askOrder, askReach, needsCancel } from "../utils/askOptions";
+import { useGlide } from "./useGlide";
 
 export type { AgentBandItem };
 
 export type SlashAction =
   | { type: "go"; query: string }
+  | { type: "aside"; question: string }
   | { type: "compact"; focus: string }
   | { type: "clear" }
   | { type: "model"; query: string }
@@ -94,6 +101,11 @@ interface ComposerProps {
   onResolvePermission: (requestId: string, optionId: string | null) => void;
   onSlashAction: (action: SlashAction) => void;
   onSelectThread?: (threadId: string) => void;
+  /** The session belongs to company work: its sound stays here unless that is switched on. */
+  work: boolean;
+  /** The address phones can record on. */
+  httpsUrl?: string | null;
+  onOpenVoiceSettings: () => void;
   onStartFreshSession?: () => void;
   onUpdateThread: (patch: {
     mode?: ThreadMode;
@@ -109,48 +121,13 @@ interface ComposerProps {
   }) => void;
 }
 
-const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string }> = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Med" },
-  { id: "high", label: "High" },
-  { id: "xhigh", label: "XHigh" },
-  { id: "max", label: "Max" },
+const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string; ko: string }> = [
+  { id: "low", label: "Low", ko: "낮음" },
+  { id: "medium", label: "Med", ko: "보통" },
+  { id: "high", label: "High", ko: "높음" },
+  { id: "xhigh", label: "XHigh", ko: "아주 높음" },
+  { id: "max", label: "Max", ko: "최대" },
 ];
-
-/** Always-visible compact effort control next to the model picker (desktop; phones keep it in the picker). */
-function EffortInline({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: EffortLevel;
-  onChange: (next: EffortLevel) => void;
-}) {
-  const found = EFFORT_OPTIONS.findIndex((o) => o.id === value);
-  const idx = found < 0 ? 1 : found;
-  const last = EFFORT_OPTIONS.length - 1;
-  return (
-    <div className="effort-inline" title={`${label}: ${EFFORT_OPTIONS[idx].label}`}>
-      <input
-        type="range"
-        className="effort-slider effort-slider-sm"
-        min={0}
-        max={last}
-        step={1}
-        value={idx}
-        aria-label={label}
-        aria-valuetext={EFFORT_OPTIONS[idx].label}
-        style={{ "--effort-pct": `${(idx / last) * 100}%` } as React.CSSProperties}
-        onChange={(e) => {
-          const next = EFFORT_OPTIONS[Number(e.target.value)]?.id;
-          if (next && next !== value) onChange(next);
-        }}
-      />
-      <span className="effort-inline-label">{EFFORT_OPTIONS[idx].label}</span>
-    </div>
-  );
-}
 
 function EffortSlider({
   label,
@@ -164,6 +141,8 @@ function EffortSlider({
   const found = EFFORT_OPTIONS.findIndex((o) => o.id === value);
   const idx = found < 0 ? 1 : found;
   const last = EFFORT_OPTIONS.length - 1;
+  const { t } = useI18n();
+  const word = (o: (typeof EFFORT_OPTIONS)[number]) => t(o.ko, o.label);
   const pick = (i: number) => {
     const next = EFFORT_OPTIONS[i]?.id;
     if (next && next !== value) onChange(next);
@@ -172,7 +151,7 @@ function EffortSlider({
     <div className="pop-effort">
       <div className="pop-effort-head">
         <span>{label}</span>
-        <strong>{EFFORT_OPTIONS[idx].label}</strong>
+        <strong>{word(EFFORT_OPTIONS[idx])}</strong>
       </div>
       <input
         type="range"
@@ -182,7 +161,7 @@ function EffortSlider({
         step={1}
         value={idx}
         aria-label={label}
-        aria-valuetext={EFFORT_OPTIONS[idx].label}
+        aria-valuetext={word(EFFORT_OPTIONS[idx])}
         style={{ "--effort-pct": `${(idx / last) * 100}%` } as React.CSSProperties}
         onChange={(e) => pick(Number(e.target.value))}
       />
@@ -194,7 +173,7 @@ function EffortSlider({
             className={i === idx ? "active" : ""}
             onClick={() => pick(i)}
           >
-            {opt.label}
+            {word(opt)}
           </button>
         ))}
       </div>
@@ -210,9 +189,9 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
       insert: "/go ",
     },
     {
-      cmd: "/handoff",
-      desc: tr("세션 클리어 전 메모리 정리 및 검색 서버 반영 (스킬)", "Summarize memory and index history before clearing (skill)", lang),
-      insert: "/handoff",
+      cmd: "/btw",
+      desc: tr("도는 작업을 멈추지 않고 옆에서 묻기 (대화에 남지 않음)", "Ask next to the running work, without stopping it (not kept)", lang),
+      insert: "/btw ",
     },
     {
       cmd: "/compact",
@@ -231,7 +210,7 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
     },
     {
       cmd: "/effort",
-      desc: tr("추론 강도 변경 (low, medium, high, xhigh, max)", "Change reasoning effort (low, medium, high, xhigh, max)", lang),
+      desc: tr("추론 강도 변경 (low 낮음, medium 보통, high 높음, xhigh 아주 높음, max 최대)", "Change reasoning effort (low, medium, high, xhigh, max)", lang),
       insert: "/effort ",
     },
     {
@@ -531,10 +510,13 @@ function saveDraftRetrySendId(threadId: string, sendId: string | null) {
 
 function QuestionPromptCard({
   req,
+  named,
   onSubmit,
   onCancel,
 }: {
   req: PermissionRequestItem;
+  /** Two agents work here: say which one asks. */
+  named: boolean;
   onSubmit: (payload: string) => void;
   onCancel: () => void;
 }) {
@@ -585,11 +567,8 @@ function QuestionPromptCard({
   return (
     <form className="permission-card question-card" onSubmit={handleSubmit}>
       <div className="permission-head">
-        <span className={`dot ${req.provider}`} />
-        <strong>{t("선택이 필요합니다", "Choice needed")}</strong>
-        <span className="permission-tool">
-          {req.provider === "claude" ? "Claude" : "Neon"}
-        </span>
+        <strong>{t("답을 기다립니다", "Waiting for your answer")}</strong>
+        {named && <span className="permission-tool">{shortProvider(req.provider)}</span>}
       </div>
       <div className="question-list">
         {questions.map((q, qIdx) => {
@@ -643,10 +622,10 @@ function QuestionPromptCard({
         })}
       </div>
       <div className="permission-actions">
-        <button type="submit" className="primary-btn" disabled={!canSubmit}>
+        <button type="submit" className="ask-btn ask-once" disabled={!canSubmit}>
           {t("선택 완료", "Submit answer")}
         </button>
-        <button type="button" className="perm-deny-btn" onClick={onCancel}>
+        <button type="button" className="ask-btn ask-cancel" onClick={onCancel}>
           {t("취소", "Cancel")}
         </button>
       </div>
@@ -691,6 +670,9 @@ export const Composer = React.memo(function Composer({
   onSendQueuedNow,
   onResolvePermission,
   onSlashAction,
+  work,
+  httpsUrl,
+  onOpenVoiceSettings,
   onSelectThread,
   onStartFreshSession,
   onUpdateThread,
@@ -983,6 +965,11 @@ export const Composer = React.memo(function Composer({
 
     if (cmd === "/go") {
       onSlashAction({ type: "go", query: arg });
+      return true;
+    }
+    if (cmd === "/btw") {
+      // As written: the line breaks of the question stay.
+      onSlashAction({ type: "aside", question: trimmed.slice(rawCmd.length).trim() });
       return true;
     }
     if (cmd === "/compact") {
@@ -1618,6 +1605,41 @@ export const Composer = React.memo(function Composer({
     });
   };
 
+  const voice = useVoice({
+    threadId: thread.id,
+    httpsUrl,
+    onOpenSettings: onOpenVoiceSettings,
+    onText: (spokenIn, words) => {
+      const el = textareaRef.current;
+      if (spokenIn !== thread.id || !el) {
+        // Spoken in a session the user has left: it waits there.
+        const draft = loadDraft(spokenIn);
+        saveDraft(spokenIn, insertSpoken(draft, draft.length, draft.length, words).value);
+        return;
+      }
+      retrySendIdRef.current = null;
+      lastAutoReplaceRef.current = null;
+      const next = insertSpoken(el.value, el.selectionStart, el.selectionEnd, words);
+      applyFormattedValue(el, next.value, next.caret);
+    },
+  });
+  const onMic = () => {
+    if (voice.recording) return voice.stop();
+    const s = appSettings?.voice;
+    if (work && s && !s.workSessions)
+      return void voice.start({
+        at: "problem",
+        kept: false,
+        fix: "work",
+        text: t("회사 그룹의 세션에서는 음성 받아쓰기가 꺼져 있습니다. 켜면 녹음한 소리가 Google로 전송됩니다.", "Voice is off in Work group sessions. When on, what you record is sent to Google."),
+      });
+    void voice.start(
+      s && !s.hasGeminiKey
+        ? { at: "problem", kept: false, fix: "settings", text: t("받아쓰기에 쓸 Gemini 키가 없습니다. 설정의 음성에 넣어 주세요.", "Voice needs a Gemini key. Add it under Voice in the settings.") }
+        : null
+    );
+  };
+
   const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     retrySendIdRef.current = null;
     const el = e.target;
@@ -1651,24 +1673,46 @@ export const Composer = React.memo(function Composer({
     if (thread.mode === "pair" && thread.verifier_provider === provider) {
       const otherInstalled = providers.find((p) => p.installed && p.id !== provider)?.id;
       const nextV: Provider = otherInstalled ?? (provider === "claude" ? "agy" : "claude");
-      const nextInfo = providers.find((p) => p.id === nextV);
-      const nextVModel = nextInfo?.defaultModel ?? nextInfo?.models[0]?.id ?? "sonnet";
       patch.verifier_provider = nextV;
-      patch.verifier_model = nextVModel;
+      patch.verifier_model = startModel(nextV, providers, appSettings);
     }
     onUpdateThread(patch);
     if (!supportsEffort(provider)) setOpenPop(null);
   };
 
   const pickVerifierProvider = (provider: Provider) => {
-    const info = providers.find((p) => p.id === provider);
-    const firstModel =
-      info?.defaultModel ??
-      info?.models[0]?.id ??
-      (provider === "claude" ? "sonnet" : provider === "codex" ? CODEX_FALLBACK_MODEL : AGY_FALLBACK_MODEL);
-    onUpdateThread({ verifier_provider: provider, verifier_model: firstModel });
+    onUpdateThread({ verifier_provider: provider, verifier_model: startModel(provider, providers, appSettings) });
   };
 
+  // Wide windows: refusing and cancelling stand beside "this once", what allows more stands apart at the end.
+  // Phones: every answer keeps the cell it had, so a thumb that knows the place never lands on one that allows more.
+  const answers = (req: PermissionRequestItem): Array<{ optionId: string | null; label: string; kind: string }> => {
+    const cancel = needsCancel(req.provider, req.options) ? [{ optionId: null, label: t("취소", "Cancel"), kind: "cancel" }] : [];
+    const all = [...req.options, ...cancel];
+    return window.innerWidth <= 768 ? all : askOrder(all);
+  };
+  // A request grows out of the field and sinks back into it, so the conversation glides instead of jumping.
+  const trayRef = useRef<HTMLDivElement | null>(null);
+  useGlide(trayRef, pendingPermissions.map((p) => p.id).join(), thread.id, 280);
+  // Wide windows: one row until the words need a second line, and back to one row when the field is empty.
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [tallIn, setTallIn] = useState("");
+  const tall = tallIn === thread.id;
+  const attached = attachments.length + pending.length;
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if ((!text && attached === 0) || window.innerWidth <= 768) setTallIn("");
+    else if (!tall && (attached > 0 || el.scrollHeight > 32)) setTallIn(thread.id);
+  }, [text, attached, tall, thread.id]);
+  useLayoutEffect(() => {
+    // The field is wider on a row of its own: measure its lines again before the box glides.
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "26px";
+    el.style.height = `${Math.min(el.scrollHeight, 170)}px`;
+  }, [tall]);
+  useGlide(boxRef, String(tall), thread.id, 260);
   const pName = shortProvider(thread.primary_provider);
   const vName = shortProvider(thread.verifier_provider);
   const visibleModels = browseInfo
@@ -1699,50 +1743,48 @@ export const Composer = React.memo(function Composer({
         </div>
       )}
       {/* Inline Interactive Permission & Agent Question Cards */}
-      {pendingPermissions.map((req) =>
-        req.kind === "question" && req.questions && req.questions.length > 0 ? (
-          <QuestionPromptCard
-            key={req.id}
-            req={req}
-            onSubmit={(payload) => onResolvePermission(req.id, payload)}
-            onCancel={() => onResolvePermission(req.id, null)}
-          />
-        ) : (
-          <div key={req.id} className="permission-card">
-            <div className="permission-head">
-              <span className={`dot ${req.provider}`} />
-              <strong>{t("권한 승인 필요", "Permission required")}</strong>
-              <span className="permission-tool">{req.title}</span>
-            </div>
-            {req.detail && <pre className="permission-detail">{req.detail}</pre>}
-            <div className="permission-actions">
-              {req.options.map((opt) => {
-                const isDeny = opt.kind.includes("reject") || opt.kind.includes("deny");
-                const isAllow = opt.kind.includes("allow");
-                const isPrimaryAllow =
-                  opt.kind === "allow_turn" || (isAllow && !opt.kind.includes("always") && !opt.kind.includes("secondary"));
-                return (
+      <div className="ask-tray" ref={trayRef}>
+        {pendingPermissions.map((req) => {
+          if (req.kind === "question" && req.questions && req.questions.length > 0) {
+            return (
+              <QuestionPromptCard
+                key={req.id}
+                req={req}
+                named={thread.mode === "pair"}
+                onSubmit={(payload) => onResolvePermission(req.id, payload)}
+                onCancel={() => onResolvePermission(req.id, null)}
+              />
+            );
+          }
+          const { command, rest } = askedFor(req.title, req.detail);
+          return (
+            <div key={req.id} className="permission-card">
+              <div className="permission-head">
+                <strong>
+                  {req.title.startsWith("Bash:")
+                    ? t("이 명령을 실행하려고 합니다", "Wants to run this command")
+                    : t("허용이 필요합니다", "Permission required")}
+                </strong>
+                {thread.mode === "pair" && <span className="permission-tool">{shortProvider(req.provider)}</span>}
+              </div>
+              <pre className="permission-detail">{command}</pre>
+              {rest && <pre className="permission-rest">{rest}</pre>}
+              <div className="permission-actions">
+                {answers(req).map((opt) => (
                   <button
-                    key={opt.optionId}
+                    key={opt.optionId ?? "cancel"}
                     type="button"
-                    className={isPrimaryAllow ? "primary-btn" : isDeny ? "perm-deny-btn" : "mini-btn"}
+                    className={`ask-btn ask-${opt.optionId === null ? "cancel" : askReach(opt.kind)}`}
                     onClick={() => onResolvePermission(req.id, opt.optionId)}
                   >
                     {opt.label}
                   </button>
-                );
-              })}
-              <button
-                type="button"
-                className="perm-deny-btn"
-                onClick={() => onResolvePermission(req.id, null)}
-              >
-                {t("취소", "Cancel")}
-              </button>
+                ))}
+              </div>
             </div>
-          </div>
-        )
-      )}
+          );
+        })}
+      </div>
 
       {/* Server-side queue: sent in order when the running turn ends */}
       {queuedItems.length > 0 && (
@@ -1758,7 +1800,7 @@ export const Composer = React.memo(function Composer({
                   className="queue-text"
                   title={qItem.source === "session" ? t("다른 세션이 보낸 메시지", "Sent by another session") : undefined}
                 >
-                  {qItem.source === "session" && <span className="queue-source">{t("세션", "Session")}</span>}
+                  {qItem.source !== "user" && <span className="queue-source">{isConnector(qItem.source) ? connectorName(qItem.source, lang) : t("세션", "Session")}</span>}
                   {qItem.prompt}
                 </span>
                 <button
@@ -1819,6 +1861,8 @@ export const Composer = React.memo(function Composer({
       {(agentBandItems.length > 0 || concurrentRuns >= 2) && (() => {
         const visibleItems = agentBandItems.slice(0, 3);
         const overflowCount = Math.max(0, agentBandItems.length - visibleItems.length);
+        // Phones have room for one item (styles.css hides the rest), so their +N counts everything after the first.
+        const phoneOverflowCount = Math.max(0, agentBandItems.length - 1);
         const backgroundItems = agentBandItems.filter((item) => item.kind !== "tool");
         const canOpenRunsPopover = backgroundItems.length > 0 || running || concurrentRuns >= 2;
         const formatTitleTooltip = (item: AgentBandItem) => {
@@ -2035,14 +2079,15 @@ export const Composer = React.memo(function Composer({
                 })}
               </div>
               <div className="agent-band-right">
-                {overflowCount > 0 && (
+                {phoneOverflowCount > 0 && (
                   <button
                     type="button"
-                    className={`band-more-btn ${openPop === "runs" ? "open" : ""}`}
+                    className={`band-more-btn ${overflowCount > 0 ? "" : "band-more-phone"} ${openPop === "runs" ? "open" : ""}`}
                     title={t("실행 중인 작업 모두 보기", "View all active tasks")}
                     onClick={() => setOpenPop((p) => (p === "runs" ? null : "runs"))}
                   >
-                    +{overflowCount}
+                    <span className="band-more-wide">+{overflowCount}</span>
+                    <span className="band-more-phone">+{phoneOverflowCount}</span>
                   </button>
                 )}
                 {canOpenRunsPopover && (
@@ -2168,7 +2213,7 @@ export const Composer = React.memo(function Composer({
             <>
               <div className="pop-divider" />
               <EffortSlider
-                label={t("추론 강도 (Effort)", "Reasoning effort")}
+                label={t("추론 강도", "Reasoning effort")}
                 value={thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")}
                 onChange={(next) => {
                   const patch: Parameters<ComposerProps["onUpdateThread"]>[0] = {
@@ -2176,7 +2221,7 @@ export const Composer = React.memo(function Composer({
                   };
                   if (thread.primary_provider !== browseInfo.id) {
                     patch.primary_provider = browseInfo.id;
-                    patch.primary_model = browseInfo.defaultModel ?? browseInfo.models[0]?.id;
+                    patch.primary_model = startModel(browseInfo.id, providers, appSettings);
                   }
                   onUpdateThread(patch);
                 }}
@@ -2371,7 +2416,8 @@ export const Composer = React.memo(function Composer({
       )}
 
       <div
-        className={`composer-box ${dragOver ? "drag-over" : ""}`}
+        ref={boxRef}
+        className={`composer-box ${tall ? "is-tall" : ""} ${dragOver ? "drag-over" : ""}`}
         onDragOver={(e) => {
           if (!Array.from(e.dataTransfer.types || []).includes("Files")) return;
           e.preventDefault();
@@ -2512,27 +2558,45 @@ export const Composer = React.memo(function Composer({
           </div>
         )}
 
-        <textarea
-          ref={textareaRef}
-          className="composer-textarea"
-          enterKeyHint="enter"
-          placeholder={
-            thread.compacting
-              ? t(
-                  "압축 중입니다. 지금 보내면 끝난 뒤 전송됩니다",
-                  "Compacting. Messages you send now go out when it finishes"
-                )
-              : thread.mode === "pair" && target === "verifier"
-                ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
-                : t(`${pName}에게 메시지 입력 (@, /)`, `Message ${pName} (@, /)`)
-          }
-          value={text}
-          onChange={handleInput}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          rows={1}
-        />
+        <div className="composer-text">
+          <textarea
+            ref={textareaRef}
+            className="composer-textarea"
+            enterKeyHint="enter"
+            // A message, not a contact field: iOS offered the home address above the keyboard
+            autoComplete="off"
+            placeholder={
+              thread.compacting
+                ? t(
+                    "압축 중입니다. 지금 보내면 끝난 뒤 전송됩니다",
+                    "Compacting. Messages you send now go out when it finishes"
+                  )
+                : thread.mode === "pair" && target === "verifier"
+                  ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
+                  : running
+                    ? t("하는 일에 덧붙일 말", "Add to what it is doing")
+                    : t("메시지", "Message")
+            }
+            value={text}
+            onChange={handleInput}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            rows={1}
+          />
+          <button
+            type="button"
+            className={`flat-icon-btn mic-btn ${voice.recording ? "on" : ""}`}
+            disabled={voice.busy}
+            aria-pressed={voice.recording}
+            aria-label={voice.recording ? t("녹음을 끝내고 받아쓰기", "Stop and write it down") : t("말로 적기", "Dictate")}
+            title={voice.recording ? t("녹음을 끝내고 받아쓰기", "Stop and write it down") : t("말로 적기", "Dictate")}
+            onClick={onMic}
+          >
+            {voice.recording ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+          </button>
+        </div>
 
+        {voice.line}
         <div className="composer-bar">
           <div className="composer-controls">
             <button
@@ -2556,17 +2620,13 @@ export const Composer = React.memo(function Composer({
               <span className={`dot ${thread.primary_provider}`} />
               <span className="trigger-label">{curMain}</span>
               {curTier && <span className="model-tier">{curTier}</span>}
-              {!curTier && displayTier && <span className="model-tier effort-in-trigger">{displayTier}</span>}
+              {!curTier && displayTier && (
+                <span className="model-tier">
+                  {t({ Low: "낮음", Medium: "보통", High: "높음", XHigh: "아주 높음", Max: "최대" }[displayTier] ?? displayTier, displayTier)}
+                </span>
+              )}
               <ChevronDown size={12} style={{ color: "var(--text-muted)" }} />
             </button>
-
-            {supportsEffort(thread.primary_provider) && (
-              <EffortInline
-                label={t("추론 강도", "Reasoning effort")}
-                value={thread.primary_effort || (thread.primary_provider === "claude" ? "medium" : "high")}
-                onChange={(next) => onUpdateThread({ primary_effort: next })}
-              />
-            )}
 
             {thread.mode === "pair" && target === "verifier" && (
               <span className="target-note">{t(`수신: ${vName}`, `To: ${vName}`)}</span>
@@ -2580,6 +2640,7 @@ export const Composer = React.memo(function Composer({
               className={`flat-trigger ${thread.mode === "pair" && thread.auto_verify ? "on" : ""} ${openPop === "verify" ? "open" : ""}`}
               onClick={() => setOpenPop((cur) => (cur === "verify" ? null : "verify"))}
               title={t("자동 검증 및 페어 설정", "Auto-verify and pair settings")}
+              aria-label={`${t("자동 검증 및 페어 설정", "Auto-verify and pair settings")}: ${verifyTriggerLabel}`}
             >
               <ShieldCheck size={13} />
               <span className="trigger-label trigger-label-full">{verifyTriggerLabel}</span>
@@ -2589,45 +2650,47 @@ export const Composer = React.memo(function Composer({
 
             {running ? (
               <>
-                <div
-                  className="busy-mode-toggle"
-                  role="group"
-                  aria-label={t("실행 중 메시지 전송 방식", "Send mode while running")}
-                >
-                  {(thread.primary_provider === "claude" || thread.primary_provider === "agy") && (
+                {(text.trim() || attachments.length > 0) && (
+                  <div
+                    className="busy-mode-toggle"
+                    role="group"
+                    aria-label={t("실행 중 메시지 전송 방식", "Send mode while running")}
+                  >
+                    {(thread.primary_provider === "claude" || thread.primary_provider === "agy") && (
+                      <button
+                        type="button"
+                        className={busySendMode === "steer" ? "active" : ""}
+                        onClick={() => selectBusySendMode("steer")}
+                        title={t("실행 중인 작업 흐름에 바로 끼워 넣기", "Steer directly into the running turn")}
+                      >
+                        {t("끼어들기", "Steer")}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className={busySendMode === "steer" ? "active" : ""}
-                      onClick={() => selectBusySendMode("steer")}
-                      title={t("실행 중인 작업 흐름에 바로 끼워 넣기", "Steer directly into the running turn")}
+                      className={
+                        busySendMode === "queue" ||
+                        (busySendMode === "steer" &&
+                          thread.primary_provider !== "claude" &&
+                          thread.primary_provider !== "agy")
+                          ? "active"
+                          : ""
+                      }
+                      onClick={() => selectBusySendMode("queue")}
+                      title={t("현재 턴 종료 후 자동 전송", "Auto-send after current turn finishes")}
                     >
-                      {t("끼어들기", "Steer")}
+                      {t("대기", "Queue")}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className={
-                      busySendMode === "queue" ||
-                      (busySendMode === "steer" &&
-                        thread.primary_provider !== "claude" &&
-                        thread.primary_provider !== "agy")
-                        ? "active"
-                        : ""
-                    }
-                    onClick={() => selectBusySendMode("queue")}
-                    title={t("현재 턴 종료 후 자동 전송", "Auto-send after current turn finishes")}
-                  >
-                    {t("대기", "Queue")}
-                  </button>
-                  <button
-                    type="button"
-                    className={busySendMode === "interrupt" ? "active" : ""}
-                    onClick={() => selectBusySendMode("interrupt")}
-                    title={t("현재 작업 중단 후 바로 보내기", "Interrupt current task and send now")}
-                  >
-                    {t("중단 후 전송", "Interrupt")}
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      className={busySendMode === "interrupt" ? "active" : ""}
+                      onClick={() => selectBusySendMode("interrupt")}
+                      title={t("현재 작업 중단 후 바로 보내기", "Interrupt current task and send now")}
+                    >
+                      {t("중단 후 전송", "Interrupt")}
+                    </button>
+                  </div>
+                )}
                 {(text.trim() || attachments.length > 0) && (
                   <button
                     type="button"

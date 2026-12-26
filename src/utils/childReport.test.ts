@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseChildReport } from "./childReport";
-import { buildParentReportPrompt, type ChildReport } from "../../server/parent-report";
+import { REPORT_MAX_LINES, REPORT_PER_CHILD_CHARS, buildParentReportPrompt, type ChildReport } from "../../server/parent-report";
 
 const ID_A = "11111111-2222-4333-8444-555555555555";
 const ID_B = "66666666-7777-4888-9999-000000000000";
@@ -32,8 +32,13 @@ test("parses the server's report prompt into body and status only", () => {
   assert.ok(!item.body.includes("threadId") && !item.body.includes("상태"));
 });
 
+test("a request nobody answered reads as expired, not as failed or refused", () => {
+  const parsed = parseChildReport(buildParentReportPrompt([report({ status: "expired", text: "rm -rf build" })]));
+  assert.deepEqual(parsed?.items.map((i) => [i.status, i.body]), [["expired", "rm -rf build"]]);
+});
+
 test("maps failed and waiting, keeps nested indentation, flags truncation", () => {
-  const long = Array.from({ length: 9 }, (_, i) => (i === 1 ? `  - nested ${i}` : `line ${i}`)).join("\n");
+  const long = Array.from({ length: REPORT_MAX_LINES + 3 }, (_, i) => (i === 1 ? `  - nested ${i}` : `line ${i}`)).join("\n");
   const parsed = parseChildReport(
     buildParentReportPrompt([
       report({ status: "failed", text: long }),
@@ -55,7 +60,7 @@ test("maps failed and waiting, keeps nested indentation, flags truncation", () =
 });
 
 test("counts omitted children and blanks the empty-body placeholder", () => {
-  const big = "x".repeat(690);
+  const big = "x".repeat(REPORT_PER_CHILD_CHARS - 10);
   const reports = Array.from({ length: 6 }, (_, i) =>
     report({ childThreadId: `${i}1111111-2222-4333-8444-555555555555`, childTitle: `S${i}`, text: big })
   );

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BridgeDB } from "./db.js";
-import { dailyScheduleDue, localDateKey, scheduleMessage } from "./schedule-due.js";
+import { dailyScheduleDue, localDateKey, nextRunAt, scheduleDue, scheduleMessage } from "./schedule-due.js";
 
 // Local wall-clock times, so the checks hold in any server time zone.
 const at = (day: number, h: number, m: number, s = 0) => new Date(2026, 11, day, h, m, s);
@@ -106,4 +106,35 @@ describe("schedule arming in the database", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("the next run", () => {
+  // 2026-12-23 is a Wednesday.
+  const now = at(23, 10, 30);
+  const s = (over: Record<string, unknown>) =>
+    ({ enabled: 1, daily_time: null, interval_minutes: 60, days: null, window_start: null, window_end: null, last_run_at: iso(at(23, 10, 0)), enabled_at: iso(at(1, 0, 0)), created_at: iso(at(1, 0, 0)), ...over }) as Parameters<typeof nextRunAt>[0];
+  const cases: Array<[string, Record<string, unknown>, Date | null]> = [
+    ["off", { enabled: 0 }, null],
+    ["daily, later today", { daily_time: "18:00", last_run_at: iso(at(22, 18, 0)) }, at(23, 18, 0)],
+    ["daily, done today", { daily_time: "09:00" }, at(24, 9, 0)],
+    ["daily, not done yet", { daily_time: "09:00", last_run_at: iso(at(22, 9, 0)) }, now],
+    ["daily, switched on after its time", { daily_time: "09:00", last_run_at: null, enabled_at: iso(at(23, 10, 0)) }, at(24, 9, 0)],
+    ["Mondays", { daily_time: "09:00", days: "1" }, at(28, 9, 0)],
+    ["every hour", {}, at(23, 11, 0)],
+    ["every hour at night", { window_start: "22:00", window_end: "06:00" }, at(23, 22, 0)],
+    ["every hour in office hours, on weekends", { days: "6,7", window_start: "09:00", window_end: "18:00" }, at(26, 9, 0)],
+    ["every hour on Fridays", { days: "5" }, at(25, 0, 0)],
+    ["never run", { last_run_at: null }, now],
+    ["once a week", { interval_minutes: 10_080 }, at(30, 10, 0)],
+    ["a time that does not exist", { daily_time: "99:99" }, null],
+  ];
+  for (const [name, over, want] of cases) {
+    it(name, () => {
+      const got = nextRunAt(s(over), now);
+      assert.equal(got?.toString(), want?.toString());
+      if (!got || got === now) return;
+      assert.equal(scheduleDue(s(over), got).due, true);
+      assert.equal(scheduleDue(s(over), new Date(got.getTime() - 60_000)).due, false);
+    });
+  }
 });

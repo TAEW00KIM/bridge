@@ -1,4 +1,5 @@
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
+import { flushSync } from "react-dom";
 import { useAppSettings } from "../settingsStore";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
@@ -47,7 +48,7 @@ function WindowRow({
     value = t("로그인 필요", "Sign-in needed");
     level = "warn";
   } else if (provider.status !== "ok") {
-    value = t("확인 불가", "Unavailable");
+    value = t("확인 안 됨", "Not checked");
   } else if (!win) {
     value = t("기록 없음", "No data");
   } else {
@@ -74,9 +75,29 @@ function WindowRow({
 export function UsageLimits() {
   const pollMs = (useAppSettings().server?.advanced.usagePollMinutes ?? 3) * 60_000;
   const { t, lang } = useI18n();
-  const [limits, setLimits] = useState<UsageLimitsReport | null>(null);
+  const [limits, setLimits] = useState<Partial<UsageLimitsReport>>({});
   const [cli, setCli] = useState<CliVersionsReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLElement | null>(null);
+  const brief = (name: string, p: ProviderLimits | undefined) => {
+    const pct = (w: LimitWindow | null | undefined) => (w ? `${Math.round(usedPctFromRemaining(w.remainingPct))}%` : t("기록 없음", "no data"));
+    const worst = p?.status === "ok" ? Math.max(...[p.fiveHour, p.weekly].map((w) => (w ? usedPctFromRemaining(w.remainingPct) : 0))) : 0;
+    return (
+      <span className={`usage-brief is-${p?.status === "ok" ? usageLevel(worst) : "muted"}`}>
+        <span>{name}</span>
+        <span>
+          {!p
+            ? t("확인 중", "Checking")
+            : p.status === "login_required"
+              ? t("로그인 필요", "Sign-in needed")
+              : p.status !== "ok"
+                ? t("확인 안 됨", "Not checked")
+                : t(`5시간 ${pct(p.fiveHour)}, 주간 ${pct(p.weekly)}`, `5h ${pct(p.fiveHour)}, week ${pct(p.weekly)}`)}
+        </span>
+      </span>
+    );
+  };
   const inflight = useRef(false);
 
   const load = useCallback(async (refresh = false) => {
@@ -84,9 +105,14 @@ export function UsageLimits() {
     inflight.current = true;
     setLoading(true);
     try {
-      const [l, v] = await Promise.allSettled([api.getUsageLimits(refresh), api.getCliVersions()]);
-      // An older server answers unknown /api paths with index.html (parsed as {}): only accept the expected shape.
-      if (l.status === "fulfilled" && l.value?.claude && l.value?.agy) setLimits(l.value);
+      // Each is shown as soon as it is there: one that hangs does not hold up the other.
+      const show = (key: "claude" | "agy") =>
+        api.getUsageLimits(key, refresh).then((r) => {
+          // An older server answers unknown /api paths with index.html (parsed as {}): only accept the expected shape.
+          const value = r?.[key];
+          if (value) setLimits((cur) => ({ ...cur, [key]: value }));
+        });
+      const [v] = await Promise.allSettled([api.getCliVersions(), show("claude"), show("agy")]);
       if (v.status === "fulfilled" && v.value?.state?.claude && Array.isArray(v.value.state.events)) setCli(v.value);
     } finally {
       inflight.current = false;
@@ -124,10 +150,28 @@ export function UsageLimits() {
     .filter(Boolean)
     .join(", ");
 
+  // Numbers from before stay while agy does not answer: when they are from is there for whoever looks.
+  const checkedAt = (p: ProviderLimits | undefined) =>
+    p?.status === "ok" ? t(`${formatReset(p.fetchedAt, lang)}에 확인한 값`, `As of ${formatReset(p.fetchedAt, lang)}`) : undefined;
+
+  // The button that was pressed goes away with its view: the one that undoes it takes the focus.
+  const fold = (next: boolean) => {
+    flushSync(() => setOpen(next));
+    boxRef.current?.querySelector<HTMLButtonElement>(next ? ".usage-fold" : ".usage-briefs")?.focus({ preventScroll: true });
+  };
+
   return (
-    <section className="usage-limits" aria-label={t("사용량", "Usage")}>
+    <section ref={boxRef} className={`usage-limits ${open ? "is-open" : ""}`} aria-label={t("사용량", "Usage")}>
+      <button type="button" className="usage-briefs" aria-expanded={open} title={t("사용량 자세히", "Usage details")} onClick={() => fold(true)}>
+        {brief("Claude", limits.claude)}
+        {brief("Gemini", limits.agy)}
+      </button>
+      <div className="usage-more">
       <div className="usage-head">
-        <span>{t("사용량", "Usage")}</span>
+        <button type="button" className="usage-fold" aria-expanded={open} title={t("사용량 접기", "Fold usage")} onClick={() => fold(false)}>
+          {t("사용량", "Usage")}
+          <ChevronDown size={12} />
+        </button>
         <button
           type="button"
           className="icon-btn usage-refresh"
@@ -139,11 +183,11 @@ export function UsageLimits() {
         </button>
       </div>
       <div className="usage-provider">Claude</div>
-      <WindowRow label={t("5시간", "5h")} win={limits?.claude.fiveHour ?? null} provider={limits?.claude} lang={lang} t={t} />
-      <WindowRow label={t("주간", "Week")} win={limits?.claude.weekly ?? null} provider={limits?.claude} lang={lang} t={t} />
-      <div className="usage-provider">Gemini (agy)</div>
-      <WindowRow label={t("5시간", "5h")} win={limits?.agy.fiveHour ?? null} provider={limits?.agy} lang={lang} t={t} />
-      <WindowRow label={t("주간", "Week")} win={limits?.agy.weekly ?? null} provider={limits?.agy} lang={lang} t={t} />
+      <WindowRow label={t("5시간", "5h")} win={limits.claude?.fiveHour ?? null} provider={limits.claude} lang={lang} t={t} />
+      <WindowRow label={t("주간", "Week")} win={limits.claude?.weekly ?? null} provider={limits.claude} lang={lang} t={t} />
+      <div className="usage-provider" title={checkedAt(limits.agy)}>Gemini (agy)</div>
+      <WindowRow label={t("5시간", "5h")} win={limits.agy?.fiveHour ?? null} provider={limits.agy} lang={lang} t={t} />
+      <WindowRow label={t("주간", "Week")} win={limits.agy?.weekly ?? null} provider={limits.agy} lang={lang} t={t} />
       {versions && (
         <div className="usage-cli" title={cli?.state.lastError ?? undefined}>
           {versions}
@@ -186,6 +230,7 @@ export function UsageLimits() {
           })}
         </div>
       )}
+      </div>
     </section>
   );
 }

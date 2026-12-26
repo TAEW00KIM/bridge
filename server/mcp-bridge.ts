@@ -6,6 +6,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { decideSessionClose, type ProjectLink, type ThreadLink } from "./session-permissions.js";
+import { refuseBridgeTarget, type ScreenInfo } from "./computer-guard.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,7 +64,8 @@ async function recordSessionLink(link: {
 async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: unknown): Promise<T> {
   const res = await fetch(`${BASE_URL}${endpoint}`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(process.env.BRIDGE_THREAD_ID ? { "X-Bridge-Caller": process.env.BRIDGE_THREAD_ID } : {}) },
+    signal: AbortSignal.timeout(30_000),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -111,7 +113,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_spawn_session",
     description:
-      "지정한 프로젝트에 새 Bridge 작업 세션을 생성하고 백그라운드로 지시를 실행합니다. 큰 작업이나 병렬 작업을 Main에서 위임할 때 사용합니다. 하위 세션의 완료 보고는 보통 이 세션의 턴이 끝난 뒤 들어오므로, 띄운 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출해 보고와 답을 확인하세요.",
+      "지정한 프로젝트에 새 Bridge 작업 세션을 생성하고 백그라운드로 지시를 실행합니다. 큰 작업이나 병렬 작업을 Main에서 위임할 때 사용합니다. 하위 세션의 완료 보고는 이 세션이 작업 중이어도 보통 다음 도구 호출이 끝날 때 자동으로 들어오니, 기다리려고 상태를 반복해서 조회하지 마세요. Claude가 아닌 세션과 자동 검증을 켠 페어 세션은 턴이 끝난 뒤 받으므로, 긴 작업 중이면 bridge_check_inbox로 확인하세요.",
     inputSchema: {
       type: "object",
       properties: {
@@ -144,7 +146,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_send_to_session",
     description:
-      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중일 때의 동작은 mode로 고릅니다: steer(기본)는 진행 중인 턴에 바로 끼워 넣고(status: steered), 끼어들기를 받을 수 없는 상태면 대기열로 갑니다. queue는 지금 턴이 끝난 뒤 순서대로 보냅니다(status: queued, position). interrupt는 하던 작업을 멈추고 바로 보내므로 사용자가 멈추라고 했을 때만 쓰세요. 결과의 status로 실제로 어떻게 들어갔는지 사용자에게 알리세요. 상대의 답은 이 세션의 턴이 끝나야 들어오므로, 질문을 보낸 뒤 긴 작업을 이어 간다면 단계 사이에 bridge_check_inbox를 호출하세요.",
+      "이미 열려 있는 기존 Bridge 세션에 후속 메시지를 보냅니다. 대상이 실행 중일 때의 동작은 mode로 고릅니다: steer(기본)는 진행 중인 턴에 바로 끼워 넣고(status: steered), 끼어들기를 받을 수 없는 상태면 대기열로 갑니다. queue는 지금 턴이 끝난 뒤 순서대로 보냅니다(status: queued, position). interrupt는 하던 작업을 멈추고 바로 보내므로 사용자가 멈추라고 했을 때만 쓰세요. 결과의 status로 실제로 어떻게 들어갔는지 사용자에게 알리세요. 상대가 하위 세션이면 작업이 끝날 때 결과 보고가 자동으로 들어옵니다.",
     inputSchema: {
       type: "object",
       properties: {
@@ -162,7 +164,7 @@ const BRIDGE_TOOLS = [
   {
     name: "bridge_check_inbox",
     description:
-      "이 세션이 받은 메시지를 지금 꺼내 봅니다: 다른 세션이 보냈지만 이 세션이 실행 중이라 대기열에 묶인 메시지와, 아직 전달되지 않은 하위 세션 완료 보고. 다른 세션에 질문을 보낸 뒤 긴 작업을 이어 갈 때 단계 사이에 호출하세요. 꺼낸 메시지는 턴이 끝난 뒤 다시 오지 않습니다. 사용자가 직접 넣은 대기 메시지는 건드리지 않으며, 자기 세션의 것만 볼 수 있습니다.",
+      "이 세션이 받은 메시지를 지금 꺼내 봅니다: 다른 세션이 보냈지만 이 세션이 실행 중이라 대기열에 묶인 메시지와, 아직 전달되지 않은 하위 세션 완료 보고. Claude 세션은 보통 둘 다 실행 중에 자동으로 받으므로 부를 필요가 없습니다. 다른 모델의 세션이나 자동 검증을 켠 페어 세션이 긴 작업 중에 확인할 때 씁니다. 꺼낸 메시지는 턴이 끝난 뒤 다시 오지 않습니다. 사용자가 직접 넣은 대기 메시지는 건드리지 않으며, 자기 세션의 것만 볼 수 있습니다.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -229,6 +231,99 @@ const BRIDGE_TOOLS = [
     },
   },
 ];
+
+/** For ordinary sessions: a bot does not call other bots. */
+const ASK_TOOLS = [
+  {
+    name: "bridge_list_bots",
+    description: "사용자가 만든 봇의 목록(이름, 맡은 일, 프로젝트)을 봅니다. 봇은 역할과 기억을 가지고 오래 일하는 에이전트입니다.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "bridge_ask_bot",
+    description:
+      "봇에게 일을 맡기거나 물어봅니다. 그 봇의 역할, 기억, 스킬을 아는 새 대화가 이 세션의 하위로 열리고, 끝나면 답이 하위 세션 보고로 자동으로 들어오니 기다리며 조회하지 마세요. 봇은 이 세션의 대화를 모르므로 필요한 배경을 함께 적습니다. 이어서 물으려면 결과의 threadId로 bridge_send_to_session을 씁니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bot: { type: "string", description: "봇 이름(bridge_list_bots의 name)" },
+        prompt: { type: "string", description: "맡길 일이나 물을 것" },
+      },
+      required: ["bot", "prompt"],
+    },
+  },
+];
+
+/** Listed only in a bot's conversations, so other sessions do not carry its description. */
+const BOT_TOOLS = [
+  {
+    name: "bridge_bot_memory",
+    description:
+      "이 봇의 기억과, 모든 봇이 함께 보는 사용자 정보를 읽고 고칩니다. 결과에 pending이 있으면 아직 저장되지 않은 것이니, 저장했다고 말하지 말고 사용자의 확인이 필요하다고 알립니다. 둘 다 다음 대화에도 이어집니다. add는 한 줄을 더하고, replace와 remove는 old에 적은 원문을 바꾸거나 지웁니다. 다음에도 필요한 것만 짧게 적고 비밀번호, 토큰, 키는 적지 마세요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["read", "add", "replace", "remove"], description: "할 일" },
+        target: {
+          type: "string",
+          enum: ["memory", "user", "values"],
+          description: "memory(기본)는 이 봇이 맡은 일의 사실과 결정, user는 사용자가 어떤 사람이고 어떻게 일하기를 바라는지, values는 '이름: 값' 한 줄씩인 내 값 양식(replace로 그 줄을 바꿔 채움)",
+        },
+        text: { type: "string", description: "더할 내용 또는 바꿀 내용" },
+        old: { type: "string", description: "replace, remove에서 찾을 원문(적힌 그대로, 한 곳만 가리키게)" },
+        reason: { type: "string", description: "왜 고치는지 한 줄(변경 내역에 남음)" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "bridge_bot_skill",
+    description:
+      "이 봇이 적어 둔 스킬(다시 쓸 절차)을 읽고 적습니다. 결과에 pending이 있으면 아직 저장되지 않은 것이니, 저장했다고 말하지 말고 사용자의 확인이 필요하다고 알립니다. list는 목록, read는 본문이나 딸린 파일, write는 새로 적거나 통째로 바꾸기, edit는 old에 적은 원문만 바꾸기, remove는 지우기입니다. 여러 단계를 거친 일을 끝냈고 다시 할 만하면 순서, 통한 명령, 주의할 점과 이유를 적으세요. 그날 있었던 일, 비밀번호, 토큰은 적지 마세요.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "read", "write", "edit", "remove"], description: "할 일" },
+        name: { type: "string", description: "스킬 이름. 짧은 소문자와 붙임표(예: release-notes, 주간-정리)" },
+        description: { type: "string", description: "write: 언제 쓰는 스킬인지 한 줄. 목록에는 이 줄만 보임" },
+        body: { type: "string", description: "write: 절차 본문(Markdown). 앞머리(---)는 넣지 않음" },
+        old: { type: "string", description: "edit: 찾을 원문(한 곳만 가리키게)" },
+        text: { type: "string", description: "edit: 바꿀 내용" },
+        path: { type: "string", description: "read: 딸린 파일 경로(예: references/api.md)" },
+        offset: { type: "number", description: "read: 이어서 읽을 위치. 앞 결과의 next 값" },
+        reason: { type: "string", description: "왜 고치는지 한 줄(변경 내역에 남음)" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "bridge_bot_search",
+    description:
+      "이 봇이 사용자와 나눈 지난 대화에서 글자를 찾습니다. 다른 봇이나 다른 세션의 대화는 나오지 않습니다. query에는 문장보다 낱말 한두 개를 넣으세요. 앞뒤를 읽으려면 결과의 turnId를 넣어 다시 부릅니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "찾을 낱말. 빈칸으로 나누면 많이 맞는 것이 먼저 나옴" },
+        turnId: { type: "string", description: "이 메시지의 앞뒤 대화를 읽음(query 대신)" },
+        limit: { type: "number", description: "결과 수(기본 8, 최대 20)" },
+      },
+    },
+  },
+];
+
+async function isBotConversation(): Promise<boolean> {
+  if (!CALLER_THREAD_ID) return false;
+  try {
+    // A slow answer must not hold up a session that has no bot.
+    const { bot } = await Promise.race([
+      bridgeApi<{ bot: { id: string } | null }>(`/api/threads/${CALLER_THREAD_ID}/bot`),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 2_000).unref()),
+    ]);
+    return Boolean(bot);
+  } catch {
+    return false;
+  }
+}
 
 const COMPUTER_TOOLS = [
   {
@@ -475,6 +570,38 @@ async function callTool(name: string, args: Record<string, unknown>) {
     };
   }
 
+  if (name === "bridge_list_bots" || name === "bridge_ask_bot") {
+    const { bots } = await bridgeApi<{ bots: Array<{ id: string; name: string; about: string; project_id: string; running: boolean }> }>("/api/bots");
+    if (name === "bridge_list_bots") {
+      const { projects } = await bridgeApi<{ projects: Array<{ id: string; name: string }> }>("/api/projects");
+      return bots.map((b) => ({ name: b.name, about: b.about, project: projects.find((p) => p.id === b.project_id)?.name ?? "", running: b.running }));
+    }
+    const wanted = String(args.bot || "").trim().toLowerCase();
+    const prompt = String(args.prompt || "").trim();
+    if (!wanted || !prompt) throw new Error("bot과 prompt가 필요합니다.");
+    const hits = bots.filter((b) => b.name.toLowerCase() === wanted || b.id === wanted);
+    // The list leaves out bots with company work. One the user named can still be asked.
+    if (hits.length === 0) {
+      const res = await bridgeApi<{ thread: { id: string; title: string }; note?: string }>(`/api/bots/${encodeURIComponent(wanted)}/ask`, "POST", { prompt }).catch((err: Error) => {
+        if (!/찾을 수 없습니다/.test(err.message)) throw err;
+        return null;
+      });
+      if (res) {
+        await recordSessionLink({ action: "spawn", targetThreadId: res.thread.id, targetTitle: res.thread.title });
+        return { ok: true, bot: String(args.bot).trim(), threadId: res.thread.id, status: "started", ...(res.note ? { note: res.note } : {}) };
+      }
+    }
+    if (hits.length !== 1) throw new Error(`"${args.bot}" 봇을 ${hits.length === 0 ? "찾지 못했습니다" : "하나로 정할 수 없습니다"}. 있는 봇: ${bots.map((b) => b.name).join(", ") || "없음"}`);
+    const { thread, note } = await bridgeApi<{ thread: { id: string; title: string }; note?: string }>(`/api/bots/${hits[0].id}/ask`, "POST", { prompt });
+    await recordSessionLink({ action: "spawn", targetThreadId: thread.id, targetTitle: thread.title });
+    return { ok: true, bot: hits[0].name, threadId: thread.id, status: "started", ...(note ? { note } : {}) };
+  }
+
+  if (name === "bridge_bot_memory" || name === "bridge_bot_skill" || name === "bridge_bot_search") {
+    if (!CALLER_THREAD_ID) throw new Error("이 세션의 ID를 알 수 없어 봇 도구를 쓸 수 없습니다(BRIDGE_THREAD_ID 없음).");
+    return bridgeApi(`/api/threads/${CALLER_THREAD_ID}/${name.slice(7).replace("_", "-")}`, "POST", args);
+  }
+
   if (name === "bridge_check_inbox") {
     if (!CALLER_THREAD_ID) {
       throw new Error("이 세션의 ID를 알 수 없어 받은 메시지를 확인할 수 없습니다(BRIDGE_THREAD_ID 없음).");
@@ -540,7 +667,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
         queueId: res.queueId ?? null,
         note:
           mode === "steer"
-            ? "대상 세션이 지금은 끼어들기를 받을 수 없어 대기열에 넣었습니다. 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다."
+            ? "대상 세션이 지금은 끼어들기를 받을 수 없어 대기열에 넣었습니다. 받을 수 있게 되면 바로 들어가고, 늦어도 지금 턴이 끝날 때 전달됩니다."
             : "대상 세션이 지금 턴이 끝날 때 받거나, 그 전에 bridge_check_inbox로 꺼내 볼 수 있습니다.",
       };
     }
@@ -601,7 +728,12 @@ async function callTool(name: string, args: Record<string, unknown>) {
 
     const detail = await bridgeApi<{
       thread: { id: string; title: string; running?: boolean; archived?: number };
-    }>(`/api/threads/${safeId}`);
+    }>(`/api/threads/${safeId}`).catch((err) => {
+      // A company bot's conversation is not shown, but Main may close it: the list says whether it runs.
+      const listed = threads.find((t) => t.id === safeId.toLowerCase()) as { id: string; title: string; running?: boolean } | undefined;
+      if (!listed) throw err;
+      return { thread: listed };
+    });
 
     let stoppedRunning = false;
     if (detail.thread.running) {
@@ -623,6 +755,9 @@ async function callTool(name: string, args: Record<string, unknown>) {
     return { ok: true, threadId: rawId, title: detail.thread.title, action: "archived", stoppedRunning };
   }
 
+  if (name.startsWith("computer_") && COMPUTER_USE_ENABLED && (await isBotConversation())) {
+    throw new Error("봇의 대화에서는 화면 조작 도구를 쓸 수 없습니다.");
+  }
   if (name.startsWith("computer_") && !COMPUTER_USE_ENABLED) {
     throw new Error("macOS Computer Use MCP is disabled. Set BRIDGE_ENABLE_COMPUTER_USE=1 to opt in.");
   }
@@ -647,11 +782,27 @@ async function callTool(name: string, args: Record<string, unknown>) {
     }
   }
 
+  // Never let a screen-control tool drive Bridge's own window (it holds the Allow button). Read the live windows
+  // first for the pointer and keyboard actions; refuse before anything is sent.
+  const screenInfo = async (): Promise<ScreenInfo> => {
+    try {
+      return (await runMacGui(["windows"])) as ScreenInfo;
+    } catch {
+      // If the window list cannot be read, treat it as unknown: a keyboard/pointer action is refused to stay safe.
+      return { frontmostApp: "Bridge", windows: [] };
+    }
+  };
+  const guard = (action: "click" | "scroll" | "type" | "key" | "activate", a: { x?: number; y?: number; app?: string }, info: ScreenInfo) => {
+    const why = refuseBridgeTarget(action, a, info);
+    if (why) throw new Error(why);
+  };
+
   if (name === "computer_click") {
     const x = Number(args.x);
     const y = Number(args.y);
     const button = typeof args.button === "string" ? args.button : "left";
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("유효한 x, y 좌표가 필요합니다.");
+    guard("click", { x, y }, await screenInfo());
     return runMacGui(["click", String(x), String(y), button]);
   }
 
@@ -660,24 +811,28 @@ async function callTool(name: string, args: Record<string, unknown>) {
     const y = Number(args.y);
     const deltaY = Math.round(Number(args.deltaY || -5));
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("유효한 x, y 좌표가 필요합니다.");
+    guard("scroll", { x, y }, await screenInfo());
     return runMacGui(["scroll", String(x), String(y), String(deltaY)]);
   }
 
   if (name === "computer_type") {
     const text = String(args.text ?? "");
     if (!text) throw new Error("text가 필요합니다.");
+    guard("type", {}, await screenInfo());
     return runMacGui(["type", text]);
   }
 
   if (name === "computer_key") {
     const combo = String(args.combo || "").trim();
     if (!combo) throw new Error("combo가 필요합니다.");
+    guard("key", {}, await screenInfo());
     return runMacGui(["key", combo]);
   }
 
   if (name === "computer_activate_app") {
     const app = String(args.app || "").trim();
     if (!app) throw new Error("app 이름이 필요합니다.");
+    guard("activate", { app }, {});
     return runMacGui(["activate", app]);
   }
 
@@ -719,7 +874,8 @@ rl.on("line", async (line) => {
     }
 
     if (method === "tools/list") {
-      send({ id, result: { tools: TOOLS } });
+      // A bot reads text from outside: it does not get the screen, the mouse and the keyboard.
+      send({ id, result: { tools: (await isBotConversation()) ? [...BRIDGE_TOOLS, ...BOT_TOOLS] : [...TOOLS, ...ASK_TOOLS] } });
       return;
     }
 

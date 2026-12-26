@@ -1,6 +1,8 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { SettingsModal } from "./components/SettingsPanel";
+import { DeviceRequests } from "./components/Devices";
 import { useAppSettings } from "./settingsStore";
+import { startModel } from "./utils/startModel";
 import {
   currentPushSubscription,
   notificationPermission,
@@ -13,18 +15,23 @@ import { ChevronDown, ChevronUp, LayoutGrid, MoreHorizontal, PanelLeft, PanelRig
 import { ApiError, api, getConnectionState, NetworkError, newClientMessageId, subscribeConnection } from "./api";
 import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary";
 import { tr, useI18n } from "./i18n";
-import { getOrderedVisibleThreads, Sidebar, type ThreadPreset } from "./components/Sidebar";
+import { Sidebar, type ThreadPreset } from "./components/Sidebar";
 import { ThreadView, formatTokenShort, parseUsage } from "./components/ThreadView";
+import { Aside, type AsideState } from "./components/Aside";
 import { Composer, type SlashAction } from "./components/Composer";
 import { RightDrawer, type RightDrawerTab } from "./components/RightDrawer";
 import { FileContextMenuHost } from "./components/FileContextMenu";
 import type { InlineArtifactPayload } from "./components/DocumentPreview";
 import { rankGoThreads, scoreGoMatch } from "./utils/fuzzyGo";
-import { canStartSidebarSwipe, classifySwipe, computeViewportState, sidebarOpenAfterSwipe } from "./utils/mobileUi";
+import { canStartSidebarSwipe, classifySwipe, sidebarOpenAfterSwipe } from "./utils/mobileUi";
+import { followVisualViewport } from "./utils/viewportSync";
 import { shouldAbortOnGlobalEscape } from "./utils/composerShortcuts";
 import { buildAgentBandItems, type LiveToolItem } from "./utils/agentBand";
+import { getOrderedVisibleThreads } from "./utils/sidebarRows";
 import { getCmdDigitShortcut, mergeTurnsWithSnapshot, upsertTurn } from "./utils/threadSync";
 
+const LazyBotPanel = React.lazy(() => import("./components/BotPanel").then((m) => ({ default: m.BotPanel })));
+const LazyBotForm = React.lazy(() => import("./components/BotForm").then((m) => ({ default: m.BotForm })));
 const LazyMissionBoard = React.lazy(() =>
   import("./components/MissionBoard").then((m) => ({ default: m.MissionBoard }))
 );
@@ -32,8 +39,8 @@ const LazyGoPalette = React.lazy(() =>
   import("./components/GoPalette").then((m) => ({ default: m.GoPalette }))
 );
 import type {
+  BotSummary,
   CompactingInfo,
-  DecisionFlag,
   DiagnosticsReport,
   GitSnapshot,
   HandoffRecord,
@@ -139,7 +146,7 @@ function pickVerifierProviderFor(
 }
 
 export default function App() {
-  const { lang, toggleLang, t, groupLabel } = useI18n();
+  const { t, groupLabel } = useI18n();
   const { server: appSettings, device: deviceSettings, updateServer } = useAppSettings();
   const runLimit = appSettings?.general.concurrentRunLimit ?? 5;
   const chosenProvider = appSettings?.general.defaultProvider;
@@ -220,6 +227,10 @@ export default function App() {
   }, [chosenProvider]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
+  const [bots, setBots] = useState<BotSummary[]>([]);
+  const [botForm, setBotForm] = useState<{ bot: BotSummary | null } | null>(null);
+  /** Beside the conversation on wide windows; in its place on phones, so it starts closed there. */
+  const [botPanelOpen, setBotPanelOpen] = useState(() => window.innerWidth >= 1100);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(() => {
     try {
       const linked = new URLSearchParams(window.location.search).get("thread");
@@ -314,7 +325,9 @@ export default function App() {
   } | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<{ text: string; nonce: number } | null>(null);
   const [pendingPermissions, setPendingPermissions] = useState<PermissionRequestItem[]>([]);
-  const [decisionFlags, setDecisionFlags] = useState<DecisionFlag[]>([]);
+  const [aside, setAside] = useState<AsideState | null>(null);
+  /** Leaving the question ends it on the server, too: it takes one at a time. */
+  const asideRequest = useRef<AbortController | null>(null);
   const [surfaces, setSurfaces] = useState<SurfaceBlockRecord[]>([]);
   const [watchdogAlert, setWatchdogAlert] = useState<WatchdogAlert | null>(null);
   const [pinRequest, setPinRequest] = useState(0);
@@ -360,7 +373,6 @@ export default function App() {
         hasMoreTurns?: boolean;
         handoffs: HandoffRecord[];
         links: SessionLink[];
-        decisionFlags?: DecisionFlag[];
         surfaces?: SurfaceBlockRecord[];
       }
     >
@@ -411,11 +423,9 @@ export default function App() {
 
   const toggleDrawer = useCallback(() => {
     setDrawerOpen((open) => {
-      const next = !open;
-      if (next && window.innerWidth < 1320) {
-        setSidebarCollapsed(true);
-      }
-      return next;
+      // From 1180 px on there is room for all three; below that the list makes way.
+      if (!open && window.innerWidth < 1180) setSidebarCollapsed(true);
+      return !open;
     });
   }, [setDrawerOpen]);
 
@@ -425,15 +435,28 @@ export default function App() {
   }, []);
 
   const sidebarAsideRef = useRef<HTMLElement | null>(null);
+  // The list slides only when it is opened or closed, not when the window is first drawn.
+  const sideSeen = useRef(sidebarCollapsed);
+  const [sideMoved, setSideMoved] = useState(false);
+  useLayoutEffect(() => {
+    if (sideSeen.current !== sidebarCollapsed) setSideMoved(true);
+    sideSeen.current = sidebarCollapsed;
+  }, [sidebarCollapsed]);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const [drawerMounted, setDrawerMounted] = useState(drawerOpen);
   const [drawerVisualOpen, setDrawerVisualOpen] = useState(drawerOpen);
   const prevDrawerThreadRef = useRef<string | null>(drawerThreadId);
+  // The drawer slides when it is opened or closed, not when another session brings its own.
+  const drawerSeen = useRef(drawerOpen);
+  const [drawerMoved, setDrawerMoved] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const isMobile = window.innerWidth <= 768;
     const threadChanged = prevDrawerThreadRef.current !== drawerThreadId;
     prevDrawerThreadRef.current = drawerThreadId;
+    if (threadChanged) setDrawerMoved(false);
+    else if (drawerSeen.current !== drawerOpen) setDrawerMoved(true);
+    drawerSeen.current = drawerOpen;
     if (drawerOpen) {
       setDrawerMounted(true);
       if (!isMobile || threadChanged) {
@@ -450,13 +473,13 @@ export default function App() {
         cancelAnimationFrame(raf2);
       };
     }
-    if (!isMobile || threadChanged) {
+    if (threadChanged) {
       setDrawerVisualOpen(false);
       setDrawerMounted(false);
       return;
     }
     setDrawerVisualOpen(false);
-    const timer = window.setTimeout(() => setDrawerMounted(false), 270);
+    const timer = window.setTimeout(() => setDrawerMounted(false), 300);
     return () => window.clearTimeout(timer);
   }, [drawerOpen, drawerThreadId]);
 
@@ -493,12 +516,6 @@ export default function App() {
 
   // Sync the shell to visualViewport on mobile so the composer hugs the iOS keyboard
   useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    let rafId = 0;
-    let lastKb = "";
-    let lastVvh = "";
-    let lastTop = "";
     // ?vvdebug=1 (remembered) shows live viewport numbers for diagnosing keyboard gaps on a real phone; ?vvdebug=0 hides
     const debugParam = new URLSearchParams(window.location.search).get("vvdebug");
     if (debugParam === "1") window.localStorage.setItem("bridge.vvdebug", "1");
@@ -509,72 +526,12 @@ export default function App() {
       debugEl.className = "vv-debug";
       document.body.appendChild(debugEl);
     }
-    const setTop = (next: string) => {
-      if (next === lastTop) return;
-      if (next) document.documentElement.style.setProperty("--app-vv-top", next);
-      else document.documentElement.style.removeProperty("--app-vv-top");
-      lastTop = next;
-    };
-    let baseline = 0;
-    let baselineWidth = 0;
-    const clearMobileVars = () => {
-      setTop("");
-      if (lastKb !== "") {
-        delete document.documentElement.dataset.kbOpen;
-        lastKb = "";
-      }
-      if (lastVvh !== "") {
-        document.documentElement.style.removeProperty("--app-vvh");
-        lastVvh = "";
-      }
-    };
-    const applyViewport = () => {
-      rafId = 0;
-      if (debugEl) {
-        debugEl.textContent = `inner ${window.innerWidth}x${window.innerHeight} vv ${Math.round(vv.width)}x${Math.round(vv.height)} top ${Math.round(vv.offsetTop)} left ${Math.round(vv.offsetLeft)} scale ${vv.scale.toFixed(2)} scroll ${Math.round(window.scrollX)},${Math.round(window.scrollY)} sw ${document.documentElement.scrollWidth} base ${Math.round(baseline)} kb ${lastKb || 0}`;
-      }
-      if (window.innerWidth > 768) {
-        clearMobileVars();
-        return;
-      }
-      // Keyboard-closed height is remembered per width (rotation resets it); pinch zoom is left alone.
-      if (Math.round(vv.width) !== baselineWidth) {
-        baselineWidth = Math.round(vv.width);
-        baseline = 0;
-      }
-      if (vv.scale > 1.01) return;
-      baseline = Math.max(baseline, vv.height);
-      const state = computeViewportState({ vvHeight: vv.height, vvOffsetTop: vv.offsetTop, baselineHeight: baseline });
-      // The shell always matches the visible area, so the composer sits right above the keyboard in Safari tabs
-      // and in home-screen apps alike; data-kb-open only tightens paddings.
-      setTop(state.top > 0 ? `${state.top}px` : "");
-      const nextVvh = `${state.height}px`;
-      if (lastVvh !== nextVvh) {
-        document.documentElement.style.setProperty("--app-vvh", nextVvh);
-        lastVvh = nextVvh;
-      }
-      const nextKb = state.kbOpen ? "1" : "";
-      if (lastKb !== nextKb) {
-        if (nextKb) document.documentElement.dataset.kbOpen = "1";
-        else delete document.documentElement.dataset.kbOpen;
-        lastKb = nextKb;
-      }
-      if (debugEl) debugEl.textContent += ` -> h ${state.height} top ${state.top} kb ${state.kbOpen ? 1 : 0}`;
-    };
-    const syncViewport = () => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(applyViewport);
-    };
-    applyViewport();
-    vv.addEventListener("resize", syncViewport);
-    vv.addEventListener("scroll", syncViewport);
-    window.addEventListener("resize", syncViewport);
+    const stop = followVisualViewport(window, (line) => {
+      if (debugEl) debugEl.textContent = line;
+    });
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
+      stop();
       debugEl?.remove();
-      vv.removeEventListener("resize", syncViewport);
-      vv.removeEventListener("scroll", syncViewport);
-      window.removeEventListener("resize", syncViewport);
     };
   }, []);
 
@@ -719,6 +676,10 @@ export default function App() {
       })
       .catch(() => null);
 
+    void api
+      .listBots()
+      .then((res) => setBots(res.bots))
+      .catch(() => {});
     const [h, pRes, tRes, settingsRes] = await Promise.all([
       api.health(),
       api.listProjects(),
@@ -785,6 +746,7 @@ export default function App() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     es.onopen = () => {
       eventsRetryRef.current = 0;
+      window.dispatchEvent(new Event("bridge:devices-changed"));
     };
     // The browser retries a dropped stream on its own, but gives up for good after a refused answer (a 403 right
     // after wake, a restarted server). A closed stream is recreated with a growing delay.
@@ -792,6 +754,8 @@ export default function App() {
       // Tell the connection banner right away instead of waiting for the next health poll
       if (!getConnectionState().down) void api.health().catch(() => {});
       if (es.readyState !== es.CLOSED || retryTimer) return;
+      // Says so on the screen when it was refused because the Mac is busy.
+      void api.getSettings().catch(() => {});
       const delay = Math.min(1000 * 2 ** eventsRetryRef.current, 30_000);
       eventsRetryRef.current += 1;
       retryTimer = setTimeout(() => setStreamReconnectKey((k) => k + 1), delay);
@@ -803,6 +767,10 @@ export default function App() {
         void api
           .listThreads()
           .then((res) => setThreads(sortThreads(res.threads)))
+          .catch(() => {});
+        void api
+          .listBots()
+          .then((res) => setBots(res.bots))
           .catch(() => {});
       }, 180);
     };
@@ -818,6 +786,7 @@ export default function App() {
     es.addEventListener("compact_state", refreshThreads);
     es.addEventListener("permission_request", refreshThreads);
     es.addEventListener("permission_resolved", refreshThreads);
+    es.addEventListener("devices_changed", () => window.dispatchEvent(new Event("bridge:devices-changed")));
     es.addEventListener("settings_changed", () => window.dispatchEvent(new Event("bridge:settings-changed")));
     es.addEventListener("notify", (ev) => {
       try {
@@ -953,11 +922,9 @@ export default function App() {
       return mergedSnapshot;
     });
     const nextLinks = detail.links ?? [];
-    const nextFlags = detail.decisionFlags ?? [];
     const nextSurfaces = detail.surfaces ?? [];
     setHandoffs(detail.handoffs);
     setSessionLinks(nextLinks);
-    setDecisionFlags(nextFlags);
     setSurfaces(nextSurfaces);
     setWatchdogAlert(detail.watchdogAlert ?? null);
     setDiagnostics(detail.diagnostics ?? null);
@@ -975,7 +942,6 @@ export default function App() {
       hasMoreTurns: nextHasMore,
       handoffs: detail.handoffs,
       links: nextLinks,
-      decisionFlags: nextFlags,
       surfaces: nextSurfaces,
     });
     if (cache.size > 16) {
@@ -987,7 +953,8 @@ export default function App() {
     wasRunningRef.current = isRun;
     setRunStage("");
     if (isRun) {
-      const runningTurn = [...detail.turns].reverse().find((trItem) => trItem.status === "running");
+      // Two turns run while a message sent into the first one waits to be read: the first has the tools.
+      const runningTurn = detail.turns.find((trItem) => trItem.status === "running");
       if (runningTurn?.tool_events_json && runningTurn.tool_events_json !== "[]") {
         try {
           const parsed = JSON.parse(runningTurn.tool_events_json) as ToolEventItem[];
@@ -1079,7 +1046,6 @@ export default function App() {
                 hasMoreTurns: Boolean(detail.hasMoreTurns),
                 handoffs: detail.handoffs,
                 links: detail.links ?? [],
-                decisionFlags: detail.decisionFlags ?? [],
                 surfaces: detail.surfaces ?? [],
               });
               if (cache.size > 16) {
@@ -1128,6 +1094,7 @@ export default function App() {
         setSessionLinks(cached.links);
       } else {
         setThreadLoading(true);
+        setTurns([]);
         setHasMoreTurns(false);
         setTotalTurns(undefined);
       }
@@ -1241,6 +1208,7 @@ export default function App() {
     es.onerror = () => {
       threadStreamStaleRef.current = true;
       if (es.readyState !== es.CLOSED || streamRetryTimer) return;
+      void api.getSettings().catch(() => {});
       const delay = Math.min(1000 * 2 ** threadStreamRetryRef.current, 30_000);
       threadStreamRetryRef.current += 1;
       streamRetryTimer = setTimeout(() => setThreadStreamKey((k) => k + 1), delay);
@@ -1433,18 +1401,8 @@ export default function App() {
       );
     });
 
-    es.addEventListener("decision_flags", (ev) => {
-      const data = JSON.parse((ev as MessageEvent).data) as {
-        threadId: string;
-        flags: DecisionFlag[];
-      };
-      if (data.threadId === selectedThreadId) {
-        setDecisionFlags(data.flags);
-      }
-      const cached = threadDetailCacheRef.current.get(data.threadId);
-      if (cached) {
-        cached.decisionFlags = data.flags;
-      }
+    es.addEventListener("interruption", (ev) => {
+      window.dispatchEvent(new CustomEvent("bridge:interruption", { detail: JSON.parse((ev as MessageEvent).data) }));
     });
 
     es.addEventListener("surface_upsert", (ev) => {
@@ -1670,7 +1628,6 @@ export default function App() {
         setTurns(cachedDetail.turns);
         setHandoffs(cachedDetail.handoffs);
         setSessionLinks(cachedDetail.links);
-        setDecisionFlags(cachedDetail.decisionFlags ?? []);
         setSurfaces(cachedDetail.surfaces ?? []);
         setWatchdogAlert(null);
         setDiagnostics(null);
@@ -1680,7 +1637,6 @@ export default function App() {
         setTurns([]);
         setHandoffs([]);
         setSessionLinks([]);
-        setDecisionFlags([]);
         setSurfaces([]);
         setWatchdogAlert(null);
         setDiagnostics(null);
@@ -1690,6 +1646,7 @@ export default function App() {
     setSelectedThreadId(id);
     setViewMode(nextView ?? "all");
     setBoardOpen(false);
+    setPinRequest((n) => n + 1);
     // Recover immediately if state desynced (selectedThreadId matched but activeThread/turns lagged)
     if (alreadySelected && (activeThread?.id !== id || loadedTurnsThreadIdRef.current !== id)) {
       void loadThreadDetail(id).catch(() => {});
@@ -1736,8 +1693,51 @@ export default function App() {
     if (activeProject?.id === id) setActiveProject(res.project);
   };
 
+  /** Asks once more when a worktree holds work that is nowhere else. False: the user kept it. */
+  const deleteAsking = async (label: string, remove: (force: boolean) => Promise<unknown>): Promise<boolean> => {
+    try {
+      await remove(false);
+      return true;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409 && err.data.code === "worktree_dirty")) throw err;
+      const changedFiles = Number(err.data.changedFiles ?? 0);
+      const unmergedCommits = Number(err.data.unmergedCommits ?? 0);
+      const partsKo: string[] = [];
+      const partsEn: string[] = [];
+      if (changedFiles > 0) {
+        partsKo.push(`미커밋 변경 파일 ${changedFiles}개`);
+        partsEn.push(`${changedFiles} uncommitted file(s)`);
+      }
+      if (unmergedCommits > 0) {
+        partsKo.push(`미병합 커밋 ${unmergedCommits}개`);
+        partsEn.push(`${unmergedCommits} unmerged commit(s)`);
+      }
+      if (err.data.unchecked) {
+        partsKo.push("확인하지 못한 변경");
+        partsEn.push("changes that could not be checked");
+      }
+      const detailKo = err.data.unchecked ? `${partsKo.join(", ")}이` : `${partsKo.join(", ")}가`;
+      const forceConfirm = window.confirm(
+        t(
+          `"${label}" 워크트리에 ${detailKo} 있습니다. 강제로 삭제하면 이 변경 사항이 영구 손실됩니다. 그래도 삭제할까요?`,
+          `The worktree for "${label}" has ${partsEn.join(", ")}. Force deleting will permanently discard them. Delete anyway?`
+        )
+      );
+      if (!forceConfirm) return false;
+      await remove(true);
+      return true;
+    }
+  };
+
   const handleDeleteProject = async (id: string) => {
-    await api.deleteProject(id);
+    setErrorBanner("");
+    try {
+      const label = projects.find((p) => p.id === id)?.name ?? id.slice(0, 8);
+      if (!(await deleteAsking(label, (force) => api.deleteProject(id, { force })))) return;
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : t("프로젝트 제거 실패", "Failed to remove project"));
+      return;
+    }
     setProjects((prev) => prev.filter((p) => p.id !== id));
     const removedIds = new Set(threads.filter((t) => t.project_id === id).map((t) => t.id));
     if (removedIds.size > 0) {
@@ -1800,8 +1800,32 @@ export default function App() {
     handleSelectThread(res.thread.id, "all");
   };
 
+  const showBotThread = (thread: ThreadRecord) => {
+    setThreads((prev) => (prev.some((x) => x.id === thread.id) ? prev : sortThreads([thread, ...prev])));
+    setActiveThread(thread);
+    const project = projects.find((p) => p.id === thread.project_id);
+    if (project) setActiveProject(project);
+    handleSelectThread(thread.id, "all");
+    if (window.innerWidth <= 768) setBotPanelOpen(false);
+  };
+
+  const handleSelectBot = (bot: BotSummary) => {
+    const home = threads.find((x) => x.id === bot.home_thread_id && !x.archived);
+    if (home) showBotThread(home);
+    else void api.openBot(bot.id).then((res) => showBotThread(res.thread)).catch((ex) => setErrorBanner(ex instanceof Error ? ex.message : String(ex)));
+  };
+
+  const handleNewBotConversation = async (botId: string) => {
+    try {
+      showBotThread((await api.newBotConversation(botId)).thread);
+    } catch (ex) {
+      setErrorBanner(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
   const handleCreateFreshFromCurrent = async (customTitle?: string) => {
     if (!activeProject || !activeThread) return;
+    if (activeThread.bot_id) return handleNewBotConversation(activeThread.bot_id);
     const res = await api.createThread({
       project_id: activeProject.id,
       title: customTitle?.trim() || undefined,
@@ -1871,36 +1895,7 @@ export default function App() {
 
     setErrorBanner("");
     try {
-      try {
-        await api.deleteThread(id);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409 && err.data.code === "worktree_dirty") {
-          const changedFiles = Number(err.data.changedFiles ?? 0);
-          const unmergedCommits = Number(err.data.unmergedCommits ?? 0);
-          const partsKo: string[] = [];
-          const partsEn: string[] = [];
-          if (changedFiles > 0) {
-            partsKo.push(`미커밋 변경 파일 ${changedFiles}개`);
-            partsEn.push(`${changedFiles} uncommitted file(s)`);
-          }
-          if (unmergedCommits > 0) {
-            partsKo.push(`미병합 커밋 ${unmergedCommits}개`);
-            partsEn.push(`${unmergedCommits} unmerged commit(s)`);
-          }
-          const detailKo = partsKo.length > 0 ? `${partsKo.join(", ")}가` : "정리되지 않은 변경 사항이";
-          const detailEn = partsEn.length > 0 ? partsEn.join(", ") : "uncommitted or unmerged changes";
-          const forceConfirm = window.confirm(
-            t(
-              `"${label}" 워크트리에 ${detailKo} 있습니다. 강제로 삭제하면 이 변경 사항이 영구 손실됩니다. 그래도 삭제할까요?`,
-              `The worktree for "${label}" has ${detailEn}. Force deleting will permanently discard them. Delete anyway?`
-            )
-          );
-          if (!forceConfirm) return;
-          await api.deleteThread(id, { force: true });
-        } else {
-          throw err;
-        }
-      }
+      if (!(await deleteAsking(label, (force) => api.deleteThread(id, { force })))) return;
     } catch (ex) {
       setErrorBanner(ex instanceof Error ? ex.message : t("세션 삭제 실패", "Failed to delete session"));
       return;
@@ -2102,6 +2097,24 @@ export default function App() {
       return;
     }
 
+    if (action.type === "aside") {
+      if (!activeThread) return;
+      const asked: AsideState = { threadId: activeThread.id, question: action.question };
+      if (!action.question) {
+        setInfoBanner(t("/btw 뒤에 물어볼 말을 적어 주세요. 예: /btw 어디까지 됐어?", "Write your question after /btw, such as: /btw how far are you?"));
+        return;
+      }
+      setAside(asked);
+      asideRequest.current?.abort();
+      const request = (asideRequest.current = new AbortController());
+      void api
+        .askAside(asked.threadId, asked.question, request.signal)
+        .then((r) => ({ ...asked, answer: r.answer }), (err) => ({ ...asked, error: err instanceof Error ? err.message : String(err) }))
+        // Closed or replaced by another one meanwhile.
+        .then((next) => setAside((cur) => (cur === asked ? next : cur)));
+      return;
+    }
+
     if (action.type === "compact") {
       if (!activeThread) return;
       const targetId = activeThread.id;
@@ -2155,7 +2168,7 @@ export default function App() {
           return;
         }
         if (p.id === q || (q === "neon" && p.id === "agy")) {
-          const first = p.models.find((m) => m.id === p.defaultModel) ?? p.models[0];
+          const first = p.models.find((m) => m.id === startModel(p.id, providers, appSettings)) ?? p.models[0];
           if (first) {
             void handleUpdateThread({ primary_provider: p.id, primary_model: first.id }).then(() => {
               setInfoBanner(t(`모델을 ${first.label}(으)로 변경했습니다.`, `Switched model to ${first.label}.`));
@@ -2287,7 +2300,7 @@ export default function App() {
     if (action.type === "drawer") {
       setDrawerTab(action.tab);
       setDrawerOpen(true);
-      if (window.innerWidth < 1320) setSidebarCollapsed(true);
+      if (window.innerWidth < 1180) setSidebarCollapsed(true);
       return;
     }
 
@@ -2442,8 +2455,8 @@ export default function App() {
     if (action.type === "help") {
       setInfoBanner(
         t(
-          "명령어: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)",
-          "Commands: /go, /handoff, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (installed skills also autocomplete with /)"
+          "명령어: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)",
+          "Commands: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (installed skills also autocomplete with /)"
         )
       );
     }
@@ -2763,6 +2776,10 @@ export default function App() {
 
   const runningSubagentCount = activeSubagents.filter((s) => s.status === "running").length;
 
+  const activeBot = activeThread?.bot_id ? bots.find((b) => b.id === activeThread.bot_id) : undefined;
+  // The file and diff drawer takes the same place; closing it brings this back.
+  const botPanelShown = Boolean(activeBot) && botPanelOpen && !drawerOpen && !boardOpen;
+
   const sidebarThreads = useMemo(
     () =>
       threads.map((t) =>
@@ -2897,6 +2914,12 @@ export default function App() {
     setSidebarCollapsed(!shouldOpen);
   };
 
+  const busyBanner = conn.busy ? (
+    <div className="error-banner conn-banner" role="status">
+      <span>{t("맥이 바빠 새 내용을 불러오지 못했습니다. 되는 대로 이어서 불러옵니다.", "The Mac is busy, so new content is not loaded yet. It continues by itself.")}</span>
+    </div>
+  ) : null;
+
   // Shown with or without an open session: an offline Home Screen app opens from cache before anything has loaded
   const connBanner = conn.down ? (
     <div className="error-banner conn-banner" role="status">
@@ -2909,12 +2932,18 @@ export default function App() {
           ` ${t("마지막 연결", "Last connected")} ${new Date(conn.lastOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`}
       </span>
     </div>
-  ) : null;
+  ) : (
+    busyBanner
+  );
+
+  const contextPct = Math.min(100, Math.round((latestContextTokens / (activeThread?.primary_provider === "agy" ? 1_048_576 : 1_000_000)) * 100));
 
   return (
     <div
       ref={shellRef}
       className="app-shell"
+      data-side-moved={sideMoved || undefined}
+      style={{ "--side-w": `${sidebarWidth}px` } as React.CSSProperties}
       onTouchStart={handleShellTouchStart}
       onTouchMove={handleShellTouchMove}
       onTouchEnd={handleShellTouchEnd}
@@ -2933,6 +2962,9 @@ export default function App() {
         onWidthChange={handleSidebarWidthChange}
         projects={projects}
         threads={sidebarThreads}
+        bots={bots}
+        onSelectBot={handleSelectBot}
+        onCreateBot={() => setBotForm({ bot: null })}
         providers={providers}
         defaultProvider={defaultProvider}
         onChangeDefaultProvider={handleChangeDefaultProvider}
@@ -3013,8 +3045,12 @@ export default function App() {
                   <button
                     type="button"
                     className="topbar-title-btn"
-                    title={t("클릭해서 세션 이름 변경", "Click to rename session")}
+                    title={activeBot ? t("봇 설정", "Bot settings") : t("클릭해서 세션 이름 변경", "Click to rename session")}
                     onClick={() => {
+                      if (activeBot) {
+                        setBotForm({ bot: activeBot });
+                        return;
+                      }
                       setTopbarTitleDraft(activeThread.title);
                       setTopbarEditingTitle(true);
                     }}
@@ -3029,48 +3065,22 @@ export default function App() {
                     {activeThread.worktree_branch ? ` (${activeThread.worktree_branch})` : ""}
                   </span>
                 )}
-                {topbarTokenLabel && (
+                {latestContextTokens > 0 && (
                   <button
                     type="button"
                     className="topbar-ctx-btn"
-                    title={t("오른쪽 사이드바에서 컨텍스트 상세 보기", "View context details in right sidebar")}
+                    title={`${topbarTokenLabel}. ${t("누르면 오른쪽 서랍에서 자세히 봅니다", "Click for details in the right drawer")}`}
                     onClick={() => {
                       setDrawerOpen(true);
                       setDrawerTab("env");
                       void refreshEnv();
                     }}
                   >
-                    {latestContextTokens > 0 && (
-                      <span className="topbar-ctx-bar" aria-hidden="true">
-                        <span
-                          className="topbar-ctx-fill"
-                          style={{
-                            width: `${Math.min(
-                              100,
-                              Math.round(
-                                (latestContextTokens /
-                                  (activeThread.primary_provider === "agy" ? 1_048_576 : 1_000_000)) *
-                                  100
-                              )
-                            )}%`,
-                          }}
-                        />
-                      </span>
-                    )}
-                    <span className="topbar-ctx-desktop">{topbarTokenLabel}</span>
-                    {latestContextTokens > 0 && (
-                      <span className="topbar-ctx-mobile">
-                        {Math.min(
-                          100,
-                          Math.round(
-                            (latestContextTokens /
-                              (activeThread.primary_provider === "agy" ? 1_048_576 : 1_000_000)) *
-                              100
-                          )
-                        )}
-                        %
-                      </span>
-                    )}
+                    <span className="topbar-ctx-bar" aria-hidden="true">
+                      <span className="topbar-ctx-fill" style={{ width: `${contextPct}%` }} />
+                    </span>
+                    <span className="topbar-ctx-word">{t("문맥", "Context")}</span>
+                    <span>{contextPct}%</span>
                   </button>
                 )}
                 {runningSubagentCount > 0 && (
@@ -3090,6 +3100,21 @@ export default function App() {
                 )}
               </div>
               <div className="topbar-right">
+                {activeBot && (
+                  <button
+                    type="button"
+                    className="icon-btn bot-panel-toggle"
+                    aria-expanded={botPanelShown}
+                    onClick={() => {
+                      if (drawerOpen) setDrawerOpen(false);
+                      setBoardOpen(false);
+                      setBotPanelOpen(!botPanelShown);
+                    }}
+                  >
+                    {botPanelShown ? <span className="bot-toggle-wide">{t("봇 정보 닫기", "Hide info")}</span> : t("봇 정보", "Bot info")}
+                    {botPanelShown && <span className="bot-toggle-phone">{t("대화", "Chat")}</span>}
+                  </button>
+                )}
                 {activeThread.mode === "pair" && (
                   <div className="quiet-tabs">
                     <button
@@ -3122,18 +3147,6 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                <button
-                  type="button"
-                  className="icon-btn topbar-desktop-only"
-                  onClick={toggleLang}
-                  title={t("영어로 전환 (KO / EN)", "Switch to Korean (KO / EN)")}
-                  aria-label={t("언어 전환", "Switch language")}
-                  style={{ fontSize: 11, fontWeight: 600, gap: 2, paddingInline: 6 }}
-                >
-                  <span style={{ opacity: lang === "ko" ? 1 : 0.45 }}>KO</span>
-                  <span style={{ opacity: 0.35 }}>/</span>
-                  <span style={{ opacity: lang === "en" ? 1 : 0.45 }}>EN</span>
-                </button>
                 <button
                   type="button"
                   className={`icon-btn topbar-desktop-only ${boardOpen ? "active" : ""}`}
@@ -3205,9 +3218,10 @@ export default function App() {
                   className={`icon-btn ${drawerOpen ? "active" : ""}`}
                   onClick={toggleDrawer}
                   title={t("Diff, 환경, 세션 관리 (Cmd+D)", "Diff, environment, and sessions (Cmd+D)")}
+                  aria-label={t("오른쪽 서랍", "Right drawer")}
+                  aria-expanded={drawerOpen}
                 >
                   <PanelRight size={15} />
-                  <span className="topbar-panel-label">{t("패널", "Panel")}</span>
                 </button>
               </div>
             </header>
@@ -3321,7 +3335,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="workspace-body">
+            <div className={`workspace-body${botPanelShown ? " with-bot-panel" : ""}`} data-drawer-moved={drawerMoved || undefined}>
               {boardOpen ? (
                 <ChunkErrorBoundary label={t("세션 보드", "Session board")} onClose={() => setBoardOpen(false)}>
                   <Suspense fallback={<div className="empty-state">{t("세션 보드를 불러오는 중...", "Loading session board...")}</div>}>
@@ -3364,7 +3378,6 @@ export default function App() {
                     onPreviewUrl={handlePreviewUrl}
                     onPreviewArtifact={handlePreviewArtifact}
                     sessionLinks={sessionLinks}
-                    decisionFlags={decisionFlags}
                     watchdogAlert={watchdogAlert}
                     onSteerWatchdog={(prompt) => {
                       if (!activeThread) return;
@@ -3372,6 +3385,7 @@ export default function App() {
                       setWatchdogAlert(null);
                       void handleSend(prompt, "primary", []);
                     }}
+                    onAskAgain={(prompt) => handleSend(prompt, "primary", [])}
                     onAbortWatchdog={() => {
                       setWatchdogAlert(null);
                       void stableOnAbort();
@@ -3396,26 +3410,16 @@ export default function App() {
                         );
                       }
                     }}
-                    onDismissDecisionFlag={(flagId) => {
-                      if (!activeThread) return;
-                      void api.dismissDecisionFlag(activeThread.id, flagId).then((res) => {
-                        setDecisionFlags(res.decisionFlags);
-                      }).catch(() => {});
-                    }}
-                    onRequestDecisionFix={(flag) => {
-                      if (!activeThread) return;
-                      void api.dismissDecisionFlag(activeThread.id, flag.id).then((res) => {
-                        setDecisionFlags(res.decisionFlags);
-                      }).catch(() => {});
-                      const prompt = `[결정 사항 재검토 요청] (${flag.label}) "${flag.excerpt}"\n임의 축소나 임시 우회, 검증 생략 없이 원래 요청대로 완결해 주세요. 구조상 어렵다면 이유와 대안을 먼저 설명해 주세요.`;
-                      void handleSend(prompt, "primary", []);
-                    }}
                     pinRequest={pinRequest}
                     threads={threads}
                     onSelectThread={stableOnSelectThread}
                   />
+                  {aside && aside.threadId === activeThread.id && <Aside aside={aside} onClose={() => (asideRequest.current?.abort(), setAside(null))} />}
                   <Composer
                     thread={activeThread}
+                    work={activeProject.group_name === "회사" || Boolean(activeThread.work)}
+                    httpsUrl={health?.remoteHttpsUrl}
+                    onOpenVoiceSettings={() => setSettingsOpen({ tab: "voice" })}
                     projectId={activeProject.id}
                     projectName={activeProject.name}
                     providers={providers}
@@ -3442,6 +3446,23 @@ export default function App() {
                 </section>
               )}
 
+              {botPanelShown && activeBot && (
+                <ChunkErrorBoundary label={t("봇 정보", "Bot info")} onClose={() => setBotPanelOpen(false)}>
+                  <Suspense fallback={<aside className="bot-panel" />}>
+                    <LazyBotPanel
+                      botId={activeBot.id}
+                      threadId={activeThread.id}
+                      threads={threads}
+                      onSelectThread={(id) => {
+                        handleSelectThread(id);
+                        if (window.innerWidth <= 768) setBotPanelOpen(false);
+                      }}
+                      onNewConversation={() => void handleNewBotConversation(activeBot.id)}
+                      onEditBot={() => setBotForm({ bot: activeBot })}
+                    />
+                  </Suspense>
+                </ChunkErrorBoundary>
+              )}
               {(drawerOpen || drawerMounted) && (
                 <RightDrawer
                   key={activeThread.id}
@@ -3485,7 +3506,6 @@ export default function App() {
                   onPrefillPrompt={(prompt) => {
                     setComposerPrefill({ text: prompt, nonce: Date.now() });
                   }}
-                  decisionFlags={decisionFlags}
                   diagnostics={diagnostics}
                   onRunDiagnostics={async () => {
                     if (!activeThread) return;
@@ -3525,20 +3545,6 @@ export default function App() {
                   <PanelLeft size={15} />
                 </button>
                 <span className="topbar-title">Bridge</span>
-              </div>
-              <div className="topbar-right">
-                <button
-                  type="button"
-                  className="icon-btn"
-                  onClick={toggleLang}
-                  title={t("영어로 전환 (KO / EN)", "Switch to Korean (KO / EN)")}
-                  aria-label={t("언어 전환", "Switch language")}
-                  style={{ fontSize: 11, fontWeight: 600, gap: 2, paddingInline: 6 }}
-                >
-                  <span style={{ opacity: lang === "ko" ? 1 : 0.45 }}>KO</span>
-                  <span style={{ opacity: 0.35 }}>/</span>
-                  <span style={{ opacity: lang === "en" ? 1 : 0.45 }}>EN</span>
-                </button>
               </div>
             </header>
             {connBanner}
@@ -3582,7 +3588,7 @@ export default function App() {
             <LazyGoPalette
               open={goPalette.open}
               initialQuery={goPalette.query}
-              threads={threads}
+              threads={threads.filter((x) => !x.bot_id || bots.some((b) => b.home_thread_id === x.id))}
               projects={projects}
               selectedThreadId={selectedThreadId}
               onSelect={(id) => handleSelectThread(id)}
@@ -3592,10 +3598,45 @@ export default function App() {
         </ChunkErrorBoundary>
       )}
       <FileContextMenuHost />
+      {botForm && projects.length > 0 && (
+        <ChunkErrorBoundary label={t("봇 설정", "Bot settings")} onClose={() => setBotForm(null)}>
+          <Suspense fallback={null}>
+            <LazyBotForm
+              // Another bot is another form: nothing typed for one may be saved to the other.
+              key={botForm.bot?.id ?? "new"}
+              bot={botForm.bot}
+              projects={projects}
+              providers={providers}
+              defaultProvider={defaultProvider}
+              defaultProjectId={activeProject?.id ?? projects[0].id}
+              onClose={() => setBotForm(null)}
+              onSaved={(thread) => {
+                setBotForm(null);
+                void api.listBots().then((res) => setBots(res.bots)).catch(() => {});
+                if (thread) showBotThread(thread);
+              }}
+              onDeleted={() => {
+                const next = threads.find((x) => !x.archived && !x.bot_id);
+                setBotForm(null);
+                refreshThreadList();
+                void api.listBots().then((res) => setBots(res.bots)).catch(() => {});
+                if (next) handleSelectThread(next.id, "all");
+              }}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
+      <DeviceRequests />
       {settingsOpen && (
         <SettingsModal
           initialTab={settingsOpen.tab}
           onClose={() => setSettingsOpen(null)}
+          onEditBot={(id) => {
+            const bot = bots.find((b) => b.id === id);
+            if (!bot) return;
+            setSettingsOpen(null);
+            setBotForm({ bot });
+          }}
           themePref={themePref}
           setThemePref={setThemePref}
           providers={providers}

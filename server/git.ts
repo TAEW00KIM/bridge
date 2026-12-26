@@ -25,6 +25,51 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+/** The beginning of an answer too long to be read whole, with `cut`. Any other error is thrown. */
+async function runGitHead(cwd: string, args: string[]): Promise<{ text: string; cut: boolean }> {
+  try {
+    return { text: await runGit(cwd, args), cut: false };
+  } catch (err) {
+    const e = err as { code?: unknown; stdout?: unknown };
+    if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && typeof e.stdout === "string") return { text: e.stdout, cut: true };
+    throw err;
+  }
+}
+
+/** A diff for reading. When git fails at it, what came until then counts as cut: an empty text would say that nothing changed. */
+const readDiff = (cwd: string, args: string[]) =>
+  runGitHead(cwd, ["diff", "--no-color", ...args]).catch((err: { stdout?: unknown }) => ({ text: typeof err.stdout === "string" ? err.stdout : "", cut: true }));
+
+const shortened = (diff: string, cut: boolean) => {
+  const truncated = cut || diff.length > MAX_DIFF_CHARS;
+  return { diff: truncated ? diff.slice(0, MAX_DIFF_CHARS) + "\n\n... (truncated)" : diff, truncated };
+};
+
+/** The branch a folder is on, read from the files: asked for often, so without starting git. Null outside a repository
+ *  and on a commit that no branch names. */
+export function branchNow(cwd: string): string | null {
+  if (!cwd) return null;
+  try {
+    let dir = path.resolve(cwd);
+    let dotGit = path.join(dir, ".git");
+    while (!fs.existsSync(dotGit)) {
+      const up = path.dirname(dir);
+      if (up === dir) return null;
+      dir = up;
+      dotGit = path.join(dir, ".git");
+    }
+    // A worktree has a file here that names its own folder.
+    if (fs.statSync(dotGit).isFile()) {
+      const named = fs.readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+?)\s*$/m)?.[1];
+      if (!named) return null;
+      dotGit = path.resolve(dir, named);
+    }
+    return fs.readFileSync(path.join(dotGit, "HEAD"), "utf8").match(/^ref: refs\/heads\/(.+?)\s*$/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getGitCommitDiff(
   cwd: string,
   fromSha: string,
@@ -32,28 +77,24 @@ export async function getGitCommitDiff(
 ): Promise<{ logStat: string; diff: string; truncated: boolean }> {
   const range = `${fromSha}..${toSha}`;
   const [logStat, rawDiff] = await Promise.all([
-    runGit(cwd, ["log", "--oneline", "--stat", range]).catch(() => ""),
-    runGit(cwd, ["diff", "--no-color", range]).catch(() => ""),
+    runGitHead(cwd, ["log", "--oneline", "--stat", range]).then((r) => r.text, () => ""),
+    readDiff(cwd, [range]),
   ]);
-  const truncated = rawDiff.length > MAX_DIFF_CHARS;
-  return {
-    logStat: logStat.trimEnd(),
-    diff: truncated ? rawDiff.slice(0, MAX_DIFF_CHARS) + "\n\n... (truncated)" : rawDiff,
-    truncated,
-  };
+  return { logStat: logStat.trimEnd(), ...shortened(rawDiff.text, rawDiff.cut) };
 }
 
 export async function getGitSnapshot(cwd: string): Promise<GitSnapshot> {
   try {
     const branch = (await runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
-    const [headSha, statusShort, unstaged, staged] = await Promise.all([
+    const [headSha, status, unstaged, staged] = await Promise.all([
       runGit(cwd, ["rev-parse", "HEAD"])
         .then((s) => s.trim())
         .catch(() => ""),
-      runGit(cwd, ["status", "--short"]).then((s) => s.trimEnd()),
-      runGit(cwd, ["diff", "--no-color"]).catch(() => ""),
-      runGit(cwd, ["diff", "--cached", "--no-color"]).catch(() => ""),
+      runGitHead(cwd, ["status", "--short"]),
+      readDiff(cwd, []),
+      readDiff(cwd, ["--cached"]),
     ]);
+    const statusShort = status.text.trimEnd();
     const changedFiles = statusShort
       ? statusShort
           .split("\n")
@@ -62,21 +103,21 @@ export async function getGitSnapshot(cwd: string): Promise<GitSnapshot> {
       : [];
 
     const combined = [
-      staged ? `# Staged changes\n${staged}` : "",
-      unstaged ? `# Unstaged changes\n${unstaged}` : "",
+      staged.text ? `# Staged changes\n${staged.text}` : "",
+      unstaged.text ? `# Unstaged changes\n${unstaged.text}` : "",
     ]
       .filter(Boolean)
       .join("\n\n");
 
-    const truncated = combined.length > MAX_DIFF_CHARS;
+    const read = shortened(combined, staged.cut || unstaged.cut);
     return {
       isGit: true,
       branch,
       headSha,
       statusShort,
       changedFiles,
-      diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) + "\n\n... (truncated)" : combined,
-      truncated,
+      diff: read.diff,
+      truncated: read.truncated || status.cut,
     };
   } catch {
     return {
@@ -230,8 +271,16 @@ export async function previewWorktreeMerge(
   const targetBranch = (await runGit(top, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
 
   const [targetPorcelain, wtPorcelain, logOut] = await Promise.all([
-    runGit(top, ["status", "--porcelain"]).catch(() => ""),
-    fs.existsSync(worktreePath) ? runGit(worktreePath, ["status", "--porcelain"]).catch(() => "") : Promise.resolve(""),
+    // It is committed to, and set back when that fails.
+    runGitHead(top, ["status", "--porcelain"]).then((r) => r.text, () => {
+      throw new Error("메인 저장소에 남은 변경을 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+    }),
+    // Merging removes the worktree afterwards: not knowing what is in it must not pass for a clean one.
+    fs.existsSync(worktreePath)
+      ? runGitHead(worktreePath, ["status", "--porcelain"]).then((r) => r.text, () => {
+          throw new Error("워크트리에 남은 변경을 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+        })
+      : Promise.resolve(""),
     runGit(top, ["log", "--format=%h\t%s", "-n", "20", `${targetBranch}..${branch}`]).catch(() => ""),
   ]);
 
@@ -289,7 +338,12 @@ export async function mergeThreadWorktree(
 ): Promise<WorktreeMergeResult> {
   const mode = opts.mode === "merge" ? "merge" : "squash";
   const cleanup = opts.cleanup !== false;
-  const preview = await previewWorktreeMerge(repoCwd, worktreePath, branch);
+  let preview: WorktreeMergePreview;
+  try {
+    preview = await previewWorktreeMerge(repoCwd, worktreePath, branch);
+  } catch (err) {
+    return { ok: false, mode, branch, targetBranch: "", cleanedUp: false, commitHash: null, error: err instanceof Error ? err.message : String(err) };
+  }
   if (!preview.canMerge) {
     return {
       ok: false,
@@ -393,28 +447,39 @@ export async function restoreThreadWorktree(
 export interface WorktreeLoss {
   changedFiles: number;
   unmergedCommits: number;
+  /** git could not tell all of it: there may be more. */
+  unchecked: boolean;
 }
 
-/** What deleting this worktree and its branch would lose: uncommitted files, and commits no other branch holds. */
-export async function getWorktreeLoss(
-  repoCwd: string,
-  worktreePath: string,
-  branch?: string | null
-): Promise<WorktreeLoss> {
-  let changedFiles = 0;
-  let unmergedCommits = 0;
-  if (fs.existsSync(worktreePath)) {
-    const status = await runGit(worktreePath, ["status", "--porcelain"]).catch(() => "");
-    changedFiles = status.split("\n").filter((l) => l.trim()).length;
+/** What deleting these worktrees and their branches would lose: uncommitted files, and commits no other branch holds. */
+export async function getWorktreeLoss(repoCwd: string, trees: Array<{ path: string; branch?: string | null }>): Promise<WorktreeLoss> {
+  const loss: WorktreeLoss = { changedFiles: 0, unmergedCommits: 0, unchecked: false };
+  try {
+    await runGit(repoCwd, ["rev-parse", "--show-toplevel"]);
+  } catch (err) {
+    // Without its repository nothing is removed (removeThreadWorktree).
+    return { ...loss, unchecked: fs.existsSync(repoCwd) && (err as { code?: unknown }).code !== 128 };
+  }
+  for (const folder of new Set(trees.map((t) => t.path))) {
+    if (!fs.existsSync(folder)) continue;
+    const status = await runGitHead(folder, ["status", "--porcelain"]).catch(() => null);
+    if (status) loss.changedFiles += status.text.split("\n").filter((l) => l.trim()).length;
+    if (!status || status.cut) loss.unchecked = true;
   }
   // removeThreadWorktree only deletes bridge/ branches, so commits on any other branch stay reachable
-  if (branch?.startsWith("bridge/")) {
-    const count = await runGit(repoCwd, [
-      "rev-list", "--count", `refs/heads/${branch}`, "--not", `--exclude=${branch}`, "--branches", "--remotes",
-    ]).catch(() => "0");
-    unmergedCommits = Number(count.trim()) || 0;
+  const wanted = new Set(trees.map((t) => t.branch).filter((b) => b?.startsWith("bridge/")));
+  if (wanted.size === 0) return loss;
+  try {
+    const there = (await runGit(repoCwd, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/bridge/"])).split("\n").filter((b) => wanted.has(b));
+    if (there.length > 0) {
+      // All that go are left out together: two that hold the same commit must not vouch for each other.
+      const count = await runGit(repoCwd, ["rev-list", "--count", ...there.map((b) => `refs/heads/${b}`), "--not", ...there.map((b) => `--exclude=${b}`), "--branches", "--remotes"]);
+      loss.unmergedCommits = Number(count.trim());
+    }
+  } catch {
+    loss.unchecked = true;
   }
-  return { changedFiles, unmergedCommits };
+  return loss;
 }
 
 export async function removeThreadWorktree(
@@ -434,11 +499,17 @@ export async function removeThreadWorktree(
 }
 
 export async function listProjectFiles(cwd: string, query = "", limit = 40): Promise<string[]> {
-  const q = query.trim().toLowerCase();
+  // macOS may keep a Korean name in pieces (NFD), and it is typed whole.
+  const plain = (s: string) => s.normalize("NFC").toLowerCase();
+  const q = plain(query.trim());
   let files: string[] = [];
   try {
-    const out = await runGit(cwd, ["ls-files", "--cached", "--others", "--exclude-standard"]);
-    files = out.split("\n").map((s) => s.trim()).filter(Boolean);
+    // -z: otherwise git writes a Korean name as "\\355\\231\\230".
+    const { text, cut } = await runGitHead(cwd, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    files = text.split("\0");
+    // Nothing stands behind the last one, or it was cut.
+    files.pop();
+    if (cut) console.warn(`[git] more files than are read at once in ${cwd}`);
   } catch {
     // git 저장소가 아니면 2단계 얕은 탐색
     const walk = (dir: string, prefix: string, depth: number) => {
@@ -457,5 +528,5 @@ export async function listProjectFiles(cwd: string, query = "", limit = 40): Pro
     walk(cwd, "", 0);
   }
   if (!q) return files.slice(0, limit);
-  return files.filter((f) => f.toLowerCase().includes(q)).slice(0, limit);
+  return files.filter((f) => plain(f).includes(q)).slice(0, limit);
 }

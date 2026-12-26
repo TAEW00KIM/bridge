@@ -1,20 +1,29 @@
+import { ASK_EXPIRED, ASK_REPLACED, askWaitMinutes, expiredNote } from "./ask-outcome.js";
+import { type ConnectorId, isConnectorId } from "./connectors/types.js";
 import crypto from "node:crypto";
 import path from "node:path";
 import type { BridgeDB } from "./db.js";
 import fs from "node:fs";
 import { getGitCommitDiff, getGitSnapshot, restoreThreadWorktree, type GitSnapshot } from "./git.js";
 import { loadHistoryDecisionsBlock } from "./history-context.js";
-import { canSteerClaudeSession, disposeIdleClaudeWorkersForThread, runClaudeAdapter } from "./adapters/claude.js";
+import {
+  canSteerClaudeSession,
+  disposeIdleClaudeWorkersForThread,
+  hasClaudeBackgroundTasks,
+  openClaudeSession,
+  runClaudeAdapter,
+} from "./adapters/claude.js";
 import { canSteerAgySession, isAgyInvalidArgumentError, runAgyAdapter } from "./adapters/agy.js";
 import { runCodexAdapter } from "./adapters/codex.js";
-import { emitLocalNotification, notify, sendPushNotification } from "./notify.js";
+import { emitLocalNotification, forgetAsk, notify, sendPushNotification } from "./notify.js";
 import { buildFallbackTitle, generateSmartSessionTitle } from "./title-gen.js";
-import { ParentReportQueue, STATUS_LABEL, type ChildReportStatus } from "./parent-report.js";
+import { sessionMessagePrompt } from "./untrusted.js";
+import { ParentReportQueue, STATUS_LABEL, pickReportText, type ChildReportStatus } from "./parent-report.js";
 import { formatDiagnosticsForVerify, runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
 import { EDIT_TOOL_RE, evaluateTurnWatchdog, type WatchdogAlert } from "./watchdog.js";
 import { isRetryableProviderFailure, mayHaveSideEffects, pickFallbackTarget } from "./fallback.js";
+import { cutNote, type Interruption, type InterruptionView } from "./resume.js";
 import { getSettings } from "./settings.js";
-import type { DecisionFlag } from "./decision-flags.js";
 import type { UsageLimitsReport } from "./usage-limits.js";
 import type {
   AdapterRunOptions,
@@ -32,6 +41,9 @@ import type {
   ToolEventItem,
   TurnRecord,
 } from "./types.js";
+
+/** An open approval or question is pointed out again this long before it closes. */
+const ASK_SOON_MS = 5 * 60_000;
 
 const SUBAGENT_TOOL_NAMES = new Set(["invoke_subagent", "Agent", "Task"]);
 
@@ -84,6 +96,13 @@ export function extractSubagentsFromTools(tools: ToolEventItem[], turnRunning: b
 }
 
 type Listener = (event: StreamEvent) => void;
+
+/** While the app waits to be replaced: how long after a tool a run is stopped, and when Bridge gives up waiting. */
+const PAUSE_GAP_MS = 250;
+const PAUSE_MAX_MS = 15 * 60_000;
+
+/** The answer can mention a limit or a lost connection on its own: only its beginning counts, and only without a message. */
+const errorText = (r: AdapterRunResult) => r.errorMessage?.trim() || (r.response ?? "").slice(0, 600);
 
 /** What started a run. "child_report" runs (parent reading a child report) never report upward. */
 export type RunOrigin = "user" | "child_report" | "background";
@@ -186,6 +205,8 @@ export async function runProvider(
  * over: otherwise edits made before the steer look like "no change" and the review is skipped.
  */
 interface VerifyContext {
+  /** This request ends with an automatic review. */
+  autoVerify: boolean;
   beforeGit: Promise<GitSnapshot | null> | null;
   prompts: string[];
   editedTargets: Set<string>;
@@ -207,7 +228,17 @@ export function keepStreamedText(adapterText: string, liveText: string): string 
   return live.length > a.length && live.includes(a) ? liveText : adapterText;
 }
 
+function turnDurationMs(turn: TurnRecord): number {
+  try {
+    return Number((JSON.parse(turn.usage_json || "{}") as { duration_ms?: number }).duration_ms) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 export interface GlobalEvent {
+  /** With permission_resolved: this request closed because nobody answered. */
+  expiredRequestId?: string;
   type: string;
   threadId?: string;
   projectId?: string;
@@ -244,34 +275,49 @@ export class Orchestrator {
       resolve: (optionId: string | null) => void;
       timer: ReturnType<typeof setTimeout>;
       notifyTimer?: ReturnType<typeof setTimeout>;
+      /** "Expires soon" */
+      soonTimer?: ReturnType<typeof setTimeout>;
     }
   >();
 
   private runLastTurn = new Map<AbortSignal, TurnRecord>();
   private runOrigins = new Map<AbortController, RunOrigin>();
+  /** Turn id -> its closing answer, kept until the run's outcome is reported. */
+  private finalTexts = new Map<string, string>();
+  /** Run -> the run of the message sent into it. */
+  private steeredInto = new WeakMap<AbortController, AbortController>();
+  /** Time the same work already took in the runs this one replaced, for the "took N minutes" push. */
+  private earlierMs = new WeakMap<AbortSignal, number>();
+  /** Runs whose message is a child report. */
+  private reportRuns = new WeakSet<AbortController>();
   private inTurnCompacting = new Map<string, CompactingInfo>();
   private recentlyCompactedThreads = new Set<string>();
   private activeWatchdogAlerts = new Map<string, WatchdogAlert>();
   private dismissedWatchdogIds = new Set<string>();
   private extraBusyCheck: ((threadId: string) => boolean) | null = null;
+  /** A turn of this provider came to its end. */
+  onProviderWorked: (provider: Provider) => void = () => {};
   private usageLimitsProvider: (() => UsageLimitsReport | null) | null = null;
   readonly parentReports: ParentReportQueue;
 
   constructor(private db: BridgeDB) {
     this.parentReports = new ParentReportQueue({
-      isBusy: (tid) => this.activeControllers.has(tid) || Boolean(this.extraBusyCheck?.(tid)),
+      isBusy: (tid) => this.activeControllers.has(tid) || Boolean(this.extraBusyCheck?.(tid)) || this.pausing || this.db.resume.isOpen(tid),
       canReceive: (tid) => {
         const t = this.db.getThread(tid);
         return Boolean(t && !t.archived);
       },
-      send: async (tid, prompt, batch) => {
-        if (this.activeControllers.has(tid)) throw new Error("부모 세션이 실행 중입니다.");
+      canJoin: (tid) => this.canJoinRun(tid) && getSettings().general.busySendMode === "steer",
+      send: async (tid, prompt, batch, join) => {
+        if (this.activeControllers.has(tid) && !join) throw new Error("부모 세션이 실행 중입니다.");
         // sendUserMessage registers the run synchronously; do not await the whole run here.
         const run = this.sendUserMessage(tid, prompt, {
           target: "primary",
           autoVerify: false,
           origin: "child_report",
+          steer: join,
           sourceThreadId: batch?.[0]?.childThreadId ?? null,
+          onUnread: () => this.parentReports.restore(tid, batch),
         });
         const parent = this.db.getThread(tid);
         if (parent && batch && batch.length > 0) {
@@ -292,6 +338,9 @@ export class Orchestrator {
     });
   }
 
+  /** Says whether a session's "done" or "error" notice goes out: a schedule that found nothing stays silent. */
+  noticeFilter: (threadId: string, event: "done" | "error", turn: TurnRecord) => boolean | "news" = () => true;
+
   private runFinishedListeners = new Set<(threadId: string, lastTurn: TurnRecord | null, aborted: boolean) => void>();
 
   /** Called once per finished run (after the thread is idle), with the run's last primary turn. */
@@ -302,9 +351,60 @@ export class Orchestrator {
     };
   }
 
+  private answeredListeners = new Set<(threadId: string, turn: TurnRecord) => void>();
+
+  /**
+   * Called when a turn ended with its own answer although the session goes on with a message sent meanwhile. The run
+   * of that message calls the run-finished listeners later, with its own answer. A turn cut short by a message it
+   * read is not reported: the answer to both comes at the end.
+   */
+  addAnsweredListener(fn: (threadId: string, turn: TurnRecord) => void): () => void {
+    this.answeredListeners.add(fn);
+    return () => {
+      this.answeredListeners.delete(fn);
+    };
+  }
+
   /** Extra busy signal for threads doing work outside Orchestrator runs (e.g. manual compaction). */
   setExtraBusyCheck(fn: ((threadId: string) => boolean) | null) {
     this.extraBusyCheck = fn;
+  }
+
+  /** Where the text after a turn's last tool call starts, for agents that do not name their closing answer. */
+  private answerStarts = new Map<string, number>();
+
+  /** The answer without the remarks made along the way. Known until the run's outcome is reported. */
+  finalText(turn: TurnRecord): string {
+    return this.finalTexts.get(turn.id)?.trim() || turn.response.slice(this.answerStarts.get(turn.id) ?? 0).trim() || turn.response;
+  }
+
+  private noteAnswerStart(turnId: string, length: number) {
+    this.answerStarts.set(turnId, length);
+    if (this.answerStarts.size > 200) this.answerStarts.delete(this.answerStarts.keys().next().value!);
+  }
+
+  private botContextProvider: ((botId: string, provider: Provider) => string) | null = null;
+  /** Bot conversations whose live session has not seen the latest role or memory. */
+  private staleBotContext = new Set<string>();
+
+  /** Supplies the role and memory text of a bot for its conversations. */
+  setBotContextProvider(fn: ((botId: string, provider: Provider) => string) | null) {
+    this.botContextProvider = fn;
+  }
+
+  /** The next primary turn of these conversations gets the bot's role and memory again. */
+  markBotContextStale(threadIds: string[]) {
+    for (const id of threadIds) this.staleBotContext.add(id);
+  }
+
+  private botContextBlock(thread: ThreadRecord, provider: Provider): string {
+    if (!thread.bot_id || !this.botContextProvider) return "";
+    try {
+      return this.botContextProvider(thread.bot_id, provider);
+    } catch (err) {
+      console.warn(`[orchestrator] bot context skipped (${thread.id}): ${err instanceof Error ? err.message : String(err)}`);
+      return "";
+    }
   }
 
   /** Supplies cached provider usage limits for quota-aware fallback routing. */
@@ -313,7 +413,7 @@ export class Orchestrator {
   }
 
   flushParentReports(threadId: string) {
-    void this.parentReports.flush(threadId);
+    this.parentReports.flushSafely(threadId);
   }
 
   private isReportOriginRun(threadId: string): boolean {
@@ -323,6 +423,7 @@ export class Orchestrator {
 
   private reportToParent(threadId: string, status: ChildReportStatus, key: string, text: string) {
     const thread = this.db.getThread(threadId);
+    if (thread && this.db.isWorkThread(threadId)) this.db.markWork(threadId);
     const parentId = thread?.parent_thread_id;
     if (!thread || !parentId || parentId === thread.id) return;
     this.parentReports.enqueue({
@@ -358,21 +459,74 @@ export class Orchestrator {
     if (ctrl.signal.aborted) {
       // Aborted runs are usually followed right away by an interrupting message, reset, or close: let that go first.
       // flush() re-checks busy/archived, so a report waits for that run's end instead of taking the slot.
-      const timer = setTimeout(() => void this.parentReports.flush(threadId), 300);
+      const timer = setTimeout(() => this.parentReports.flushSafely(threadId), 300);
       timer.unref?.();
     } else {
-      void this.parentReports.flush(threadId);
+      this.parentReports.flushSafely(threadId);
     }
+    this.reportOutcome(threadId, origin, turn);
+  }
+
+  private noteFinalText(thread: ThreadRecord, turnId: string, result: AdapterRunResult) {
+    if ((!thread.parent_thread_id && !thread.bot_id) || !result.finalText || result.steered === "cut") return;
+    this.finalTexts.set(turnId, result.finalText);
+    if (this.finalTexts.size > 200) this.finalTexts.delete(this.finalTexts.keys().next().value!);
+  }
+
+  private reportOutcome(threadId: string, origin: RunOrigin, turn: TurnRecord | null) {
+    const finalText = turn ? this.finalTexts.get(turn.id) : undefined;
+    this.finalTexts.delete(turn?.id ?? "");
     if (origin === "child_report" || !turn) return;
+    // It goes on by itself: a parent told of a failure now might have the work done a second time.
+    if (turn.status === "error" && this.db.resume.isWaiting(threadId)) return;
     const status: ChildReportStatus | null =
       turn.status === "done" ? "done" : turn.status === "error" ? "failed" : null;
     if (!status) return;
-    this.reportToParent(threadId, status, `${turn.id}:${status}`, turn.response || "");
+    const answer = pickReportText(turn.response || "", finalText);
+    const text =
+      status === "done" && hasClaudeBackgroundTasks(threadId)
+        ? `(백그라운드 작업이 아직 돌고 있습니다.)\n${answer}`
+        : answer;
+    this.reportToParent(threadId, status, `${turn.id}:${status}`, text);
+  }
+
+  /**
+   * A run was replaced by a message sent into it. If its turn had already ended with its own answer and only child
+   * reports follow, that answer is this run's outcome: report it now and let the reports run as ordinary report runs.
+   */
+  private onRunSuperseded(threadId: string, ctrl: AbortController, turn: TurnRecord | null, result?: AdapterRunResult) {
+    // Without a mark the turn ended in the moment between accepting the message and writing it to the CLI.
+    const answered =
+      result?.steered === "answered" || (!result?.steered && !result?.aborted && turn?.provider === "claude");
+    const origin = this.runOrigins.get(ctrl) ?? "user";
+    this.runOrigins.delete(ctrl);
+    this.runLastTurn.delete(ctrl.signal);
+    if (!answered) {
+      const next = this.steeredInto.get(ctrl);
+      if (next && turn) this.earlierMs.set(next.signal, (this.earlierMs.get(ctrl.signal) ?? 0) + turnDurationMs(turn));
+      return;
+    }
+    if (turn) {
+      for (const fn of this.answeredListeners) {
+        try {
+          fn(threadId, turn);
+        } catch (err) {
+          console.warn(`[orchestrator] answered listener error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    const followers: AbortController[] = [];
+    for (let next = this.steeredInto.get(ctrl); next; next = this.steeredInto.get(next)) followers.push(next);
+    // Someone asked for more meanwhile: the session is still working, and the run that ends that reports.
+    if (followers.some((c) => !this.reportRuns.has(c))) return;
+    for (const c of followers) if (this.runOrigins.has(c)) this.runOrigins.set(c, "child_report");
+    this.reportOutcome(threadId, origin, turn);
   }
 
   cleanupThread(threadId: string): void {
     this.fallbackNotes.delete(threadId);
     this.recentlyCompactedThreads.delete(threadId);
+    this.staleBotContext.delete(threadId);
     this.pendingForks.delete(`${threadId}:primary`);
     this.pendingForks.delete(`${threadId}:verifier`);
     this.listeners.delete(threadId);
@@ -542,24 +696,42 @@ export class Orchestrator {
     return Array.from(ids);
   }
 
+  /** How long an approval or question stays open. */
+  private askWaitMs(): number {
+    return askWaitMinutes() * 60_000;
+  }
+
+  /** Whether this answer to a waiting request is a refusal, by the kind the request itself gave the option. */
+  isRefusal(threadId: string, requestId: string, optionId: unknown): boolean {
+    const request = this.pendingPermissions.get(requestId)?.request;
+    if (!request || request.threadId !== threadId || typeof optionId !== "string") return false;
+    return /^(?:reject|deny)/.test(request.options.find((o) => o.optionId === optionId)?.kind ?? "");
+  }
+
   resolvePermission(threadId: string, requestId: string, optionId: string | null): boolean {
     const entry = this.pendingPermissions.get(requestId);
     if (!entry || entry.request.threadId !== threadId) return false;
     this.pendingPermissions.delete(requestId);
+    this.syncWaiting(entry.request.turnId);
     clearTimeout(entry.timer);
-    if (entry.notifyTimer) clearTimeout(entry.notifyTimer);
+    clearTimeout(entry.notifyTimer);
+    clearTimeout(entry.soonTimer);
+    forgetAsk(`perm:${threadId}`);
     entry.resolve(optionId);
     this.emit(threadId, { type: "permission_resolved", threadId, requestId, optionId });
     return true;
   }
 
-  private clearThreadPermissions(threadId: string, turnId?: string) {
+  private clearThreadPermissions(threadId: string, turnId?: string, outcome: typeof ASK_REPLACED | null = null) {
     for (const [reqId, entry] of this.pendingPermissions.entries()) {
       if (entry.request.threadId === threadId && (!turnId || entry.request.turnId === turnId)) {
         this.pendingPermissions.delete(reqId);
+        this.syncWaiting(entry.request.turnId);
         clearTimeout(entry.timer);
-        if (entry.notifyTimer) clearTimeout(entry.notifyTimer);
-        entry.resolve(null);
+        clearTimeout(entry.notifyTimer);
+        clearTimeout(entry.soonTimer);
+        forgetAsk(`perm:${threadId}`);
+        entry.resolve(outcome);
         this.emit(threadId, { type: "permission_resolved", threadId, requestId: reqId, optionId: null });
       }
     }
@@ -573,6 +745,130 @@ export class Orchestrator {
     };
     promise.then(clear, clear);
     return promise;
+  }
+
+  /* ---------- runs that were cut off (resume.ts) ---------- */
+
+  private syncWaiting(turnId: string) {
+    this.db.resume.setWaiting(turnId, [...this.pendingPermissions.values()].some((p) => p.request.turnId === turnId));
+  }
+
+  /** Goes on with a run that was cut off. False when the session is busy. */
+  resumeRun(threadId: string, prompt: string, i: Interruption): boolean {
+    if (this.activeControllers.has(threadId) || this.extraBusyCheck?.(threadId)) return false;
+    this.sendUserMessage(threadId, prompt, { origin: i.origin as RunOrigin, resumed: i }).catch((err) => {
+      console.error("[resume] run failed:", err);
+    });
+    return this.activeControllers.has(threadId);
+  }
+
+  /** It will not go on by itself: the user is told, and the parent session that waits for it. */
+  onResumeOffered(i: Interruption) {
+    const thread = this.db.getThread(i.thread_id);
+    if (!thread) return;
+    const what = i.tool ? `실행하던 작업: ${i.tool}` : "";
+    for (const fn of this.cutEndListeners) fn(thread.id, "offered");
+    notify({
+      event: "error",
+      threadId: thread.id,
+      dedupeKey: `cut:${thread.id}`,
+      title: `Bridge 작업이 멈춰 있음 (${thread.title})`,
+      body: ["이어서 할지 골라 주세요.", what].filter(Boolean).join(" ").slice(0, 200),
+      level: "warn",
+    });
+    if (i.origin !== "child_report") {
+      this.reportToParent(thread.id, "failed", `${i.turn_id}:cut:${i.created_at}`, ["작업이 끝나기 전에 끊겼습니다. 저절로 이어 가지 않고 사용자가 이어서 할지 고릅니다. 같은 일을 새로 맡기지 마세요.", what].filter(Boolean).join("\n"));
+    }
+  }
+
+  /** The user does not want it to go on. Whoever was to hear of it when it went on hears now. */
+  giveUpCut(threadId: string): boolean {
+    const i = this.db.resume.get(threadId);
+    if (!i || !this.db.resume.drop(threadId)) return false;
+    this.db.crons.stopSession(threadId);
+    if (i.state !== "waiting") return true;
+    if (i.origin !== "child_report") this.reportToParent(threadId, "failed", `${i.turn_id}:cut:${i.created_at}`, "작업이 끝나기 전에 끊겼고, 사용자가 이어 가지 않기로 했습니다.");
+    for (const fn of this.cutEndListeners) fn(threadId, "dropped");
+    return true;
+  }
+
+  /** Something that was to go on by itself will not. */
+  readonly cutEndListeners = new Set<(threadId: string, how: "offered" | "dropped") => void>();
+
+  private pause: { since: number; timer: ReturnType<typeof setTimeout> } | null = null;
+
+  /** The app waits to be replaced: runs stop between two tools and go on in the new one. */
+  get pausing(): boolean {
+    return this.pause !== null;
+  }
+
+  get pausedSince(): string | null {
+    return this.pause ? new Date(this.pause.since).toISOString() : null;
+  }
+
+  emitInterruption(threadId: string, interruption: InterruptionView | null) {
+    this.emit(threadId, { type: "interruption", threadId, interruption });
+  }
+
+  startPause(): void {
+    if (this.pause || !getSettings().runs.autoResume) return;
+    console.log("[resume] the app is about to be replaced: running sessions stop at the end of their current tool");
+    const timer = setTimeout(() => this.stopPause(), PAUSE_MAX_MS);
+    timer.unref?.();
+    this.pause = { since: Date.now(), timer };
+    this.emitGlobal({ type: "threads_changed" });
+  }
+
+  /** Nobody replaced it: everything goes on here. */
+  stopPause(): void {
+    if (!this.pause) return;
+    clearTimeout(this.pause.timer);
+    this.pause = null;
+    console.log("[resume] the app was not replaced: sessions go on");
+    for (const fn of this.pauseEndListeners) fn();
+  }
+
+  endPauseTimer(): void {
+    if (this.pause) clearTimeout(this.pause.timer);
+  }
+
+  readonly pauseEndListeners = new Set<() => void>();
+
+  /**
+   * A tool just ended. This is the moment to stop: its result is written down, and the model needs longer than this to
+   * come up with the next one. At any other time a command may have started that Bridge has not heard of yet.
+   */
+  private pauseSoon(threadId: string): void {
+    if (!this.pause) return;
+    const pause = this.pause;
+    const seen = this.quietTools(threadId);
+    if (seen === null) return;
+    const timer = setTimeout(() => {
+      const ctrl = this.activeControllers.get(threadId);
+      if (this.pause !== pause || this.db.resume.closing || !ctrl) return;
+      try {
+        if (this.quietTools(threadId) !== seen) return;
+        this.db.resume.paused(this.liveRows(threadId).map((r) => r!.turn_id));
+        ctrl.abort();
+      } catch (err) {
+        console.warn(`[resume] could not stop ${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }, PAUSE_GAP_MS);
+    timer.unref?.();
+  }
+
+  private liveRows(threadId: string) {
+    return [...this.liveTurnStates].filter(([, e]) => e.threadId === threadId).map(([id]) => this.db.resume.progress(id));
+  }
+
+  /** How many tools the run has used, or null when it cannot be stopped now. */
+  private quietTools(threadId: string): number | null {
+    const rows = this.liveRows(threadId);
+    // No row: a review, which is left to end. Not read: the CLI may not have kept the message.
+    if (rows.length === 0 || rows.some((r) => !r || !r.read || r.waiting || r.open_tools !== "[]")) return null;
+    // Commands in the background would end with the CLI. The replacement waits for them anyway.
+    if (this.inTurnCompacting.has(threadId) || hasClaudeBackgroundTasks(threadId)) return null;
+    return rows.reduce((n, r) => n + r!.tools, 0);
   }
 
   async abortAndWait(threadId: string, timeoutMs = 5000): Promise<void> {
@@ -663,10 +959,6 @@ export class Orchestrator {
     this.emit(threadId, { type: "compact_state", threadId, compacting });
   }
 
-  emitDecisionFlags(threadId: string, flags: DecisionFlag[]) {
-    this.emit(threadId, { type: "decision_flags", threadId, flags });
-  }
-
   emitSurfaceUpsert(threadId: string, surface: SurfaceBlockRecord) {
     this.emit(threadId, { type: "surface_upsert", threadId, surface });
   }
@@ -736,7 +1028,8 @@ export class Orchestrator {
       event.type === "permission_request" ||
       event.type === "permission_resolved"
     ) {
-      this.emitGlobal({ type: event.type, threadId });
+      const expired = event.type === "permission_resolved" && event.expired;
+      this.emitGlobal({ type: event.type, threadId, ...(expired ? { expiredRequestId: event.requestId } : {}) });
     }
     const set = this.listeners.get(threadId);
     if (!set) return;
@@ -753,6 +1046,10 @@ export class Orchestrator {
     return this.activeControllers.has(threadId);
   }
 
+  runningThreadIds(): string[] {
+    return [...this.activeControllers.keys()];
+  }
+
   canSteer(threadId: string, target: "primary" | "verifier" = "primary"): boolean {
     if (target !== "primary" || !this.activeControllers.has(threadId)) return false;
     const thread = this.db.getThread(threadId);
@@ -766,10 +1063,23 @@ export class Orchestrator {
     return false;
   }
 
+  /**
+   * Whether a message nobody typed here (a child report, another session's message) can go into the running turn.
+   * Not while the user is being asked something, not during compaction, and not into a run that ends with a review.
+   */
+  canJoinRun(threadId: string): boolean {
+    const ctrl = this.activeControllers.get(threadId);
+    if (!ctrl || this.verifyContexts.get(ctrl)?.autoVerify || this.inTurnCompacting.has(threadId)) return false;
+    if (this.db.getThread(threadId)?.primary_provider !== "claude" || !this.canSteer(threadId)) return false;
+    return !this.hasPendingPermission(threadId);
+  }
+
   abort(threadId: string): boolean {
+    this.db.resume.forget(threadId);
     this.clearThreadPermissions(threadId);
     const ctrl = this.activeControllers.get(threadId);
     if (!ctrl) return false;
+    this.db.crons.stopSession(threadId);
     ctrl.abort();
     return true;
   }
@@ -790,6 +1100,8 @@ export class Orchestrator {
       return (m ? m[1] : toolName || "tool").toLowerCase();
     };
 
+    let expiredInTurn = 0;
+
     return (req) => {
       const isQuestion = req.kind === "question";
       const scope = permissionScopeKey(req.title, req.toolName);
@@ -799,6 +1111,10 @@ export class Orchestrator {
           req.options.find((o) => o.kind.includes("allow"));
 
       if (!isQuestion && turnAllowedScopes.has(scope) && allowOpt) {
+        return Promise.resolve(allowOpt.optionId);
+      }
+      // These reach only the bot's own notes and conversations, and every change can be undone: no approval each time.
+      if (thread.bot_id && /^mcp__bridge__bridge_bot_(?:memory|skill|search)$/.test(req.toolName ?? "") && allowOpt) {
         return Promise.resolve(allowOpt.optionId);
       }
 
@@ -829,6 +1145,7 @@ export class Orchestrator {
           toolName: req.toolName,
           title: req.title,
           detail: req.detail,
+          command: req.command,
           options: enhancedOptions,
           questions: req.questions,
           createdAt: new Date().toISOString(),
@@ -841,23 +1158,39 @@ export class Orchestrator {
             resolve(selected);
           }
         };
+        const kind = isQuestion ? ("question" as const) : ("permission" as const);
+        const waitMs = this.askWaitMs();
         const timer = setTimeout(() => {
-          if (this.pendingPermissions.has(id)) {
-            const entry = this.pendingPermissions.get(id);
-            this.pendingPermissions.delete(id);
-            if (entry?.notifyTimer) clearTimeout(entry.notifyTimer);
-            finish(null);
-            this.emit(thread.id, {
-              type: "permission_resolved",
-              threadId: thread.id,
-              requestId: id,
-              optionId: null,
-            });
+          const entry = this.pendingPermissions.get(id);
+          if (!entry) return;
+          this.pendingPermissions.delete(id);
+          this.syncWaiting(turnId);
+          clearTimeout(entry.notifyTimer);
+          clearTimeout(entry.soonTimer);
+          expiredInTurn += 1;
+          // The agent first: it must not hang if keeping the record fails, and a throw in a timer would end the server.
+          finish(ASK_EXPIRED);
+          this.emit(thread.id, { type: "permission_resolved", threadId: thread.id, requestId: id, optionId: null, expired: true });
+          try {
+            this.recordExpired(thread, item, kind);
+          } catch (err) {
+            console.error("[orchestrator] could not record an expired request:", err);
           }
-        }, 5 * 60_000);
+        }, waitMs);
         timer.unref?.();
+        const soonMs = Math.min(ASK_SOON_MS, waitMs / 2);
+        const soonTimer = setTimeout(() => {
+          notify({
+            ...permNotice,
+            dedupeKey: `perm:${thread.id}:soon`,
+            phoneKind: "expiring",
+            title: `Bridge ${isQuestion ? "질문" : "승인 요청"}이 곧 만료 (${thread.title})`,
+            body: `${Math.max(1, Math.round(soonMs / 60_000))}분 안에 답하지 않으면 닫힙니다: ${item.title}`,
+          });
+        }, waitMs - soonMs);
+        soonTimer.unref?.();
         const permNotice = {
-          event: isQuestion ? ("question" as const) : ("permission" as const),
+          event: kind,
           dedupeKey: `perm:${thread.id}`,
           title: isQuestion ? `Bridge 선택 필요 (${thread.title})` : `Bridge 승인 필요 (${thread.title})`,
           body: `${thread.title}: ${item.title}`,
@@ -871,17 +1204,123 @@ export class Orchestrator {
             this.reportToParent(
               thread.id,
               "waiting",
-              `${turnId}:waiting`,
+              // Asked again after nobody answered: worth telling once more.
+              expiredInTurn > 0 ? `${turnId}:waiting:${expiredInTurn}` : `${turnId}:waiting`,
               [item.title, item.detail].filter(Boolean).join("\n")
             );
           }
           sendPushNotification(permNotice);
         }, 12_000);
         notifyTimer.unref?.();
-        this.pendingPermissions.set(id, { request: item, resolve: finish, timer, notifyTimer });
+        this.pendingPermissions.set(id, { request: item, resolve: finish, timer, notifyTimer, soonTimer });
+        this.syncWaiting(turnId);
         this.emit(thread.id, { type: "permission_request", threadId: thread.id, request: item });
       });
     };
+  }
+
+  /** Nobody answered: keep what it was in the conversation, and tell the phone and the parent session. */
+  private recordExpired(thread: ThreadRecord, request: PermissionRequestItem, kind: "permission" | "question") {
+    if (this.db.getThread(thread.id)) {
+      const turn = this.db.createTurn({
+        thread_id: thread.id,
+        role: "system",
+        provider: null,
+        model: null,
+        prompt: "/expired",
+        response: expiredNote(request.title, kind),
+        status: "done",
+        round: 0,
+      });
+      this.emitTurnCreated(thread.id, turn);
+    }
+    if (!this.isReportOriginRun(thread.id)) {
+      this.reportToParent(
+        thread.id,
+        "expired",
+        `${request.turnId}:expired:${request.id}`,
+        [request.title, request.detail].filter(Boolean).join("\n")
+      );
+    }
+    notify({
+      event: kind,
+      dedupeKey: `perm:${thread.id}:expired`,
+      phoneKind: "expired",
+      title: `Bridge ${kind === "question" ? "질문이 답 없이 만료됨" : "승인 요청이 만료됨"} (${thread.title})`,
+      body: `${kind === "question" ? "답을 고르지 않은 채 이어 갑니다" : "실행하지 않았습니다"}: ${request.title}`,
+      level: "warn",
+      threadId: thread.id,
+    });
+  }
+
+  /** What a CLI process of this session is started with. The same every time: a process is only used again for the same. */
+  private sessionOptions(thread: ThreadRecord, role: "primary" | "verifier", cwd: string) {
+    const project = this.db.getProject(thread.project_id);
+    let extraDirs: string[] = [];
+    try {
+      const parsedDirs = JSON.parse(project?.extra_dirs_json || "[]");
+      if (Array.isArray(parsedDirs)) {
+        extraDirs = parsedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
+      }
+    } catch {
+      extraDirs = [];
+    }
+    return {
+      threadId: thread.id,
+      cwd,
+      role,
+      model: role === "primary" ? thread.primary_model : thread.verifier_model,
+      effort: role === "primary" ? thread.primary_effort : thread.verifier_effort,
+      allowTests: Boolean(thread.allow_tests),
+      readOnly: role === "verifier",
+      claudePermMode: thread.claude_perm_mode,
+      extraDirs,
+      projectInstructions: (project?.instructions || "").trim() || undefined,
+    };
+  }
+
+  /** For every process of the session's main agent, whoever opens it: it runs what the session has scheduled. */
+  scheduleHooks(threadId: string): Pick<AdapterRunOptions, "crons" | "onBackgroundWakeup"> {
+    return { crons: this.cronsOf(threadId), onBackgroundWakeup: this.createBackgroundWakeupHandler(threadId) };
+  }
+
+  private cronsOf(threadId: string): NonNullable<AdapterRunOptions["crons"]> {
+    return {
+      record: (sessionId, jobs, deleted) => this.db.crons.record(threadId, sessionId, jobs, deleted),
+      fired: () => this.db.crons.fired(threadId),
+      dueLabel: () => this.db.crons.dueLabel(threadId),
+      mayFire: (sessionId, last) => this.db.crons.mayFire(threadId, sessionId, last),
+    };
+  }
+
+  /** Opens the session's CLI shortly before something it has scheduled is due. The CLI starts that by itself. */
+  async openForSchedule(threadId: string): Promise<void> {
+    const cwd = await this.prepareRunCwd(threadId);
+    const thread = this.db.getThread(threadId);
+    // The user may have written or put it away meanwhile.
+    if (!thread || thread.archived || thread.primary_provider !== "claude" || !thread.primary_sid || this.activeControllers.has(threadId)) return;
+    openClaudeSession({
+      ...this.sessionOptions(thread, "primary", cwd),
+      prompt: "",
+      sessionId: thread.primary_sid,
+      ...this.scheduleHooks(threadId),
+    });
+  }
+
+  /** The conversation says what the session had scheduled and did not do, and the user is told. */
+  onCronsMissed(threadId: string, text: string): void {
+    const thread = this.db.getThread(threadId);
+    if (!thread) return;
+    const turn = this.db.createTurn({ thread_id: threadId, role: "system", provider: null, model: null, prompt: "/schedule", response: text, status: "done", round: 0 });
+    this.emitTurnCreated(threadId, turn);
+    notify({
+      event: "error",
+      threadId,
+      dedupeKey: `cron:${threadId}`,
+      title: `Bridge 예약을 실행하지 않음 (${thread.title})`,
+      body: text.replace(/\n/g, " ").slice(0, 200),
+      level: "warn",
+    });
   }
 
   private createBackgroundWakeupHandler(threadId: string): NonNullable<AdapterRunOptions["onBackgroundWakeup"]> {
@@ -901,7 +1340,9 @@ export class Orchestrator {
       });
       this.trackRun(threadId, runPromise);
 
-      const promptLabel = info.summary
+      const promptLabel = info.scheduled
+        ? `[예약] ${info.scheduled.slice(0, 400)}`
+        : info.summary
         ? `[백그라운드 완료] ${info.summary}`
         : "[백그라운드 작업 완료]";
 
@@ -914,13 +1355,14 @@ export class Orchestrator {
         status: "running",
         round: 1,
       });
+      this.db.resume.begin({ turnId: turn.id, threadId: thread.id, role: "primary", origin: "background", prompt: "" });
 
       this.emit(thread.id, {
         type: "run_state",
         threadId: thread.id,
         running: true,
         round: 1,
-        stage: "백그라운드 완료 응답 중...",
+        stage: info.scheduled ? "예약한 일을 하는 중..." : "백그라운드 완료 응답 중...",
       });
       this.emit(thread.id, { type: "turn_start", threadId: thread.id, turn });
 
@@ -959,6 +1401,7 @@ export class Orchestrator {
 
       return {
         signal: controller.signal,
+        onProcess: (pid) => this.db.resume.setPid(turn.id, pid),
         onInit: (sid, meta) => {
           if (meta) {
             const cur = this.runtimeMetas.get(thread.project_id) ?? {};
@@ -974,9 +1417,10 @@ export class Orchestrator {
           this.emit(thread.id, { type: "init", threadId: thread.id, turnId: turn.id, sessionId: sid, provider: "claude" });
         },
         onDelta: (delta) => {
+          if (!liveText) this.db.resume.note(turn.id, liveTools);
           liveText += delta;
           liveEntry.response = liveText;
-          this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta });
+          this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta, end: liveText.length });
         },
         onThinking: (delta) => {
           liveThinking += delta;
@@ -989,8 +1433,13 @@ export class Orchestrator {
             : { id: tool.id, name: tool.name, summary: tool.summary, status: tool.status };
           const idx = liveTools.findIndex((t) => t.id === compactTool.id);
           if (idx >= 0) liveTools[idx] = compactTool;
-          else liveTools.push(compactTool);
+          else {
+            liveTools.push(compactTool);
+            this.noteAnswerStart(turn.id, liveText.length);
+          }
           syncLiveTools();
+          this.db.resume.note(turn.id, liveTools);
+          if (tool.status !== "running") this.pauseSoon(thread.id);
           this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
           if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
             this.emitGlobal({ type: "threads_changed", threadId: thread.id });
@@ -1002,14 +1451,20 @@ export class Orchestrator {
         onPermissionRequest,
         onComplete: (result) => {
           let finishedTurn: TurnRecord | null = null;
+          // A message was sent into this turn: its run goes on, so the session is not idle yet.
+          const superseded = this.activeControllers.has(thread.id) && this.activeControllers.get(thread.id) !== controller;
           try {
-            this.setInTurnCompacting(thread.id, false);
-            this.clearThreadPermissions(thread.id);
+            if (!superseded) this.setInTurnCompacting(thread.id, false);
+            this.clearThreadPermissions(thread.id, turn.id);
             this.liveTurnStates.delete(turn.id);
             if (this.activeControllers.get(thread.id) === controller) {
               this.activeControllers.delete(thread.id);
             }
             const finalStatus = result.aborted ? "aborted" : result.isError ? "error" : "done";
+            if (finalStatus === "error") this.db.resume.failed(turn.id, errorText(result));
+            // The pause came as it ended.
+            if (finalStatus === "done" && this.db.resume.get(thread.id)?.turn_id === turn.id) this.db.resume.finished(thread.id);
+            this.db.resume.end(turn.id);
             const rawTools = result.toolEvents.length ? result.toolEvents : liveTools;
             const persistedTools = rawTools.map((t) =>
               SUBAGENT_TOOL_NAMES.has(t.name)
@@ -1025,17 +1480,20 @@ export class Orchestrator {
                 status: finalStatus,
               }) ?? turn;
             finishedTurn = finalTurn;
+            this.noteFinalText(thread, finalTurn.id, result);
 
             this.emit(thread.id, { type: "turn_done", threadId: thread.id, turn: finalTurn });
-            this.emit(thread.id, { type: "run_state", threadId: thread.id, running: false });
+            if (!superseded) this.emit(thread.id, { type: "run_state", threadId: thread.id, running: false });
             this.emitGlobal({ type: "threads_changed", threadId: thread.id });
 
-            if (finalStatus === "error") {
+            if (result.steered === "cut") {
+              // Only the part before the message; the run that took over notifies at its end.
+            } else if (finalStatus === "error") {
               notify({
                 event: "error",
                 threadId: thread.id,
                 dedupeKey: `bg-done:${thread.id}`,
-                title: `Bridge 백그라운드 오류 (${thread.title})`,
+                title: `Bridge ${info.scheduled ? "예약" : "백그라운드"} 오류 (${thread.title})`,
                 body: `${thread.title}: ${(result.errorMessage || "백그라운드 후속 처리 중 오류가 발생했습니다.").slice(0, 140)}`,
                 level: "fail",
               });
@@ -1049,18 +1507,20 @@ export class Orchestrator {
                 threadId: thread.id,
                 elapsedMs: Date.now() - Date.parse(turn.created_at),
                 dedupeKey: `bg-done:${thread.id}`,
-                title: `Bridge 백그라운드 완료 (${thread.title})`,
+                title: `Bridge ${info.scheduled ? "예약" : "백그라운드"} 완료 (${thread.title})`,
                 body: `${thread.title}: ${preview}`,
                 level: "ok",
               });
             }
           } finally {
-            this.clearThreadPermissions(thread.id);
+            this.clearThreadPermissions(thread.id, turn.id);
             this.liveTurnStates.delete(turn.id);
             if (this.activeControllers.get(thread.id) === controller) {
               this.activeControllers.delete(thread.id);
             }
-            if (this.runOrigins.has(controller)) {
+            if (superseded) {
+              this.onRunSuperseded(thread.id, controller, finishedTurn, result);
+            } else if (this.runOrigins.has(controller)) {
               this.onRunFinished(thread.id, controller, finishedTurn);
             }
             resolveRun();
@@ -1150,12 +1610,18 @@ export class Orchestrator {
     signal: AbortSignal;
     /** Filled as each edit finishes. After a steer the old turn may settle later than the new one (AGY). */
     editedTargets?: Set<string>;
+    origin?: RunOrigin;
+    /** What the user or the other session wrote, for a run that is cut before the agent reads it. */
+    request?: string;
+    /** Stood for this turn in the notes of running work until now. */
+    placeholder?: string;
+    /** A message the agent did not read goes back to its queue. */
+    requeues?: boolean;
   }): Promise<{ turn: TurnRecord; result: AdapterRunResult; thread: ThreadRecord }> {
     const { role, cwd, prompt, images, round, steer, signal } = params;
     let thread = this.db.getThread(params.thread.id) ?? params.thread;
     const provider = role === "primary" ? thread.primary_provider : thread.verifier_provider;
     const model = role === "primary" ? thread.primary_model : thread.verifier_model;
-    const effort = role === "primary" ? thread.primary_effort : thread.verifier_effort;
     const existingSid = role === "primary" ? thread.primary_sid : thread.verifier_sid;
 
     const forkKey = `${thread.id}:${role}`;
@@ -1163,17 +1629,9 @@ export class Orchestrator {
     const useFork = Boolean(pendingFork && provider === "claude");
     const sessionIdToUse = useFork ? pendingFork!.sourceSid : existingSid;
 
-    const project = this.db.getProject(thread.project_id);
-    let extraDirs: string[] = [];
-    try {
-      const parsedDirs = JSON.parse(project?.extra_dirs_json || "[]");
-      if (Array.isArray(parsedDirs)) {
-        extraDirs = parsedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
-      }
-    } catch {
-      extraDirs = [];
-    }
-    const projectInstructions = (project?.instructions || "").trim();
+    const ownOptions = this.sessionOptions(thread, role, cwd);
+    const { effort, extraDirs } = ownOptions;
+    const projectInstructions = ownOptions.projectInstructions ?? "";
 
     const wasRecentlyCompacted = role === "primary" && this.recentlyCompactedThreads.delete(thread.id);
     const historyInjectBlock =
@@ -1184,6 +1642,16 @@ export class Orchestrator {
             postCompact: Boolean(sessionIdToUse && wasRecentlyCompacted),
           }).block
         : "";
+
+    let botBlock = "";
+    if (role === "primary" && thread.bot_id) {
+      const wasStale = this.staleBotContext.delete(thread.id);
+      if (!sessionIdToUse || wasRecentlyCompacted || wasStale) {
+        // Text in front of a slash command would stop the CLI from running it: wait for the next message.
+        if (prompt.trimStart().startsWith("/")) this.staleBotContext.add(thread.id);
+        else botBlock = this.botContextBlock(thread, provider);
+      }
+    }
 
     // If this thread already has imported/prior turns in Bridge DB but no live provider session yet,
     // carry recent conversation context into the first prompt so continuation feels seamless.
@@ -1215,6 +1683,7 @@ export class Orchestrator {
     if (historyInjectBlock) {
       finalPrompt = `${historyInjectBlock}\n\n${finalPrompt}`;
     }
+    if (botBlock) finalPrompt = `${botBlock}\n\n${finalPrompt}`;
 
     const turn = this.db.createTurn({
       thread_id: thread.id,
@@ -1225,6 +1694,10 @@ export class Orchestrator {
       status: "running",
       round,
     });
+    if (role === "primary") {
+      this.db.resume.begin({ turnId: turn.id, threadId: thread.id, role, origin: params.origin ?? "user", prompt: params.request ?? prompt });
+      if (params.placeholder) this.db.resume.end(params.placeholder);
+    }
     this.emit(thread.id, { type: "turn_start", threadId: thread.id, turn });
 
     const liveTools: ToolEventItem[] = [];
@@ -1259,10 +1732,15 @@ export class Orchestrator {
       }
     };
 
+    /** What a crash would lose. At the end of each tool: often enough, and not with every word. */
+    const keepSoFar = () =>
+      void this.db.updateTurn(turn.id, { response: liveText, thinking_text: liveThinking, tool_events_json: liveEntry.tool_events_json });
+
     const turnAllowedScopes = new Set<string>();
     const onPermissionRequest = this.createPermissionHandler(thread, turn.id, turnAllowedScopes);
 
     const makeAdapterCallbacks = (targetProvider: Provider = provider, persistSessionId = true) => ({
+      onProcess: (pid: number | undefined) => this.db.resume.setPid(turn.id, pid),
       onInit: (sid: string, meta?: RuntimeInitMeta) => {
         // 포크 성공으로 새 세션 ID를 발급받은 시점에만 pendingFork 해제
         if (persistSessionId && useFork && sid && sid !== pendingFork!.sourceSid) {
@@ -1284,11 +1762,13 @@ export class Orchestrator {
         this.emit(thread.id, { type: "init", threadId: thread.id, turnId: turn.id, sessionId: sid, provider: targetProvider });
       },
       onDelta: (delta: string) => {
+        if (!liveText) this.db.resume.note(turn.id, liveTools);
         liveText += delta;
         liveEntry.response = liveText;
-        this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta });
+        this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: delta, end: liveText.length });
       },
       onThinking: (delta: string) => {
+        if (!liveThinking) this.db.resume.note(turn.id, liveTools);
         liveThinking += delta;
         liveEntry.thinking_text = liveThinking;
         this.emit(thread.id, { type: "thinking_delta", threadId: thread.id, turnId: turn.id, text: delta });
@@ -1299,8 +1779,16 @@ export class Orchestrator {
           : { id: tool.id, name: tool.name, summary: tool.summary, status: tool.status };
         const idx = liveTools.findIndex((t) => t.id === compactTool.id);
         if (idx >= 0) liveTools[idx] = compactTool;
-        else liveTools.push(compactTool);
+        else {
+          liveTools.push(compactTool);
+          this.noteAnswerStart(turn.id, liveText.length);
+        }
         syncLiveTools();
+        this.db.resume.note(turn.id, liveTools);
+        if (tool.status !== "running") {
+          keepSoFar();
+          this.pauseSoon(thread.id);
+        }
         this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
         if (tool.signature) toolSignatures.set(tool.id, tool.signature);
         if (params.editedTargets && tool.status === "done") {
@@ -1324,24 +1812,16 @@ export class Orchestrator {
         role === "primary" && provider === "claude"
           ? this.createBackgroundWakeupHandler(thread.id)
           : undefined,
+      crons: role === "primary" && targetProvider === "claude" && persistSessionId ? this.cronsOf(thread.id) : undefined,
     });
 
     let result = await runProvider(provider, {
-      threadId: thread.id,
-      cwd,
+      ...ownOptions,
       prompt: finalPrompt,
-      model,
-      effort,
       images,
-      role,
       sessionId: sessionIdToUse,
       forkSession: useFork,
-      allowTests: Boolean(thread.allow_tests),
-      readOnly: role === "verifier",
       steer: Boolean(steer),
-      claudePermMode: thread.claude_perm_mode,
-      extraDirs,
-      projectInstructions: projectInstructions || undefined,
       signal,
       ...makeAdapterCallbacks(),
     });
@@ -1358,7 +1838,7 @@ export class Orchestrator {
       const notice = "\n\n[세션 문맥 오류(400)를 감지해 새 Neon 세션으로 대화 맥락을 이어받아 자동 재시도합니다.]\n\n";
       liveText += notice;
       liveEntry.response = liveText;
-      this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
+      this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice, end: liveText.length });
 
       const recoveryHistory = loadHistoryDecisionsBlock({ cwd, provider: "agy" }).block;
       const recoveryBase = this.buildCarryoverPrompt(
@@ -1397,11 +1877,13 @@ export class Orchestrator {
     }
 
     let usedFallback = false;
+    let workedBy: Provider = provider;
     const appModels = getSettings().models;
     const retryableFailure =
       role === "primary" &&
       !signal.aborted &&
       !result.aborted &&
+      !result.steered &&
       appModels.autoFallback &&
       isRetryableProviderFailure({
         ok: !result.isError,
@@ -1411,15 +1893,16 @@ export class Orchestrator {
       });
     if (retryableFailure && mayHaveSideEffects(liveTools.length > 0 ? liveTools : result.toolEvents)) {
       const notice =
-        "\n\n[한도/일시 오류로 멈췄습니다. 이미 실행한 작업이 반복되지 않도록 다른 모델로 자동 전환하지 않았습니다. 이어서 진행하려면 메시지를 보내 주세요.]\n\n";
+        "\n\n[한도/일시 오류로 멈췄습니다. 이미 실행한 작업이 반복되지 않도록 다른 모델로 자동 전환하지 않았습니다.]\n\n";
       liveText += notice;
       liveEntry.response = liveText;
       result = { ...result, response: liveText };
-      this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
+      this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice, end: liveText.length });
     } else if (retryableFailure) {
       const target = pickFallbackTarget({
         failedProvider: provider,
-        fallbackOrder: appModels.fallbackOrder,
+        // Codex runs commands without asking here: a bot's work must not move to it on its own.
+        fallbackOrder: thread.bot_id ? appModels.fallbackOrder.filter((x) => x !== "codex") : appModels.fallbackOrder,
         modelDefaults: {
           claude: appModels.claude,
           agy: appModels.agy,
@@ -1429,6 +1912,7 @@ export class Orchestrator {
       });
       if (target) {
         usedFallback = true;
+        workedBy = target.provider;
         this.emit(thread.id, {
           type: "fallback_triggered",
           threadId: thread.id,
@@ -1441,7 +1925,7 @@ export class Orchestrator {
         const notice = `\n\n[한도/일시 오류 감지: ${provider} -> ${target.provider}(${target.model}, ${target.reason})로 대화 맥락을 이어받아 자동 폴백합니다.]\n\n`;
         liveText += notice;
         liveEntry.response = liveText;
-        this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice });
+        this.emit(thread.id, { type: "delta", threadId: thread.id, turnId: turn.id, text: notice, end: liveText.length });
 
         const fallbackHistory = loadHistoryDecisionsBlock({ cwd, provider: target.provider }).block;
         const carryoverBase = this.buildCarryoverPrompt(
@@ -1451,7 +1935,9 @@ export class Orchestrator {
           target.provider === "claude" ? "" : projectInstructions,
           turn.id
         );
-        const carryoverPrompt = fallbackHistory ? `${fallbackHistory}\n\n${carryoverBase}` : carryoverBase;
+        const carryoverPrompt = [this.botContextBlock(thread, target.provider), fallbackHistory, carryoverBase]
+          .filter(Boolean)
+          .join("\n\n");
         const fbResult = await runProvider(target.provider, {
           threadId: thread.id,
           cwd,
@@ -1471,11 +1957,11 @@ export class Orchestrator {
           signal,
           ...makeAdapterCallbacks(target.provider, false),
         });
-        if (!fbResult.isError && !fbResult.aborted && result.sessionId) {
+        if (!fbResult.aborted && result.sessionId) {
           this.fallbackNotes.set(
             thread.id,
             [
-              `[직전 턴 안내] 바로 앞 요청은 ${provider} 한도/일시 오류로 ${target.provider}가 대신 처리했습니다. 이 세션에는 그 내용이 없으니 참고해 주세요.`,
+              `[직전 턴 안내] 바로 앞 요청은 ${provider} 한도/일시 오류로 ${target.provider}가 대신 ${fbResult.isError ? "처리하다가 끝내지 못했습니다" : "처리했습니다"}. 이 세션에는 그 내용이 없으니 참고해 주세요.`,
               `요청: ${prompt.slice(0, 2000)}`,
               `처리 결과: ${fbResult.response.slice(-4000)}`,
             ].join("\n")
@@ -1515,6 +2001,12 @@ export class Orchestrator {
     }
 
     const finalStatus = result.aborted ? "aborted" : result.isError ? "error" : "done";
+    if (finalStatus === "done") this.onProviderWorked(workedBy);
+    const cut = role === "primary" && finalStatus === "error" ? this.db.resume.failed(turn.id, errorText(result), { requeued: Boolean(result.unread && params.requeues), elsewhere: usedFallback }) : null;
+    this.db.resume.end(turn.id);
+    if (role === "primary" && finalStatus === "done") this.db.resume.finished(thread.id);
+    // The session may not have read it (the CLI died, the run was stopped): send it again next time.
+    if (botBlock && (finalStatus !== "done" || usedFallback)) this.staleBotContext.add(thread.id);
     const rawTools = result.toolEvents.length ? result.toolEvents : liveTools;
     const persistedTools = rawTools.map((t) =>
       SUBAGENT_TOOL_NAMES.has(t.name)
@@ -1531,20 +2023,22 @@ export class Orchestrator {
       }) ?? turn;
 
     this.emit(thread.id, { type: "turn_done", threadId: thread.id, turn: finalTurn });
+    if (role === "primary") this.noteFinalText(thread, finalTurn.id, result);
     if (role === "primary" || !this.runLastTurn.has(signal)) {
       this.runLastTurn.set(signal, finalTurn);
     }
-    const elapsedMs = result.usage?.duration_ms ?? 0;
-    if (finalStatus === "error") {
+    const elapsedMs = (result.usage?.duration_ms ?? 0) + (this.earlierMs.get(signal) ?? 0);
+    const tells = finalStatus === "done" && role === "primary" && result.steered !== "cut" && this.noticeFilter(thread.id, "done", finalTurn);
+    if (finalStatus === "error" && this.noticeFilter(thread.id, "error", finalTurn)) {
       notify({
         event: "error",
         threadId: thread.id,
         dedupeKey: `done:${thread.id}`,
         title: `Bridge 실행 오류 (${thread.title})`,
-        body: `${thread.title}: ${(result.errorMessage || "작업 중 오류가 발생했습니다.").slice(0, 140)}`,
+        body: `${thread.title}: ${cut?.state === "waiting" ? "저절로 이어 갑니다. " : ""}${(result.errorMessage || "작업 중 오류가 발생했습니다.").slice(0, 140)}`,
         level: "fail",
       });
-    } else if (finalStatus === "done" && role === "primary") {
+    } else if (tells) {
       // Push per answer past the "done" threshold (default 90s). The desktop notification waits for the whole
       // run (pair review included) and is sent from the run-finished listener in index.ts.
       const sec = Math.round(elapsedMs / 1000);
@@ -1553,7 +2047,9 @@ export class Orchestrator {
         event: "done",
         threadId: thread.id,
         elapsedMs,
-        dedupeKey: `done:${thread.id}`,
+        news: tells === "news",
+        // Two schedules may end in one conversation within the half minute in which equal notices count as one.
+        dedupeKey: tells === "news" ? `done:${thread.id}:${finalTurn.id}` : `done:${thread.id}`,
         title: `Bridge 작업 완료 (${thread.title})`,
         body: `${thread.title}: ${dur} 만에 응답이 완료되었습니다.`,
         level: "ok",
@@ -1641,12 +2137,18 @@ export class Orchestrator {
       origin?: RunOrigin;
       /** The Bridge session that sent this message (bridge MCP spawn/send, or the reporting child). */
       sourceThreadId?: string | null;
+      /** The connector the message came through. */
+      sourceKind?: ConnectorId;
       /** Called once the message is saved as a turn. If the promise rejects before that, the message was not taken. */
-      onAccepted?: () => void;
+      onAccepted?: (userTurn: TurnRecord) => void;
+      /** The message went into a running turn that ended before the CLI read it. */
+      onUnread?: () => void;
+      /** Going on with a run that was cut off; the prompt is Bridge's own. */
+      resumed?: Interruption;
     }
   ): Promise<void> {
     const targetRole = opts?.target ?? "primary";
-    const origin: RunOrigin = opts?.origin ?? "user";
+    const isReport = opts?.origin === "child_report";
     if (opts?.interrupt && this.activeControllers.has(threadId)) {
       await this.abortAndWait(threadId);
     }
@@ -1664,7 +2166,7 @@ export class Orchestrator {
     if (!project) throw new Error("프로젝트를 찾을 수 없습니다.");
 
     // 첫 사용자 메시지면 임시 제목을 넣고 백그라운드에서 AI로 간결한 세션 제목 자동 생성
-    if (thread.title.startsWith("새 ") && origin !== "child_report") {
+    if (thread.title.startsWith("새 ") && !thread.bot_id && !isReport && !opts?.resumed) {
       const fallbackTitle = buildFallbackTitle(prompt);
       if (fallbackTitle) {
         const renamed = this.db.updateThread(threadId, { title: fallbackTitle });
@@ -1695,12 +2197,20 @@ export class Orchestrator {
       return {
         kind: "attachment",
         path: p,
-        name: base,
+        name: (isUpload && this.db.uploadName(base)) || base,
         url: isUpload ? `/api/uploads/${encodeURIComponent(base)}` : `/api/files/raw?path=${encodeURIComponent(p)}`,
       };
     });
 
-    const sourceKind = origin === "child_report" ? "child_report" : opts?.sourceThreadId ? "session" : null;
+    // The user wants something else of this session. Everybody else's messages wait while work lies here.
+    const left = opts?.resumed || isSteering ? null : this.db.resume.get(threadId);
+    if (left) this.db.resume.drop(threadId);
+    const leftNote = left ? cutNote(left) : "";
+    // Text in front of a slash command would stop the CLI from running it.
+    const missed = targetRole === "primary" ? this.db.crons.message(threadId, thread.primary_provider === "claude" && !prompt.trimStart().startsWith("/")) : "";
+    const missedNote = missed ? `[Bridge 안내] 이 세션이 걸어 둔 예약 가운데 실행되지 않은 것이 있습니다. 아직 필요한 일인지 살펴 주세요.\n${missed}\n\n` : "";
+
+    const sourceKind = opts?.resumed ? "resume" : isReport ? "child_report" : (opts?.sourceKind ?? (opts?.sourceThreadId ? "session" : null));
     const userTurn = this.db.createTurn({
       thread_id: threadId,
       role: "user",
@@ -1718,36 +2228,65 @@ export class Orchestrator {
       this.db.updateTurn(userTurn.id, { tool_events_json: serialized });
       userTurn.tool_events_json = serialized;
     }
-    opts?.onAccepted?.();
+    opts?.onAccepted?.(userTurn);
     this.emit(threadId, { type: "turn_start", threadId, turn: userTurn });
     this.emit(threadId, { type: "turn_done", threadId, turn: userTurn });
 
     const ctrl = new AbortController();
     const steeredCtrl = isSteering ? this.activeControllers.get(threadId) : undefined;
+    const autoVerify =
+      thread.mode === "pair" && targetRole === "primary" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
     const verifyCtx: VerifyContext = (steeredCtrl && this.verifyContexts.get(steeredCtrl)) ?? {
+      autoVerify,
       beforeGit: null,
       prompts: [],
       editedTargets: new Set(),
     };
-    verifyCtx.prompts.push(prompt);
+    verifyCtx.autoVerify = autoVerify;
+    if (opts?.resumed) {
+      // The review looks at the whole work, also at what was done before the cut.
+      const before = this.db.getTurn(opts.resumed.turn_id);
+      verifyCtx.prompts.push(before?.prompt ?? prompt);
+      try {
+        for (const t of extractEditedTargetsFromTools(JSON.parse(before?.tool_events_json || "[]") as ToolEventItem[])) verifyCtx.editedTargets.add(t);
+      } catch {
+        // an old record
+      }
+    } else if (!isReport) verifyCtx.prompts.push(prompt);
     this.verifyContexts.set(ctrl, verifyCtx);
+    // A report read in the middle of a run is input to that run: its final answer still goes to whoever asked for it.
+    const origin: RunOrigin =
+      isReport && steeredCtrl ? (this.runOrigins.get(steeredCtrl) ?? "user") : (opts?.origin ?? "user");
+    if (steeredCtrl) this.steeredInto.set(steeredCtrl, ctrl);
+    if (isReport) this.reportRuns.add(ctrl);
     this.activeControllers.set(threadId, ctrl);
     this.runOrigins.set(ctrl, origin);
-    const autoVerify =
-      thread.mode === "pair" && targetRole === "primary" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
+    // Typing instead of answering an open question or approval cancels it; the CLI reads the message only after that.
+    if (steeredCtrl && (!sourceKind || isConnectorId(sourceKind)) && thread.primary_provider === "claude") this.clearThreadPermissions(threadId, undefined, ASK_REPLACED);
     const verifyRecipient: "agent" | "user" = thread.verify_recipient === "user" ? "user" : "agent";
     const defaultMaxRounds = verifyRecipient === "agent" ? 2 : 1;
     const maxRounds = Math.min(Math.max(opts?.maxRounds ?? defaultMaxRounds, 1), 3);
 
     this.emit(threadId, { type: "run_state", threadId, running: true, round: 1, stage: targetRole });
 
+    // The model is told who is speaking: another session's words are not the user's.
+    const from = sourceKind === "session" && opts?.sourceThreadId ? this.db.getThread(opts.sourceThreadId) : undefined;
+    const said = from ? sessionMessagePrompt(prompt, { title: from.title, isParent: from.id === thread.parent_thread_id }) : prompt;
     const promptWithAttachments =
       attachments.length > 0
-        ? `${prompt}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${attachments.map((p) => `- ${p}`).join("\n")}`
-        : prompt;
+        ? `${said}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${attachments.map((p) => `- ${p}`).join("\n")}`
+        : said;
+    const wholePrompt = missedNote + leftNote + promptWithAttachments;
+    const request = opts?.resumed ? opts.resumed.unread : wholePrompt;
+    // From here on the message is this run's alone. Its turn starts only after the folder is ready.
+    if (!isSteering && targetRole === "primary") {
+      this.db.resume.begin({ turnId: userTurn.id, threadId, role: "primary", origin, prompt: request });
+    }
 
     const runPromise = (async () => {
+      let lastResult: { turn: TurnRecord; result: AdapterRunResult } | null = null;
       try {
+      await this.db.resume.leftoverGone(threadId);
       const effectiveCwd = await this.prepareRunCwd(threadId);
       if (autoVerify) verifyCtx.beforeGit ??= getGitSnapshot(effectiveCwd).catch(() => null);
       const beforeGit = autoVerify ? await verifyCtx.beforeGit : null;
@@ -1757,13 +2296,19 @@ export class Orchestrator {
         thread: currentThread,
         cwd: effectiveCwd,
         role: targetRole,
-        prompt: promptWithAttachments,
+        prompt: wholePrompt,
+        origin,
+        request,
+        placeholder: userTurn.id,
+        requeues: Boolean(opts?.onUnread),
         images: attachments,
         round: autoVerify ? 1 : 0,
         steer: isSteering,
         signal: ctrl.signal,
         editedTargets: verifyCtx.editedTargets,
       });
+      lastResult = lastPrimary;
+      if (lastPrimary.result.unread) opts?.onUnread?.();
       currentThread = lastPrimary.thread;
       for (const t of extractEditedTargetsFromTools(lastPrimary.result.toolEvents)) verifyCtx.editedTargets.add(t);
 
@@ -1854,6 +2399,7 @@ export class Orchestrator {
           round: round + 1,
           signal: ctrl.signal,
         });
+        lastResult = lastPrimary;
         currentThread = lastPrimary.thread;
         for (const t of extractEditedTargetsFromTools(lastPrimary.result.toolEvents)) {
           seenEditedTargets.add(t);
@@ -1866,14 +2412,15 @@ export class Orchestrator {
         }
       }
     } finally {
+      this.db.resume.end(userTurn.id);
       if (this.activeControllers.get(threadId) === ctrl) {
         this.activeControllers.delete(threadId);
+        this.db.resume.settle(threadId, ctrl.signal.aborted);
         this.emit(threadId, { type: "run_state", threadId, running: false });
         this.onRunFinished(threadId, ctrl);
       } else {
         // Superseded by a steer/interrupt run; that run reports instead.
-        this.runOrigins.delete(ctrl);
-        this.runLastTurn.delete(ctrl.signal);
+        this.onRunSuperseded(threadId, ctrl, lastResult?.turn ?? null, lastResult?.result);
       }
     }
     })();
@@ -1912,9 +2459,12 @@ export class Orchestrator {
     const ctrl = new AbortController();
     this.activeControllers.set(threadId, ctrl);
     this.runOrigins.set(ctrl, "user");
+    // The user chose what is done next. A review leaves the work as it lies.
+    if (target === "primary") this.db.resume.drop(threadId);
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: target });
 
     try {
+      await this.db.resume.leftoverGone(threadId);
       const effectiveCwd = await this.prepareRunCwd(threadId);
       let prompt: string;
       if (target === "verifier") {
@@ -2000,8 +2550,11 @@ export class Orchestrator {
     const ctrl = new AbortController();
     this.activeControllers.set(threadId, ctrl);
     this.runOrigins.set(ctrl, "user");
+    // The user chose to have it done anew.
+    this.db.resume.drop(threadId);
     this.emit(threadId, { type: "run_state", threadId, running: true, stage: turn.role });
     try {
+      await this.db.resume.leftoverGone(threadId);
       const cwd = await this.prepareRunCwd(threadId);
       await this.executeAgentTurn({
         thread: this.db.getThread(threadId) ?? thread,

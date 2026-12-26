@@ -140,7 +140,8 @@ export async function repairPushSubscription(): Promise<PushRepair> {
     sub = null;
   }
   if (sub) {
-    if (status.subscriptions.some((s) => s.endpoint === sub!.endpoint)) return "ok";
+    // Without its device the server cannot tell that the app on the same phone rings already (older versions).
+    if (status.subscriptions.some((s) => s.endpoint === sub!.endpoint && s.deviceKnown !== false)) return "ok";
     await api.pushSubscribe(sub.toJSON(), deviceLabel());
     setPushWanted(true);
     return "re-sent";

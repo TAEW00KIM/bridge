@@ -1,9 +1,9 @@
 {
   "name": "bridge-agent-orchestration",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Local-first macOS desktop and Tailscale mobile PWA orchestrator for Claude Code, Antigravity (AGY), and Codex CLIs",
   "license": "MIT",
-  "author": "Taewoo Kim <twkk0819@hufs.ac.kr>",
+  "author": "Taewoo Kim",
   "keywords": [
     "claude-code",
     "antigravity",

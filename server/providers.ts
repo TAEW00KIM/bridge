@@ -1,3 +1,5 @@
+import { runAgyQuiet } from "./agy-quiet.js";
+import { resolveAgyBin } from "./cli-updates.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -251,12 +253,12 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
   inflightProvidersRefresh = (async () => {
     const home = os.homedir();
     const claudeBin = path.join(home, ".local/bin/claude");
-    const agyBin = path.join(home, ".local/bin/agy");
+    const agyBin = resolveAgyBin();
     const codexBin = process.env.CODEX_BIN || "codex";
 
     const [claudeVer, agyVer, codexVer] = await Promise.all([
       fs.existsSync(claudeBin) ? checkVersion(claudeBin) : checkVersion("claude"),
-      fs.existsSync(agyBin) ? checkVersion(agyBin) : checkVersion("agy"),
+      checkVersion(agyBin),
       checkVersion(codexBin),
     ]);
 
@@ -267,8 +269,7 @@ async function refreshProvidersCatalogNow(): Promise<ProviderInfo[]> {
     let agyModels = FALLBACK_AGY_MODELS;
     if (agyVer.ok) {
       try {
-        const bin = fs.existsSync(agyBin) ? agyBin : "agy";
-        const { stdout } = await execFileAsync(bin, ["models"], { timeout: 8000 });
+        const { out: stdout } = await runAgyQuiet(agyBin, ["models"], 8000);
         const parsed: ModelOption[] = [];
         for (const line of stdout.split("\n")) {
           const m = line.match(/^([a-z0-9._-]+)\t+(.+)$/i);

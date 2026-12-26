@@ -41,7 +41,7 @@ function makeThread(overrides: Partial<ThreadRecord> & { id: string; title: stri
 }
 
 describe("buildAgentBandItems", () => {
-  const projects = [makeProject("p1", "Bridge"), makeProject("p2", "Vling")];
+  const projects = [makeProject("p1", "Bridge"), makeProject("p2", "Shop")];
 
   it("drops stale tool items that belong to a different thread", () => {
     const t1 = makeThread({ id: "t1", title: "Current", running: true });
@@ -66,7 +66,7 @@ describe("buildAgentBandItems", () => {
     );
     assert.equal(items[0].kind, "session");
     assert.equal(items[0].threadTitle, "Other");
-    assert.equal(items[0].projectName, "Vling");
+    assert.equal(items[0].projectName, "Shop");
     assert.equal(items[0].provider, "agy");
     assert.equal(items[0].threadId, "t2");
     assert.equal(items[0].isCurrentThread, false);

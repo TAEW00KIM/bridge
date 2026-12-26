@@ -384,4 +384,156 @@ describe("API guards", () => {
       db.close();
     }
   });
+
+  it("asks before removing a project whose sessions hold unsaved work, and touches nothing until then", async () => {
+    const { app, db, orchestrator } = createApp(path.join(root, "delete-project.sqlite"));
+    try {
+      const repo = gitRepo("delete-project");
+      const project = db.createProject({ name: "p", cwd: repo, default_mode: "single", default_provider: "claude" });
+      const make = (n: number) => {
+        const wt = path.join(root, `pwt${n}`);
+        git(repo, "worktree", "add", "-q", "-b", `bridge/pwt${n}`, wt);
+        return { wt, id: db.createThread({ project_id: project.id, title: "t", mode: "single", primary_provider: "claude", worktree_path: wt, worktree_branch: `bridge/pwt${n}` }).id };
+      };
+      const [clean, dirty] = [make(1), make(2)];
+      fs.writeFileSync(path.join(dirty.wt, "b.txt"), "b\n");
+      git(dirty.wt, "add", ".");
+      git(dirty.wt, "commit", "-q", "-m", "work");
+      fs.writeFileSync(path.join(dirty.wt, "한글.txt"), "c\n");
+      const stopped: string[] = [];
+      const abortAndWait = orchestrator.abortAndWait.bind(orchestrator);
+      orchestrator.abortAndWait = (id, ms) => (stopped.push(id), abortAndWait(id, ms));
+      const events: string[] = [];
+      orchestrator.subscribeGlobal((e) => events.push(e.type));
+      const remove = (query = "") => app.request(`/api/projects/${project.id}${query}`, { method: "DELETE", headers: H });
+
+      const refused = await remove();
+      assert.equal(refused.status, 409);
+      const body = (await refused.json()) as Record<string, unknown>;
+      assert.deepEqual([body.code, body.changedFiles, body.unmergedCommits], ["worktree_dirty", 1, 1]);
+      assert.match(String(body.error), /파일 1개.*커밋 1개/);
+      assert.deepEqual(stopped, []);
+      assert.ok(db.getProject(project.id) && db.getThread(clean.id) && db.getThread(dirty.id));
+      assert.ok(fs.existsSync(clean.wt) && fs.existsSync(path.join(dirty.wt, "한글.txt")));
+      assert.equal(events.length, 0);
+
+      const bot = db.createBot({ name: "봇", mark: "", project_id: project.id, provider: "claude", model: "sonnet", effort: "medium", claude_perm_mode: "auto" });
+      const used = await remove("?force=1");
+      assert.equal(used.status, 409);
+      assert.equal(((await used.json()) as Record<string, unknown>).code, undefined, "not a question that force answers");
+      db.deleteBot(bot.id);
+
+      assert.equal((await remove("?force=1")).status, 200);
+      assert.equal(db.getProject(project.id), undefined);
+      assert.equal(db.getThread(dirty.id), undefined);
+      assert.ok(!fs.existsSync(clean.wt) && !fs.existsSync(dirty.wt));
+      assert.ok(events.includes("projects_changed") && events.includes("threads_changed"), "other windows and phones read the lists again");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("looks again once the sessions stand still", async () => {
+    const { app, db, orchestrator } = createApp(path.join(root, "delete-late.sqlite"));
+    try {
+      const repo = gitRepo("delete-late");
+      const project = db.createProject({ name: "p", cwd: repo, default_mode: "single", default_provider: "claude" });
+      const make = (n: number) => {
+        const wt = path.join(root, `lwt${n}`);
+        git(repo, "worktree", "add", "-q", "-b", `bridge/lwt${n}`, wt);
+        return { wt, id: db.createThread({ project_id: project.id, title: "t", mode: "single", primary_provider: "claude", worktree_path: wt, worktree_branch: `bridge/lwt${n}` }).id };
+      };
+      const first = make(1);
+      let late: ReturnType<typeof make> | null = null;
+      const stopped: string[] = [];
+      orchestrator.abortAndWait = async (id) => {
+        stopped.push(id);
+        if (id === first.id) fs.writeFileSync(path.join(first.wt, "last.txt"), "x");
+        late ??= make(2);
+      };
+      const heard: string[] = [];
+      orchestrator.subscribe(first.id, (e) => heard.push(e.type));
+      const remove = (url: string) => app.request(url, { method: "DELETE", headers: H });
+      for (const url of [`/api/threads/${first.id}`, `/api/projects/${project.id}`]) {
+        const res = await remove(url);
+        assert.deepEqual([res.status, ((await res.json()) as Record<string, unknown>).changedFiles], [409, 1], url);
+        assert.ok(db.getThread(first.id) && fs.existsSync(path.join(first.wt, "last.txt")));
+        fs.rmSync(path.join(first.wt, "last.txt"));
+      }
+      assert.ok(stopped.includes(late!.id), "a session opened meanwhile is stopped as well");
+      orchestrator.emitThreadUpdated(db.getThread(first.id)!);
+      assert.deepEqual(heard, ["thread_updated"], "who watches a session that was kept still hears of it");
+      assert.equal((await remove(`/api/projects/${project.id}?force=1`)).status, 200);
+      assert.ok(!fs.existsSync(first.wt) && !fs.existsSync(late!.wt));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps what is sent while a session is being deleted, and does not trust one that would not stop", async () => {
+    const { app, db, orchestrator } = createApp(path.join(root, "delete-busy.sqlite"));
+    try {
+      const repo = gitRepo("delete-busy");
+      const project = db.createProject({ name: "p", cwd: repo, default_mode: "single", default_provider: "claude" });
+      const wt = path.join(root, "bwt");
+      git(repo, "worktree", "add", "-q", "-b", "bridge/bwt", wt);
+      const { id } = db.createThread({ project_id: project.id, title: "t", mode: "single", primary_provider: "claude", worktree_path: wt, worktree_branch: "bridge/bwt" });
+      const url = `/api/threads/${id}`;
+      const during: Array<[number, unknown]> = [];
+      let started = 0;
+      orchestrator.sendUserMessage = async () => void started++;
+      orchestrator.abortAndWait = async () => {
+        if (during.length > 0) return;
+        const sent = await app.request(`${url}/messages`, { method: "POST", headers: H, body: JSON.stringify({ prompt: "잠깐" }) });
+        during.push([sent.status, ((await sent.json()) as Record<string, unknown>).queued]);
+        // Its last run may still be ending: then these would go into it, or in its place.
+        const { isRunning, canSteer } = orchestrator;
+        orchestrator.isRunning = orchestrator.canSteer = () => true;
+        for (const how of ["steer", "interrupt"]) {
+          const res = await app.request(`${url}/messages`, { method: "POST", headers: H, body: JSON.stringify({ prompt: how, [how]: true }) });
+          during.push([res.status, ((await res.json()) as Record<string, unknown>).queued]);
+        }
+        Object.assign(orchestrator, { isRunning, canSteer });
+        const [held] = db.listQueuedMessages(id);
+        for (const what of ["worktree/merge", "compact", "retry", "handoff", `queue/${held.id}/send`, "surfaces/x/action"]) {
+          const res = await app.request(`${url}/${what}`, { method: "POST", headers: H, body: "{}" });
+          assert.deepEqual([res.status, ((await res.json()) as Record<string, unknown>).error], [409, "이미 지우는 중입니다."], what);
+        }
+        assert.equal(db.listQueuedMessages(id).length, 3);
+        const again = await app.request(url, { method: "DELETE", headers: H });
+        during.push([again.status, ((await again.json()) as Record<string, unknown>).code]);
+        assert.equal(started, 0, "nothing begins in it");
+        fs.writeFileSync(path.join(wt, "last.txt"), "x");
+      };
+      assert.equal((await app.request(url, { method: "DELETE", headers: H })).status, 409);
+      assert.deepEqual(during, [[202, true], [202, true], [202, true], [409, undefined]]);
+      assert.equal(started, 1, "the message goes out once the session is kept");
+      fs.rmSync(path.join(wt, "last.txt"));
+
+      const isRunning = orchestrator.isRunning.bind(orchestrator);
+      orchestrator.isRunning = () => true;
+      for (const target of [url, `/api/projects/${project.id}`]) {
+        const res = await app.request(target, { method: "DELETE", headers: H });
+        const body = (await res.json()) as Record<string, unknown>;
+        assert.deepEqual([res.status, body.code, body.unchecked], [409, "worktree_dirty", true], target);
+      }
+      orchestrator.isRunning = isRunning;
+      assert.equal((await app.request(url, { method: "DELETE", headers: H })).status, 200);
+      assert.ok(!fs.existsSync(wt) && !db.getThread(id));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("removes a project without asking when nothing would be lost", async () => {
+    const { app, db } = createApp(path.join(root, "delete-clean.sqlite"));
+    try {
+      const project = db.createProject({ name: "p", cwd: gitRepo("delete-clean"), default_mode: "single", default_provider: "claude" });
+      db.createThread({ project_id: project.id, title: "t", mode: "single", primary_provider: "claude" });
+      assert.equal((await app.request(`/api/projects/${project.id}`, { method: "DELETE", headers: H })).status, 200);
+      assert.equal(db.getProject(project.id), undefined);
+    } finally {
+      db.close();
+    }
+  });
 });

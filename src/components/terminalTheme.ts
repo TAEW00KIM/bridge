@@ -54,10 +54,10 @@ const PALETTES: Record<TerminalAppTheme, TerminalPalette> = {
   },
   dark: {
     theme: {
-      background: "#242320",
+      background: "#1b1a18",
       foreground: "#e6e1d8",
       cursor: "#e08262",
-      cursorAccent: "#242320",
+      cursorAccent: "#1b1a18",
       selectionBackground: "rgba(224, 130, 98, 0.3)",
       selectionInactiveBackground: "rgba(255, 250, 240, 0.1)",
       black: "#3a3833",

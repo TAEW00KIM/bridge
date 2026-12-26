@@ -70,6 +70,8 @@ export let lastCertError: string | null = null;
  * into the directory (the sandboxed Mac App Store CLI).
  */
 export async function ensureTailscaleCert(dnsName: string, dir = tlsDir()): Promise<TlsMaterial | null> {
+  // Only root may ask Tailscale for a certificate there; the bridge command renews it (docs/remote.md).
+  if (process.env.BRIDGE_TLS_MANAGED === "1") return readTlsMaterial(dnsName, dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const certPath = path.join(dir, `${dnsName}.crt`);
   const keyPath = path.join(dir, `${dnsName}.key`);

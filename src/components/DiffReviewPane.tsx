@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -25,14 +24,13 @@ import {
   type ParsedDiffFile,
   type ParsedDiffLine,
 } from "../utils/diffTour";
-import type { DecisionFlag, DiagnosticsReport, GitSnapshot, WorktreeMergePreview } from "../types";
+import type { DiagnosticsReport, GitSnapshot, WorktreeMergePreview } from "../types";
 
 interface DiffReviewPaneProps {
   threadId?: string;
   worktreeBranch?: string | null;
   git: GitSnapshot | null;
   activeCwd: string;
-  decisionFlags?: DecisionFlag[];
   diagnostics?: DiagnosticsReport | null;
   onRunDiagnostics?: () => Promise<void>;
   onOpenFile: (filePath: string, lineHint?: string) => void;
@@ -61,7 +59,6 @@ export function DiffReviewPane({
   worktreeBranch,
   git,
   activeCwd,
-  decisionFlags = [],
   diagnostics = null,
   onRunDiagnostics,
   onOpenFile,
@@ -334,18 +331,6 @@ export function DiffReviewPane({
         )}
       </div>
 
-      {decisionFlags.length > 0 && (
-        <div className="diff-decision-note">
-          <AlertTriangle size={13} />
-          <span>
-            {t(
-              `턴 종료 주의/결정 ${decisionFlags.length}건: ${decisionFlags.map((f) => f.label).join(", ")}`,
-              `${decisionFlags.length} turn flag(s): ${decisionFlags.map((f) => f.label).join(", ")}`
-            )}
-          </span>
-        </div>
-      )}
-
       {(diagnostics || onRunDiagnostics) && (
         <div className={`diff-diag-box ${diagnostics && diagnostics.errorCount > 0 ? "has-errors" : ""}`}>
           <div className="diff-diag-head">
@@ -523,6 +508,11 @@ export function DiffReviewPane({
         </div>
       )}
 
+      {git?.truncated && displayedFiles.length > 0 && (
+        <div className="drawer-section" style={{ color: "var(--text-muted)" }}>
+          {t("변경의 일부만 보입니다.", "Only a part of the changes is shown.")}
+        </div>
+      )}
       {displayedFiles.length > 0 ? (
         <div className="diff-file-list">
           {displayedFiles.map((file) => {
@@ -691,7 +681,9 @@ export function DiffReviewPane({
         </div>
       ) : (
         <div className="drawer-section" style={{ color: "var(--text-muted)" }}>
-          {t("작업 트리에 tracked diff 변경 사항이 없습니다.", "No tracked diff changes in working tree.")}
+          {git?.truncated && git.diff
+            ? t("변경 내용을 읽지 못했습니다.", "Could not read the changes.")
+            : t("작업 트리에 tracked diff 변경 사항이 없습니다.", "No tracked diff changes in working tree.")}
         </div>
       )}
 

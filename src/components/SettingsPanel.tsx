@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import qrcode from "qrcode-generator";
 import {
+  Mic,
   Bell,
   ChevronLeft,
   ChevronRight,
   Cpu,
   GitCompare,
+  MessageSquare,
   Monitor,
   Settings2,
   SlidersHorizontal,
+  Smartphone,
   SquareTerminal,
   Timer,
   X,
+  Send,
 } from "lucide-react";
 import { api } from "../api";
-import { useI18n } from "../i18n";
+import { useI18n, type Lang } from "../i18n";
 import {
   currentPushBlocker,
   currentPushSubscription,
@@ -27,10 +31,13 @@ import {
   type NotifyPermission,
 } from "../notifications";
 import { useAppSettings, type DeviceSettings } from "../settingsStore";
+import { DeviceSettingsPage } from "./Devices";
+import { MacSettings } from "./Macs";
 import { TERMINAL_FONTS, type TerminalLook } from "./terminalTheme";
 import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
 import { phoneAddress } from "../utils/phoneAddress";
-import type { AppSettings, AppSettingsPatch, DesktopUpdateState, IdleCompactSettings, Provider, ProviderInfo, PushStatus } from "../types";
+import { connectorName, telegramStateText } from "../utils/connectors";
+import type { AppSettings, AppSettingsPatch, BotSummary, ClaudePermMode, ConnectorId, ConnectorStatus, DesktopUpdateState, IdleCompactSettings, Provider, ProviderInfo, PushStatus, PushTestResults, TelegramView } from "../types";
 
 export type ThemePref = "system" | "light" | "dark";
 
@@ -41,6 +48,7 @@ export interface SettingsShellProps {
   sidebarWidth: number;
   drawerWidth: number;
   resetWidths: () => void;
+  onEditBot: (botId: string) => void;
   health: {
     remoteUrl?: string | null;
     remoteDnsUrl?: string | null;
@@ -154,6 +162,8 @@ function NumberField({
     setText(String(clamped));
     if (clamped !== value) onCommit(clamped);
   };
+  // The px width is for the usual text size; larger text still gets room for the longest number the field takes.
+  const chars = Math.max(String(max ?? "").length + (step && step % 1 !== 0 ? 2 : 0), String(value).length);
   return (
     <span className="set-number">
       <input
@@ -164,7 +174,7 @@ function NumberField({
         min={min}
         max={max}
         step={step}
-        style={{ width }}
+        style={{ width: `max(${width}px, calc(${chars}ch + 23px))` }}
         onChange={(e) => setText(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
@@ -307,6 +317,306 @@ function useDesktopUpdates() {
 
 type Translate = (ko: string, en: string) => string;
 
+/** Tokens are write-only: the server never sends one back, only whether it has one. */
+function TokenField({ label, example, shape, saved, onSave, onClear }: { label: string; example: string; shape: RegExp; saved: boolean; onSave: (v: string) => void; onClear: () => void }) {
+  const { t } = useI18n();
+  const [wrong, setWrong] = useState(false);
+  // A new field after each save, so the token does not stay in the page.
+  const [round, setRound] = useState(0);
+  return (
+    <div className="set-fields">
+      <span className="set-inline set-token">
+        <TextField
+          key={round}
+          label={label}
+          type="password"
+          full
+          value=""
+          placeholder={saved ? t("저장됨 (바꾸려면 입력)", "Saved (type to replace)") : example}
+          onCommit={(v) => {
+            if (!v) return;
+            const ok = shape.test(v);
+            setWrong(!ok);
+            setRound((n) => n + 1);
+            if (ok) onSave(v);
+          }}
+        />
+        {saved && (
+          <button type="button" className="set-btn" onClick={onClear}>
+            {t("지우기", "Clear")}
+          </button>
+        )}
+      </span>
+      {wrong && <div className="set-error">{t(`${example} 모양의 토큰을 넣어 주세요. 저장하지 않았습니다.`, `This needs a token like ${example}. Not saved.`)}</div>}
+    </div>
+  );
+}
+
+function useConnectors() {
+  const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
+  const [telegram, setTelegram] = useState<TelegramView[]>([]);
+  const [bots, setBots] = useState<BotSummary[]>([]);
+  /** The last result line of each service's section. */
+  const [msgs, setMsgs] = useState<Partial<Record<ConnectorId, string>>>({});
+  const refresh = useCallback(() => {
+    api
+      .getConnectors()
+      .then((r) => {
+        setConnectors(r.connectors);
+        setTelegram(r.telegram);
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    refresh();
+    api.listBots().then((r) => setBots(r.bots)).catch(() => {});
+    const timer = setInterval(() => !document.hidden && refresh(), 3_000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+  return { connectors, telegram, bots, msgs, setMsgs, refresh };
+}
+
+interface ConnectorContext {
+  s: AppSettings;
+  patch: (p: AppSettingsPatch) => void;
+  state: ReturnType<typeof useConnectors>;
+  t: Translate;
+  lang: Lang;
+}
+
+/** What every service's section shares: its state in words, saving, and the rows about the bot and what it may do. */
+function connectorParts(id: Exclude<ConnectorId, "telegram">, { s, patch, state, t, lang }: ConnectorContext) {
+  const { bots, refresh } = state;
+  const name = connectorName(id, lang);
+  const conf = s[id];
+  const status = state.connectors.find((x) => x.id === id);
+  const setMsg = (m: string) => state.setMsgs((cur) => ({ ...cur, [id]: m }));
+  const save = (p: AppSettingsPatch["slack"]) => {
+    setMsg("");
+    patch({ [id]: p });
+    setTimeout(refresh, 400);
+  };
+  const stateText = !status
+    ? ""
+    : status.state === "connected"
+      ? t(`${status.account}에 연결되어 있습니다.`, `Connected to ${status.account}.`)
+      : status.state === "connecting"
+        ? status.detail || t("연결하는 중입니다.", "Connecting.")
+        : status.state === "off"
+          ? t("꺼져 있습니다.", "Off.")
+          : status.detail;
+  const run = (p: Promise<{ message: string }>) => {
+    setMsg(t("확인하는 중입니다.", "Checking."));
+    p.then((r) => setMsg(r.message))
+      .catch((ex) => setMsg(ex instanceof Error ? ex.message : String(ex)))
+      .finally(refresh);
+  };
+  const botRow: Row = {
+    id: `${id}Bot`,
+    label: t("답할 봇", "Bot that answers"),
+    desc:
+      bots.length === 0
+        ? t("먼저 왼쪽 목록의 봇 옆 +로 봇을 만들어 주세요.", "Make a bot first, with + next to Bots in the list.")
+        : t("새 대화의 첫 줄에 @프로젝트이름을 쓰면 그 프로젝트에서 시작합니다.", "Start a new conversation with @project-name to use another project."),
+    control: (
+      <Select
+        label={t("답할 봇", "Bot that answers")}
+        value={bots.some((b) => b.id === conf.botId) ? conf.botId : ""}
+        onChange={(v) => save({ botId: v })}
+        options={[{ id: "", label: t("고르지 않음", "None") }, ...bots.map((b) => ({ id: b.id, label: b.name }))]}
+      />
+    ),
+  };
+  const ruleRows: Row[] = [
+    {
+      id: `${id}Perm`,
+      label: t("권한", "Permissions"),
+      desc: t(`${name}에서 시작한 대화에 씁니다. 묻는 권한은 ${name}에 버튼으로 옵니다. Claude로 만든 봇에만 적용됩니다.`, `For conversations started in ${name}. What needs asking arrives there as buttons. Applies to Claude bots only.`),
+      control: (
+        <Select
+          label={t("권한", "Permissions")}
+          value={conf.claudePermMode}
+          onChange={(v) => save({ claudePermMode: v as ClaudePermMode })}
+          options={CLAUDE_PERM_MODE_OPTIONS.map((o) => ({ id: o.id, label: lang === "ko" ? o.ko : o.en }))}
+        />
+      ),
+    },
+    {
+      id: `${id}Company`,
+      label: t("회사 그룹 프로젝트도 허용", "Allow projects in the Work group"),
+      desc: t(`끄면 회사 그룹에서 한 일은 ${name}으로 보내지 않습니다. 봇이 맡긴 세션도 같습니다.`, `When off, nothing done in the Work group is sent to ${name}, including sessions the bot handed work to.`),
+      control: <Toggle label={t("회사 그룹 허용", "Allow Work group")} on={conf.allowCompany} onChange={(v) => save({ allowCompany: v })} />,
+    },
+  ];
+  const checkRow = (desc: string, ready: boolean, check: () => Promise<{ message: string }>): Row => ({
+    id: `${id}Test`,
+    label: t("연결 시험", "Check the connection"),
+    desc: (
+      <>
+        {desc}
+        {state.msgs[id] && <div className="set-msg">{state.msgs[id]}</div>}
+      </>
+    ),
+    control: (
+      <button type="button" className="set-btn" disabled={!ready} onClick={() => run(check())}>
+        {t("시험", "Check")}
+      </button>
+    ),
+  });
+  return { save, setMsg, refresh, stateText, botRow, ruleRows, checkRow };
+}
+
+function voiceSection({ s, patch, t }: ConnectorContext): Section {
+  return {
+    id: "voice",
+    label: t("음성", "Voice"),
+    icon: <Mic size={15} />,
+    rows: [
+      {
+        id: "voiceKey",
+        label: t("Gemini 키", "Gemini key"),
+        desc: t(
+          "입력창의 마이크와 텔레그램 음성 메시지를 글로 바꿀 때 씁니다. 녹음한 소리와 프로젝트, 세션, 봇의 이름이 Google로 전송됩니다(회사 그룹의 이름은 빼고). 1분에 약 5원입니다.",
+          "Writes down what you say into the message box and in Telegram voice messages. The recording and the names of projects, sessions and bots go to Google (names from the Work group are left out). About $0.0032 a minute."
+        ),
+        stack: true,
+        control: (
+          <div className="set-fields">
+            <ol className="set-steps">
+              <li>{t("aistudio.google.com/apikey에서 키를 만듭니다. 결제를 연결한 프로젝트의 키라야 소리가 Google의 제품 개선에 쓰이지 않습니다.", "Make a key at aistudio.google.com/apikey. Only with billing set up for its project is the sound not used to improve Google's products.")}</li>
+              <li>{t("여기에 붙여 넣습니다.", "Paste it here.")}</li>
+            </ol>
+            <TokenField label={t("Gemini 키", "Gemini key")} example="AIza..." shape={/^[A-Za-z0-9._-]{20,300}$/} saved={s.voice.hasGeminiKey} onSave={(v) => patch({ voice: { geminiKey: v } })} onClear={() => patch({ voice: { geminiKey: "" } })} />
+          </div>
+        ),
+      },
+      {
+        id: "voiceWork",
+        label: t("회사 그룹의 세션에서도 쓰기", "Use it in Work group sessions"),
+        desc: t("켜면 회사 일을 하는 세션에서 녹음한 소리도 Google로 전송됩니다.", "When on, recordings made in sessions with company work also go to Google."),
+        control: <Toggle label={t("회사 그룹에서 음성", "Voice in the Work group")} on={s.voice.workSessions} onChange={(v) => patch({ voice: { workSessions: v } })} />,
+      },
+    ],
+  };
+}
+
+/** Only the list: each bot is connected in its own settings. */
+function telegramSection({ state, t, lang }: ConnectorContext, onEditBot: (botId: string) => void): Section {
+  return {
+    id: "telegram",
+    label: t("텔레그램", "Telegram"),
+    icon: <Send size={15} />,
+    rows: [
+      {
+        id: "telegramHow",
+        label: t("봇마다 텔레그램 대화방을 따로 둡니다", "Each bot has a Telegram chat of its own"),
+        desc: t("왼쪽 목록에서 봇을 열고 봇 설정에서 연결합니다. 질문과 답이 텔레그램 서버에 남습니다.", "Open a bot from the list on the left and connect it in its settings. Questions and answers stay on Telegram's servers."),
+        control: <span />,
+      },
+      ...state.telegram.map((v): Row => ({
+        id: `telegram-${v.botId}`,
+        label: v.botName,
+        desc: telegramStateText(v, lang),
+        control: (
+          <button type="button" className="set-btn" aria-label={t(`${v.botName} 봇 설정`, `Settings of ${v.botName}`)} onClick={() => onEditBot(v.botId)}>
+            {t("봇 설정", "Bot settings")}
+          </button>
+        ),
+      })),
+    ],
+  };
+}
+
+function slackSection(ctx: ConnectorContext): Section {
+  const { s, t } = ctx;
+  const { save, setMsg, stateText, botRow, ruleRows, checkRow } = connectorParts("slack", ctx);
+  return {
+    id: "slack",
+    label: t("슬랙", "Slack"),
+    icon: <MessageSquare size={15} />,
+    rows: [
+      {
+        id: "slackOn",
+        label: t("슬랙에서 봇에게 일 맡기기", "Ask a bot from Slack"),
+        desc: (
+          <>
+            {t("내가 만든 슬랙 앱에 DM을 보내면 봇이 일하고 그 스레드에 답합니다. 질문과 답이 슬랙에 남습니다.", "Send a direct message to your own Slack app; the bot works and answers in the thread. Questions and answers stay in Slack.")}
+            <div className="set-msg">{stateText}</div>
+          </>
+        ),
+        control: <Toggle label={t("슬랙 켜기", "Slack on")} on={s.slack.enabled} onChange={(v) => save({ enabled: v })} />,
+      },
+      {
+        id: "slackApp",
+        label: t("슬랙 앱 만들기", "Make the Slack app"),
+        stack: true,
+        control: (
+          <div className="set-fields">
+            <ol className="set-steps">
+              <li>{t("api.slack.com/apps에서 Create New App, From a manifest를 고르고 아래 내용을 붙여 넣습니다.", "On api.slack.com/apps choose Create New App, From a manifest, and paste the text below.")}</li>
+              <li>{t("Basic Information의 App-Level Tokens에서 connections:write 권한으로 토큰을 만듭니다(xapp-).", "Under Basic Information, App-Level Tokens, make a token with connections:write (xapp-).")}</li>
+              <li>{t("Install App에서 워크스페이스에 설치하고 Bot User OAuth Token을 복사합니다(xoxb-).", "Under Install App, install it to the workspace and copy the Bot User OAuth Token (xoxb-).")}</li>
+            </ol>
+            <span>
+              <button
+                type="button"
+                className="set-btn"
+                onClick={() => {
+                  void api
+                    .getSlackManifest()
+                    .then((m) => navigator.clipboard.writeText(JSON.stringify(m, null, 2)))
+                    .then(() => setMsg(t("앱 설정을 복사했습니다.", "Manifest copied.")))
+                    .catch((ex) => setMsg(ex instanceof Error ? ex.message : String(ex)));
+                }}
+              >
+                {t("앱 manifest 복사", "Copy app manifest")}
+              </button>
+            </span>
+          </div>
+        ),
+      },
+      {
+        id: "slackAppToken",
+        label: t("앱 토큰", "App token"),
+        stack: true,
+        control: <TokenField label={t("앱 토큰", "App token")} example="xapp-..." shape={/^xapp-[A-Za-z0-9-]{8,}$/} saved={s.slack.hasAppToken} onSave={(v) => save({ appToken: v })} onClear={() => save({ appToken: "" })} />,
+      },
+      {
+        id: "slackBotToken",
+        label: t("봇 토큰", "Bot token"),
+        stack: true,
+        control: <TokenField label={t("봇 토큰", "Bot token")} example="xoxb-..." shape={/^xoxb-[A-Za-z0-9-]{8,}$/} saved={s.slack.hasBotToken} onSave={(v) => save({ botToken: v })} onClear={() => save({ botToken: "" })} />,
+      },
+      {
+        id: "slackUsers",
+        label: t("쓸 수 있는 사람", "Who can ask"),
+        desc: t(
+          "슬랙 프로필의 더보기에서 멤버 ID를 복사해 넣습니다. 쉼표로 여러 명을 적습니다. 비어 있으면 아무도 쓸 수 없고, 목록에 없는 사람의 글은 읽지 않고 버립니다.",
+          "Copy the member ID from the More menu of a Slack profile. Separate several with commas. Empty means nobody, and messages from anyone else are dropped unread."
+        ),
+        stack: true,
+        control: (
+          <TextField
+            label={t("쓸 수 있는 사람", "Who can ask")}
+            full
+            value={s.slack.allowedUsers.join(", ")}
+            placeholder="U0123ABCDEF"
+            onCommit={(v) => {
+              const ids = v.split(/[\s,]+/).filter(Boolean).map((x) => x.toUpperCase());
+              const bad = ids.filter((x) => !/^[UW][A-Z0-9]{5,20}$/.test(x));
+              save({ allowedUsers: ids });
+              if (bad.length > 0) setMsg(t(`멤버 ID가 아니라서 뺐습니다: ${bad.join(", ")}`, `Left out, not a member ID: ${bad.join(", ")}`));
+            }}
+          />
+        ),
+      },
+      botRow,
+      ...ruleRows,
+      checkRow(t("토큰 두 개로 슬랙에 닿는지 확인합니다. 메시지는 보내지 않습니다.", "Checks both tokens against Slack. Sends no message."), s.slack.hasBotToken && s.slack.hasAppToken, api.testSlack),
+    ],
+  };
+}
+
 function appUpdateRow(
   bridge: NonNullable<NonNullable<Window["bridgeDesktop"]>["updates"]>,
   u: DesktopUpdateState,
@@ -365,6 +675,7 @@ function useSections(props: SettingsShellProps): Section[] {
   const [pushMsg, setPushMsg] = useState("");
   const [pushBusy, setPushBusy] = useState(false);
   const push = usePushState();
+  const connectorState = useConnectors();
   const updates = useDesktopUpdates();
 
   useEffect(() => {
@@ -376,6 +687,7 @@ function useSections(props: SettingsShellProps): Section[] {
   const s = server;
   const phone = phoneAddress(props.health, s.advanced.remoteAccess);
   const patch = (p: AppSettingsPatch) => void updateServer(p);
+  const connectors: ConnectorContext = { s, patch, state: connectorState, t, lang };
   const dev = (p: Partial<DeviceSettings>) => updateDevice(p);
   const term = (p: Partial<TerminalLook>) => updateDevice({ terminal: p });
   const patchIdle = (p: Partial<IdleCompactSettings>) => {
@@ -422,6 +734,7 @@ function useSections(props: SettingsShellProps): Section[] {
     ),
   };
   const subs = push.status?.subscriptions ?? [];
+  const apps = push.status?.apps ?? [];
 
   return [
     {
@@ -789,6 +1102,26 @@ function useSections(props: SettingsShellProps): Section[] {
           ),
         },
         {
+          id: "askWait",
+          label: t("승인을 기다리는 시간", "Wait for approvals"),
+          desc: t(
+            "승인이나 질문에 이만큼 답이 없으면 실행하지 않고 닫습니다. 에이전트에는 거부가 아니라 답이 없었다고 알립니다. 위의 제한 시간에는 넣지 않습니다.",
+            "Unanswered approvals and questions close without running. The agent hears that nobody answered, not that you refused. Not counted in the run time limit."
+          ),
+          control: (
+            <NumberField label="askWait" value={s.runs.askWaitMinutes} onCommit={(v) => patch({ runs: { askWaitMinutes: v } })} min={5} max={120} unit={t("분", "min")} />
+          ),
+        },
+        {
+          id: "autoResume",
+          label: t("끊긴 작업 저절로 잇기", "Go on with interrupted work"),
+          desc: t(
+            "앱이 다시 켜지거나 연결과 한도가 돌아오면 멈춘 곳부터 이어 갑니다. 명령을 실행하던 중에 끊겼거나 승인을 기다리던 작업은 먼저 물어보고, 직접 멈춘 작업은 잇지 않습니다.",
+            "Goes on where it stopped once the app, the connection or the limit is back. Asks first when a command was under way or an approval was open. Never picks up what you stopped."
+          ),
+          control: <Toggle label="autoResume" on={s.runs.autoResume ?? true} onChange={(v) => patch({ runs: { autoResume: v } })} />,
+        },
+        {
           id: "idle",
           label: t("유휴 자동 압축", "Idle auto-compact"),
           desc: t("프롬프트 캐시(1시간)가 끝나기 전에 오래 쉬는 큰 세션을 압축합니다.", "Compacts large idle sessions before the 1h prompt cache expires."),
@@ -1057,7 +1390,11 @@ function useSections(props: SettingsShellProps): Section[] {
           label: t("이 기기에서 푸시 받기", "Push to this device"),
           desc: blocker
             ? blockerText[blocker]
-            : push.subscribed
+            : push.status?.appOnThisDevice
+              ? push.subscribed
+                ? t("이 폰은 브릿지 앱이 알림을 받습니다. 웹 푸시는 그동안 쉽니다.", "The Bridge app on this phone gets the notifications. Web push rests meanwhile.")
+                : t("이 폰은 브릿지 앱이 알림을 받습니다.", "The Bridge app on this phone gets the notifications.")
+              : push.subscribed
               ? t("이 기기는 푸시를 받고 있습니다.", "This device receives pushes.")
               : t("Bridge 창이 닫혀 있어도 알림을 받습니다.", "Get notified even when Bridge is closed."),
           control: (
@@ -1096,9 +1433,11 @@ function useSections(props: SettingsShellProps): Section[] {
           label: t("푸시를 받는 기기", "Devices receiving push"),
           desc: (
             <>
-              {subs.length === 0
+              {subs.length + apps.length === 0
                 ? t("아직 없습니다.", "None yet.")
-                : subs.map((d) => `${d.label || t("기기", "Device")} (${new Date(d.createdAt).toLocaleDateString(lang === "ko" ? "ko-KR" : "en-US")})`).join(", ")}
+                : [...apps.map((a) => ({ label: `${a.name || "iPhone"} ${t("브릿지 앱", "Bridge app")}`, createdAt: a.createdAt })), ...subs]
+                    .map((d) => `${d.label || t("기기", "Device")} (${new Date(d.createdAt).toLocaleDateString(lang === "ko" ? "ko-KR" : "en-US")})`)
+                    .join(", ")}
               {pushMsg && <div className="set-msg">{pushMsg}</div>}
             </>
           ),
@@ -1106,12 +1445,15 @@ function useSections(props: SettingsShellProps): Section[] {
             <button
               type="button"
               className="set-btn"
-              disabled={subs.length === 0 && !s.notify.webhookUrl && !s.notify.sshHost}
+              disabled={subs.length + apps.length === 0 && !s.notify.webhookUrl && !s.notify.sshHost}
               onClick={() => {
                 setPushMsg("");
                 api
                   .pushTest()
-                  .then((r) => setPushMsg(describePushResults(r.results, subs, t)))
+                  .then((r) => {
+                    setPushMsg(describePushResults(r.results, subs, t));
+                    push.refresh();
+                  })
                   .catch((err) => setPushMsg(String(err instanceof Error ? err.message : err)));
               }}
             >
@@ -1155,6 +1497,10 @@ function useSections(props: SettingsShellProps): Section[] {
         },
       ],
     },
+    voiceSection(connectors),
+    telegramSection(connectors, props.onEditBot),
+    slackSection(connectors),
+    { id: "devices", label: t("기기", "Devices"), icon: <Smartphone size={15} />, rows: [], extra: <><MacSettings s={s} patch={patch} /><DeviceSettingsPage /></> },
     {
       id: "advanced",
       label: t("고급", "Advanced"),
@@ -1296,17 +1642,22 @@ function useSections(props: SettingsShellProps): Section[] {
 
 /** "Mac Chrome: 전달됨, iPhone Safari: 거부 403" from the per-channel results of /api/push/test. */
 function describePushResults(
-  results: unknown,
+  results: PushTestResults,
   subs: PushStatus["subscriptions"],
   t: (ko: string, en: string) => string
 ): string {
-  const web = Array.isArray(results) && Array.isArray(results[0]) ? (results[0] as Array<{ endpoint: string; status: number; error?: string }>) : [];
-  const parts = web.map((r) => {
+  const app = {
+    sent: t("전달됨", "delivered"),
+    gone: t("앱이 지워져 목록에서 뺐습니다", "app removed, dropped from the list"),
+    failed: t("발송 서버나 애플이 답하지 않음", "no answer from the relay or Apple"),
+  };
+  const web = results.web.map((r) => {
     const label = subs.find((sub) => sub.endpoint === r.endpoint)?.label || t("기기", "Device");
     if (r.status >= 200 && r.status < 300) return `${label}: ${t("전달됨", "delivered")}`;
     if (r.status === 404 || r.status === 410) return `${label}: ${t("만료되어 목록에서 뺐습니다", "expired, removed")}`;
     return `${label}: ${t("거부", "rejected")} ${r.status || ""} ${r.error ?? ""}`.trim();
   });
+  const parts = [...results.app.map((r) => `${t("브릿지 앱", "Bridge app")}: ${app[r]}`), ...web];
   return parts.length > 0 ? parts.join(", ") : t("웹훅과 SSH 중계로 보냈습니다.", "Sent to the webhook and SSH relay.");
 }
 

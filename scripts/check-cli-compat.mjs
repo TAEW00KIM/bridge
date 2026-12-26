@@ -198,6 +198,23 @@ async function main() {
       hits: keywordHits(claudeSections, CLAUDE_KEYWORDS),
     },
   };
+  // Not in the docs or --help (server/aside.ts). null: the file could not be read.
+  report.claude.sideQuestion = (() => {
+    try {
+      return fs.readFileSync(fs.realpathSync(claudeBin)).includes("side_question");
+    } catch {
+      return null;
+    }
+  })();
+  // server/session-crons.ts: the reply to "initialize" lists the session's own schedules.
+  report.claude.sessionCrons = (() => {
+    try {
+      const bin = fs.readFileSync(fs.realpathSync(claudeBin));
+      return bin.includes("session_cron_list") && bin.includes("schedule_wakeup");
+    } catch {
+      return null;
+    }
+  })();
   if (claudeVersion && claudeHelp.includes("--")) saveSnapshot("claude", claudeVersion, claudeHelp);
 
   // ---- agy
@@ -246,6 +263,8 @@ async function main() {
   p(`- 권한 모드: 제공 ${list(c.permissionModes.available)} / 어댑터 사용 ${list(c.permissionModes.usedByAdapter)}`);
   if (c.permissionModes.missing) p(`  지원 안 되는 사용 값: ${list(c.permissionModes.missing)}`);
   if (c.permissionModes.new) p(`  Bridge 타입에 없는 새 모드: ${list(c.permissionModes.new)}`);
+  p(`- 곁가지 질문(side_question): ${c.sideQuestion === null ? "확인 못 함" : c.sideQuestion ? "있음" : "없음 (server/aside.ts가 쓰는 요청이 사라졌을 수 있음)"}`);
+  p(`- 세션 예약 목록(session_cron_list): ${c.sessionCrons === null ? "확인 못 함" : c.sessionCrons ? "있음" : "없음 (server/session-crons.ts가 예약을 알 수 없게 됐을 수 있음)"}`);
   p(`- changelog: ${c.changelog.source ?? "없음"} (최신 ${c.changelog.newestInSource ?? "?"}, 범위 ${c.changelog.range})`);
   if (!c.changelog.covered) p("  미확인: changelog 사본이 설치 버전보다 오래됐습니다. --fetch로 공개 CHANGELOG를 받아 다시 보세요.");
   for (const h of c.changelog.hits.slice(0, 40)) p(`  ${h.version} [${h.keywords.join(", ")}] ${h.line}`);

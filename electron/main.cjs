@@ -8,8 +8,14 @@ const {
   Menu,
   nativeTheme,
   Notification,
+  safeStorage,
+  session,
   shell,
+  systemPreferences,
 } = require("electron");
+const { guardMedia } = require("./permissions.cjs");
+const { isLeftover, mayEnd } = require("./leftover.cjs");
+const macRules = require("./macs.cjs");
 const { execFile, execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -41,6 +47,8 @@ function loadAppConfig() {
         updateFeedUrl: standalone && typeof parsed.updateFeedUrl === "string" ? parsed.updateFeedUrl : "",
         profile: typeof parsed.profile === "string" ? parsed.profile.replace(/[^a-z0-9-]/gi, "") : "",
         port: Number(parsed.port) || 0,
+        // The same copies: `tailscale status --json` to believe instead of the real one.
+        tailnet: typeof parsed.profile === "string" && parsed.profile ? parsed.tailnet : undefined,
       };
     }
   } catch {
@@ -74,12 +82,7 @@ function isTrustedIpcSender(event) {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return false;
   const frame = event.senderFrame;
   if (!frame || frame.parent) return false;
-  try {
-    const url = new URL(frame.url);
-    return url.origin === SERVER_ORIGIN && !url.pathname.startsWith("/api/");
-  } catch {
-    return false;
-  }
+  return macRules.isBridgePage(frame.url, SERVER_ORIGIN);
 }
 
 function handleTrusted(channel, handler) {
@@ -181,6 +184,52 @@ function checkHealth() {
   });
 }
 
+function readHealth() {
+  return new Promise((resolve) => {
+    const req = http.get(`${SERVER_URL}/api/health`, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => (text += d));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(text));
+        } catch {
+          resolve(null);
+        }
+      });
+      res.on("error", () => resolve(null));
+    });
+    req.on("error", () => resolve(null));
+    req.setTimeout(3000, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+/** Ends a server an earlier app left behind (leftover.cjs), when nothing runs in it. True when its place is free. */
+async function endLeftoverServer() {
+  const health = await readHealth();
+  if (!mayEnd(health) || !Number.isInteger(health.pid) || health.pid <= 1) return false;
+  let row = "";
+  try {
+    row = execFileSync("/bin/ps", ["-p", String(health.pid), "-o", "ppid=,command="], { encoding: "utf8", timeout: 3000 });
+  } catch {
+    return false;
+  }
+  if (!isLeftover(row, APP_CONFIG.appRoot)) return false;
+  try {
+    process.kill(health.pid, "SIGTERM");
+  } catch {
+    return false;
+  }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (!(await checkHealth())) return true;
+  }
+  return false;
+}
+
 let appQuitting = false;
 /** Times of recent restarts after a crash, to stop a crash loop. */
 let serverRestarts = [];
@@ -211,8 +260,11 @@ async function restartCrashedServer() {
 async function ensureServer() {
   const logPath = getLogFilePath();
   if (await checkHealth()) {
-    fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] reusing running server at ${SERVER_URL}\n`);
-    return;
+    if (!(await endLeftoverServer())) {
+      fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] reusing running server at ${SERVER_URL}\n`);
+      return;
+    }
+    fs.appendFileSync(logPath, `${logStamp()} [bridge-desktop] ended a server left over from an earlier app\n`);
   }
   const rootDir = APP_CONFIG.appRoot;
   const shellEnv = loadLoginShellEnv(APP_CONFIG.nodeBin);
@@ -315,20 +367,20 @@ function runSelfUpdate() {
   }
   const choice = dialog.showMessageBoxSync(mainWindow, {
     type: "question",
-    buttons: ["업데이트 후 재실행", "취소"],
+    buttons: ["작업이 끝나면 재실행", "멈췄다가 이어서", "취소"],
     defaultId: 0,
-    cancelId: 1,
+    cancelId: 2,
     title: "Bridge 업데이트",
     message: "최신 코드로 Bridge.app을 다시 빌드하고 설치할까요?",
-    detail: `대상 경로: ${rootDir}\n빌드가 끝나고 실행 중인 세션이 모두 끝나면 한 번 재시작합니다. 그때까지는 계속 쓸 수 있습니다.\n진행 기록: ${path.join(rootDir, ".data/bridge-update.log")}`,
+    detail: `대상 경로: ${rootDir}\n빌드하는 동안은 계속 쓸 수 있습니다.\n"작업이 끝나면"은 실행 중인 세션이 모두 끝난 뒤 재시작합니다. "멈췄다가 이어서"는 세션마다 하던 명령까지만 마치고 멈춘 뒤, 새 앱에서 이어 갑니다.\n진행 기록: ${path.join(rootDir, ".data/bridge-update.log")}`,
   });
-  if (choice !== 0) return;
+  if (choice === 2) return;
 
   const shellEnv = loadLoginShellEnv(APP_CONFIG.nodeBin);
   const nodeBin = resolveNodeBin(shellEnv);
   const logFd = fs.openSync(getLogFilePath(), "a");
   // --bg builds first and waits until no session is running, then quits and reopens Bridge itself
-  const child = spawn(nodeBin, [installer, "--bg"], {
+  const child = spawn(nodeBin, [installer, "--bg", ...(choice === 1 ? ["--pause"] : [])], {
     cwd: rootDir,
     env: shellEnv,
     detached: true,
@@ -610,6 +662,7 @@ function setupAutoUpdater() {
   });
   // quitAndInstall skips before-quit, so end the server here as well.
   autoUpdater.on("before-quit-for-update", () => {
+    rememberOpenMacs();
     saveWindowState(mainWindow);
     void stopServerChild();
   });
@@ -635,12 +688,17 @@ handleTrusted("updates:setAutoCheck", (_event, on) => {
   return { ...updateState };
 });
 
-function openSettingsInWindow(tab) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+/** `win`: the window of another Mac opens that Mac's settings. */
+function openSettingsInWindow(tab, win = mainWindow) {
+  if (!win || win.isDestroyed()) return;
   const detail = JSON.stringify({ tab: tab || "" });
-  void mainWindow.webContents
-    .executeJavaScript(`window.dispatchEvent(new CustomEvent("bridge:open-settings", { detail: ${detail} }))`)
-    .catch(() => {});
+  const show = () =>
+    void win.webContents
+      .executeJavaScript(`window.dispatchEvent(new CustomEvent("bridge:open-settings", { detail: ${detail} }))`)
+      .catch(() => {});
+  // A window just opened has nobody listening yet.
+  if (win.webContents.isLoading()) win.webContents.once("did-finish-load", () => setTimeout(show, 600));
+  else show();
 }
 
 const DEFAULT_ZOOM_FACTOR = 0.9;
@@ -699,46 +757,64 @@ function applyZoomFactor(win, nextFactor) {
   const clamped = clampZoomFactor(nextFactor);
   currentZoomFactor = clamped;
   win.webContents.setZoomFactor(clamped);
-  saveWindowState(win);
+  // The place that is kept is that of this Mac's window.
+  saveWindowState(mainWindow);
 }
 
 function stepZoom(delta) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  applyZoomFactor(mainWindow, currentZoomFactor + delta);
+  const win = frontWindow();
+  if (win) applyZoomFactor(win, currentZoomFactor + delta);
 }
 
-function createWindow() {
-  const saved = loadWindowState();
-  currentZoomFactor = saved.zoomFactor;
-  mainWindow = new BrowserWindow({
-    x: saved.x,
-    y: saved.y,
-    width: saved.width,
-    height: saved.height,
+/** The window the user looks at: this Mac's or that of another one. */
+function frontWindow() {
+  const win = BrowserWindow.getFocusedWindow() || mainWindow;
+  return win && !win.isDestroyed() ? win : null;
+}
+
+function windowOptions(bounds, webPreferences) {
+  return {
+    ...bounds,
     minWidth: 880,
     minHeight: 600,
     title: "Bridge",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     trafficLightPosition: { x: 14, y: 14 },
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#242320" : "#faf9f5",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#1b1a18" : "#faf9f5",
     webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
       backgroundThrottling: true,
       zoomFactor: currentZoomFactor,
+      ...webPreferences,
     },
-  });
+  };
+}
 
-  mainWindow.webContents.on("did-finish-load", () => {
-    mainWindow?.webContents.setZoomFactor(currentZoomFactor);
+/** What every window of a Bridge gets, whichever Mac it shows. `origin`: the only address it may show. */
+function wireWindow(win, origin) {
+  const otherMac = origin !== SERVER_ORIGIN;
+  const contents = win.webContents;
+  guardMedia(contents.session, origin, () =>
+    process.platform === "darwin" ? systemPreferences.askForMediaAccess("microphone") : Promise.resolve(true),
+    otherMac
+  );
+  /** In the user's browser. The page of another Mac cannot send it to a server on this one. */
+  const openOutside = async (url) => {
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+    if (otherMac && macRules.isThisMac(url, await tailnet())) return;
+    void shell.openExternal(url);
+  };
+
+  contents.on("did-finish-load", () => {
+    if (!win.isDestroyed()) contents.setZoomFactor(currentZoomFactor);
   });
 
   // Allow right-sidebar Browser tab iframes to preview external sites/docs inside Bridge desktop
   // Filter to subFrame only so local static assets, API calls, and SSE never incur main-process IPC
-  mainWindow.webContents.session.webRequest.onHeadersReceived(
+  contents.session.webRequest.onHeadersReceived(
     { urls: ["http://*/*", "https://*/*"], types: ["subFrame"] },
     (details, callback) => {
       if (details.responseHeaders) {
@@ -760,11 +836,11 @@ function createWindow() {
     }
   );
 
-  mainWindow.webContents.on("zoom-changed", (_event, zoomDirection) => {
+  contents.on("zoom-changed", (_event, zoomDirection) => {
     stepZoom(zoomDirection === "in" ? ZOOM_STEP : -ZOOM_STEP);
   });
 
-  mainWindow.webContents.on("before-input-event", (event, input) => {
+  contents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown") return;
     const mod = process.platform === "darwin" ? input.meta : input.control;
     if (!mod || input.alt) return;
@@ -774,6 +850,31 @@ function createWindow() {
     }
   });
 
+  contents.setWindowOpenHandler(({ url }) => {
+    void openOutside(url);
+    return { action: "deny" };
+  });
+
+  // Never allow the top-level Bridge window to navigate away to an external site
+  // Same-origin /api/ pages (raw workspace files) are kept out of the window too, since it carries the preload API.
+  contents.on("will-navigate", (event, url) => {
+    if (macRules.isBridgePage(url, origin)) return;
+    event.preventDefault();
+    void openOutside(url);
+  });
+}
+
+function createWindow() {
+  const saved = loadWindowState();
+  currentZoomFactor = saved.zoomFactor;
+  mainWindow = new BrowserWindow(
+    windowOptions(
+      { x: saved.x, y: saved.y, width: saved.width, height: saved.height },
+      { preload: path.join(__dirname, "preload.cjs") }
+    )
+  );
+  wireWindow(mainWindow, SERVER_ORIGIN);
+
   let saveTimer = null;
   const scheduleSave = () => {
     if (saveTimer) clearTimeout(saveTimer);
@@ -782,30 +883,6 @@ function createWindow() {
   mainWindow.on("resize", scheduleSave);
   mainWindow.on("move", scheduleSave);
   mainWindow.on("close", () => saveWindowState(mainWindow));
-
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http://") || url.startsWith("https://")) {
-      void shell.openExternal(url);
-    }
-    return { action: "deny" };
-  });
-
-  // Never allow the top-level Bridge window to navigate away to an external site
-  // Same-origin /api/ pages (raw workspace files) are kept out of the window too, since it carries the preload API.
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    let target = null;
-    try {
-      target = new URL(url);
-    } catch {
-      target = null;
-    }
-    if (!target || target.origin !== SERVER_ORIGIN || target.pathname.startsWith("/api/")) {
-      event.preventDefault();
-      if (url.startsWith("http://") || url.startsWith("https://")) {
-        void shell.openExternal(url);
-      }
-    }
-  });
 
   mainWindow.on("closed", () => {
     if (saveTimer) {
@@ -817,6 +894,518 @@ function createWindow() {
 
   void mainWindow.loadURL(SERVER_URL);
 }
+
+function showWindow(win) {
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function openLocal() {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  else showWindow(mainWindow);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Bridge of other Macs, each in a window of its own that shows the page that Mac serves. Its page and its server
+// are thus always the same version. The rules are in macs.cjs, the reasons in docs/devices.md.
+//
+// The key a Mac gave this app lives in a session that is never written to disk and, sealed by the Keychain, in
+// mac-keys.json. It never reaches a page: it is an HttpOnly cookie.
+
+const MAC_POLL_MS = 30_000;
+const MAC_RETRY_MS = 5_000;
+const MAC_ANSWER_MS = 8_000;
+const MAC_STATUS_PAGE = path.join(__dirname, "mac-status.html");
+const MAX_MAC_STORAGE = 2 * 1024 * 1024;
+
+/** The list from the settings: { id, name, origin }. */
+let otherMacs = [];
+/** What the user calls this Mac. */
+let thisMacName = "";
+/** By origin: { state, waiting, running, version, commit, at }. */
+const macStates = new Map();
+/** By origin: { win, showing: "status" | "page", timer }. */
+const macWindows = new Map();
+/** By origin, once its key has been put into it. */
+const macSessions = new Map();
+/** By origin: a session being emptied. */
+const macCleanups = new Map();
+let macKeys = null;
+
+function logMac(line) {
+  try {
+    fs.appendFileSync(getLogFilePath(), `${logStamp()} [bridge-macs] ${line}\n`);
+  } catch {
+    // ignore
+  }
+}
+
+function keysOfMacs() {
+  macKeys ??= new macRules.MacKeys(path.join(app.getPath("userData"), "mac-keys.json"), {
+    available: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (text) => safeStorage.encryptString(text),
+    decrypt: (sealed) => safeStorage.decryptString(sealed),
+  });
+  return macKeys;
+}
+
+/** One after the other: the timer and the settings window ask at the same time. */
+let reading = Promise.resolve();
+function readMacs() {
+  reading = reading.then(readMacsNow).catch((err) => logMac(`list not read: ${errorText(err)}`));
+  return reading;
+}
+
+/** The list lives with the settings of this Mac's server, so that phones see it, too. */
+async function readMacsNow() {
+  const settings = await getJson(`${SERVER_URL}/api/settings`);
+  // A server of an earlier version has no such list: that is not an empty one, which would drop the keys.
+  if (!Array.isArray(settings?.settings?.macs?.others)) return;
+  const name = String(settings.settings.macs.name || "");
+  const renamed = name !== thisMacName;
+  thisMacName = name;
+  const next = macRules.macsFromSettings(settings.settings);
+  const gone = otherMacs.filter((m) => !next.some((n) => n.origin === m.origin));
+  const changed = JSON.stringify(next) !== JSON.stringify(otherMacs);
+  otherMacs = next;
+  for (const mac of gone) await forgetMac(mac.origin);
+  if (changed || renamed) {
+    setupApplicationMenu();
+    publishMacs();
+  }
+}
+
+function getJson(url) {
+  return new Promise((resolve) => {
+    const req = http.get(url, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => (text += d));
+      res.on("end", () => {
+        try {
+          resolve(res.statusCode === 200 ? JSON.parse(text) : null);
+        } catch {
+          resolve(null);
+        }
+      });
+      res.on("error", () => resolve(null));
+    });
+    req.on("error", () => resolve(null));
+    req.setTimeout(15_000, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+let tailnetAt = 0;
+let tailnetAnswer = Promise.resolve(null);
+/** The devices of the tailnet. Asked anew at most every few seconds. */
+function tailnet() {
+  if (APP_CONFIG.tailnet) return Promise.resolve(macRules.tailnetHosts(APP_CONFIG.tailnet));
+  if (Date.now() - tailnetAt < 3_000) return tailnetAnswer;
+  tailnetAt = Date.now();
+  const bin =
+    ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"].find((p) => fs.existsSync(p)) ||
+    "tailscale";
+  tailnetAnswer = new Promise((resolve) => {
+    execFile(bin, ["status", "--json"], { timeout: 5_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      try {
+        resolve(err ? null : macRules.tailnetHosts(JSON.parse(stdout)));
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+  return tailnetAnswer;
+}
+
+function macSession(origin) {
+  let ready = macSessions.get(origin);
+  if (!ready) {
+    ready = (async () => {
+      const ses = session.fromPartition(`mac-${macRules.macId(origin)}`);
+      // Taken off the list a moment ago: what is left of it goes first.
+      await macCleanups.get(origin);
+      const { hostname } = new URL(origin);
+      const cookie = keysOfMacs().load(origin);
+      if (cookie) {
+        await ses.cookies
+          .set({ url: origin, name: cookie.name, value: cookie.value, expirationDate: cookie.expirationDate, path: "/", secure: true, httpOnly: true, sameSite: "lax" })
+          .catch((err) => logMac(`key not usable: ${errorText(err)}`));
+      }
+      ses.cookies.on("changed", (_event, changed, _cause, removed) => {
+        // A page inside the window (the browser pane) can set cookies too, for its own address.
+        if (removed || changed.domain !== hostname || !changed.hostOnly || !macRules.isDeviceCookie(changed.name)) return;
+        if (!keysOfMacs().save(origin, changed)) logMac("no Keychain: this registration ends with the app");
+      });
+      ses.webRequest.onBeforeRequest((details, callback) => {
+        if (!details.url.startsWith(`${origin}/`)) {
+          if (!/^(?:https?|wss?):/.test(details.url)) return callback({});
+          tailnet().then(
+            (hosts) => callback({ cancel: macRules.isThisMac(details.url, hosts) }),
+            () => callback({ cancel: true })
+          );
+          return;
+        }
+        if (details.method === "GET" || details.method === "HEAD") return callback({});
+        confirmForMac(origin, details).then(
+          (ok) => callback(ok ? {} : { redirectURL: `${origin}/api/not-confirmed` }),
+          () => callback({ cancel: true })
+        );
+      });
+      return ses;
+    })();
+    macSessions.set(origin, ready);
+  }
+  return ready;
+}
+
+async function confirmForMac(origin, details) {
+  let body = null;
+  try {
+    const parts = (details.uploadData || []).map((d) => d.bytes);
+    if (parts.every(Boolean)) body = JSON.parse(Buffer.concat(parts).toString("utf8") || "{}");
+  } catch {
+    // stays unknown
+  }
+  const what = macRules.needsTouch(details.method, macRules.plainPath(details.url), body);
+  if (!what || process.platform !== "darwin") return true;
+  const name = otherMacs.find((m) => m.origin === origin)?.name || new URL(origin).hostname;
+  return touch(`${name}에 보냅니다: ${what}`);
+}
+
+let touching = Promise.resolve();
+/** Touch ID, or the password where there is none. The system asks, so a program that moves the mouse cannot answer. */
+function touch(reason) {
+  // One prompt at a time.
+  const answer = touching.then(() => touchNow(reason));
+  touching = answer.then(() => {}, () => {});
+  return answer;
+}
+async function touchNow(reason) {
+  if (APP_CONFIG.profile && process.env.BRIDGE_TEST_TOUCH) return process.env.BRIDGE_TEST_TOUCH === "yes";
+  try {
+    await systemPreferences.promptTouchID(reason);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const asking = new Map();
+/** Asks one Mac how it is. Never throws. Those who ask meanwhile get the same answer. */
+function askMac(origin) {
+  let answer = asking.get(origin);
+  if (!answer) {
+    answer = askMacNow(origin).finally(() => asking.delete(origin));
+    asking.set(origin, answer);
+  }
+  return answer;
+}
+async function askMacNow(origin) {
+  let next = { state: "", waiting: 0, running: 0, version: "", commit: "" };
+  const sent = keysOfMacs().load(origin)?.value;
+  const why = macRules.unreachable(origin, await tailnet());
+  if (why) {
+    next.state = why;
+  } else {
+    try {
+      const ses = await macSession(origin);
+      const res = await ses.fetch(`${origin}/api/health`, { credentials: "include", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(MAC_ANSWER_MS) });
+      const body = await res.json().catch(() => null);
+      next.state = macRules.stateOfAnswer(res.status, body);
+      if (next.state === "connected") {
+        next.waiting = Array.isArray(body.waitingApprovalIds) ? body.waitingApprovalIds.length : 0;
+        next.running = Number(body.activeRuns) || 0;
+        next.version = typeof body.version === "string" ? body.version : "";
+        next.commit = typeof body.commit === "string" ? body.commit : "";
+      }
+    } catch (err) {
+      next.state = macRules.stateOfError(errorText(err));
+    }
+  }
+  // It said so itself: the user removed this Mac over there.
+  if (next.state === "unregistered" && keysOfMacs().load(origin)?.value === sent) keysOfMacs().forget(origin);
+  const before = macStates.get(origin);
+  macStates.set(origin, { ...next, at: Date.now() });
+  if (!before || Object.keys(next).some((k) => before[k] !== next[k])) publishMacs();
+  return next;
+}
+
+/** `win`: the window that asks. */
+function macsFor(win) {
+  const current = [...macWindows].find(([, w]) => w.win === win)?.[0];
+  return {
+    current: current ? macRules.macId(current) : "this",
+    thisName: thisMacName,
+    appVersion: APP_CONFIG.version,
+    macs: otherMacs.map((m) => {
+      const s = macStates.get(m.origin);
+      return {
+        id: m.id,
+        name: m.name,
+        ...(current ? {} : { url: m.origin }),
+        state: s?.state ?? (keysOfMacs().has(m.origin) ? "" : "unregistered"),
+        waiting: s?.waiting ?? 0,
+        running: s?.running ?? 0,
+        version: s?.version ?? "",
+        commit: s?.commit ?? "",
+      };
+    }),
+  };
+}
+
+function publishMacs() {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send("macs:state", macsFor(win));
+  }
+}
+
+/** Only Macs that know this one are asked: to the others every question is a stranger's knock. */
+async function pollMacs(olderThanMs = 0) {
+  if (!BrowserWindow.getAllWindows().some((w) => w.isVisible() && !w.isMinimized())) return;
+  await Promise.all(otherMacs.filter((m) => keysOfMacs().has(m.origin) && Date.now() - (macStates.get(m.origin)?.at ?? 0) >= olderThanMs).map((m) => askMac(m.origin)));
+}
+
+function openMac(mac) {
+  const open = macWindows.get(mac.origin);
+  if (open && !open.win.isDestroyed()) {
+    showWindow(open.win);
+    return;
+  }
+  const from = frontWindow();
+  // In the same place, so that going from one Mac to the other looks like turning a page.
+  const { width, height, x, y } = from ? from.getNormalBounds() : loadWindowState();
+  const win = new BrowserWindow(
+    windowOptions({ x, y, width, height }, { preload: path.join(__dirname, "mac-preload.cjs"), partition: `mac-${mac.id}` })
+  );
+  const entry = { win, showing: "status", timer: null };
+  macWindows.set(mac.origin, entry);
+  originOfContents.set(win.webContents, mac.origin);
+  wireWindow(win, mac.origin);
+  win.setTitle(mac.name);
+  win.on("page-title-updated", (event) => {
+    event.preventDefault();
+    win.setTitle(mac.name);
+  });
+  win.on("closed", () => {
+    clearTimeout(entry.timer);
+    if (macWindows.get(mac.origin) === entry) macWindows.delete(mac.origin);
+  });
+  win.webContents.on("did-fail-load", (_event, code, _text, url, isMainFrame) => {
+    // -3: replaced by another load.
+    if (isMainFrame && code !== -3 && url.startsWith(mac.origin)) void showMacStatus(mac, true);
+  });
+  win.webContents.on("did-navigate", (_event, url, status) => {
+    if (!url.startsWith(mac.origin)) return;
+    // The registration page (401) knows nothing of this window, which has no other bar to move it by.
+    if (status === 401) {
+      void win.webContents.insertCSS("body::before { content: ''; position: fixed; inset: 0 0 auto 0; height: 40px; -webkit-app-region: drag; }").catch(() => {});
+    } else if (status >= 400) {
+      // Its server answers, its page does not: being built, or not built at all.
+      macStates.set(mac.origin, { ...macStates.get(mac.origin), state: "no-page" });
+      publishMacs();
+      void showMacStatus(mac, true, MAC_POLL_MS);
+      return;
+    }
+    void askMac(mac.origin);
+  });
+  void showMacStatus(mac, false);
+}
+
+/** The app's own page while the other Mac cannot be shown. It asks again by itself and gives way once that works. */
+async function showMacStatus(mac, wait, waitMs = MAC_RETRY_MS) {
+  const entry = macWindows.get(mac.origin);
+  if (!entry || entry.win.isDestroyed()) return;
+  clearTimeout(entry.timer);
+  entry.showing = "status";
+  if (!entry.win.webContents.getURL().startsWith("file:")) await entry.win.loadFile(MAC_STATUS_PAGE).catch(() => {});
+  // Another call may have come first while the page loaded.
+  clearTimeout(entry.timer);
+  if (wait) entry.timer = setTimeout(() => void tryMac(mac), waitMs);
+  else await tryMac(mac);
+}
+
+async function tryMac(mac) {
+  const entry = macWindows.get(mac.origin);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  const { state } = await askMac(mac.origin);
+  if (macWindows.get(mac.origin) !== entry || entry.win.isDestroyed() || entry.showing !== "status") return;
+  if (state === "connected" || state === "unregistered") {
+    entry.showing = "page";
+    entry.win.loadURL(`${mac.origin}/`).catch((err) => {
+      // Not every failure comes through did-fail-load. ERR_ABORTED: another load took its place.
+      if (err?.errno !== -3 && entry.showing === "page") void showMacStatus(mac, true);
+    });
+    return;
+  }
+  entry.timer = setTimeout(() => void tryMac(mac), MAC_RETRY_MS);
+}
+
+function goHome() {
+  const win = frontWindow();
+  const other = [...macWindows].find(([, w]) => w.win === win)?.[0];
+  if (other) {
+    const mac = otherMacs.find((m) => m.origin === other);
+    if (mac) void showMacStatus(mac, false);
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    void mainWindow.loadURL(SERVER_URL);
+  }
+}
+
+/** Taken off the list: its key and what its page kept here go, too. The other Mac still lists this one as a device. */
+async function forgetMac(origin) {
+  macWindows.get(origin)?.win.destroy();
+  keysOfMacs().forget(origin);
+  macStates.delete(origin);
+  const ready = macSessions.get(origin);
+  macSessions.delete(origin);
+  fs.rmSync(macStorageFile(origin), { force: true });
+  if (!ready) return;
+  const cleanup = ready
+    .then(async (ses) => {
+      ses.cookies.removeAllListeners("changed");
+      await ses.clearStorageData();
+    })
+    .catch(() => {});
+  macCleanups.set(origin, cleanup);
+  await cleanup;
+  if (macCleanups.get(origin) === cleanup) macCleanups.delete(origin);
+}
+
+/** What the page of another Mac keeps in localStorage (theme, drafts): its session forgets it, the app does not. */
+const macStorageFile = (origin) => path.join(app.getPath("userData"), "mac-storage", `${macRules.macId(origin)}.json`);
+
+/** The list of open windows is only worth keeping once the last one has been read. */
+let macsStarted = false;
+const macPrefsPath = () => path.join(app.getPath("userData"), "mac-windows.json");
+function rememberOpenMacs() {
+  if (!macsStarted) return;
+  try {
+    fs.writeFileSync(macPrefsPath(), JSON.stringify({ open: [...macWindows.keys()], front: [...macWindows].find(([, w]) => !w.win.isDestroyed() && w.win.isFocused())?.[0] ?? "" }));
+  } catch {
+    // ignore
+  }
+}
+
+async function startMacs() {
+  await readMacs();
+  let last = null;
+  try {
+    last = JSON.parse(fs.readFileSync(macPrefsPath(), "utf8"));
+  } catch {
+    // the first time
+  }
+  macsStarted = otherMacs.length > 0 || !last?.open?.length;
+  const open = otherMacs.filter((m) => Array.isArray(last?.open) && last.open.includes(m.origin));
+  for (const mac of open.sort((a, b) => Number(a.origin === last.front) - Number(b.origin === last.front))) openMac(mac);
+  if (open.length > 0 && !last.front && mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+  setInterval(() => void readMacs().then(pollMacs).catch(() => {}), MAC_POLL_MS);
+  void pollMacs();
+}
+
+/** The window of another Mac whose own page is calling: not a frame in it, not a file it shows. */
+function callingMac(event) {
+  for (const [origin, { win }] of macWindows) {
+    if (win.isDestroyed() || event.sender !== win.webContents) continue;
+    const frame = event.senderFrame;
+    if (!frame || frame.parent) return null;
+    if (frame.url.startsWith("file:") ? frame.url.endsWith("/mac-status.html") : macRules.isBridgePage(frame.url, origin)) return { origin, win };
+  }
+  return null;
+}
+
+/**
+ * The Mac whose window's preload script is calling. The page itself has no way to these two channels, and while the
+ * script runs the frame does not carry its address yet.
+ */
+const originOfContents = new WeakMap();
+const macOfPreload = (event) => originOfContents.get(event.sender) ?? null;
+
+/** For the pages of all Macs. They get names and states of the others, no address and no key. */
+function handleMacs(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    const mac = callingMac(event);
+    if (!mac && !isTrustedIpcSender(event)) throw new Error(`Rejected ${channel} from an untrusted frame`);
+    return handler(mac ? mac.win : mainWindow, ...args);
+  });
+}
+
+handleMacs("macs:list", async (win) => {
+  void pollMacs(MAC_RETRY_MS);
+  return macsFor(win);
+});
+handleMacs("macs:open", (_win, id) => {
+  if (id === "this") return openLocal();
+  const mac = otherMacs.find((m) => m.id === id);
+  if (mac) openMac(mac);
+});
+handleMacs("macs:retry", (win) => {
+  const origin = [...macWindows].find(([, w]) => w.win === win)?.[0];
+  const mac = otherMacs.find((m) => m.origin === origin);
+  if (mac) return tryMac(mac);
+});
+handleMacs("macs:settings", () => {
+  openLocal();
+  openSettingsInWindow("devices");
+});
+handleTrusted("macs:reload", async () => {
+  await readMacs();
+  void pollMacs();
+  return macsFor(mainWindow);
+});
+/** Macs of the tailnet where a Bridge answers and that are not on the list yet. */
+handleTrusted("macs:find", async () => {
+  const hosts = await tailnet();
+  if (!hosts) return { error: "tailscale-off", found: [] };
+  const ses = session.fromPartition("mac-find");
+  const wanted = [...hosts].filter(([, p]) => p.online && /^(macOS|linux)$/i.test(p.os)).flatMap(([host]) => macRules.USUAL_PORTS.map((port) => `https://${host}:${port}`));
+  const found = await Promise.all(
+    wanted
+      .filter((origin) => macRules.macOrigin(origin) && !otherMacs.some((m) => m.origin === origin))
+      .map(async (origin) => {
+        try {
+          const res = await ses.fetch(`${origin}/manifest.json`, { credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5_000) });
+          const body = res.ok ? await res.json() : null;
+          const m = typeof body?.name === "string" ? body.name.match(/^Bridge(?: (.{1,40}))?$/) : null;
+          return m ? { url: origin, name: m[1] || new URL(origin).hostname.split(".")[0] } : null;
+        } catch {
+          return null;
+        }
+      })
+  );
+  return { found: found.filter(Boolean) };
+});
+
+ipcMain.on("macs:storage-load", (event) => {
+  const origin = macOfPreload(event);
+  let kept = null;
+  try {
+    if (origin) kept = JSON.parse(fs.readFileSync(macStorageFile(origin), "utf8"));
+  } catch {
+    // nothing kept yet
+  }
+  // Set once: the first value is the answer.
+  event.returnValue = kept;
+});
+ipcMain.on("macs:storage-save", (event, items) => {
+  // The page waits for this when it goes away: its window may be gone the next moment.
+  event.returnValue = true;
+  const origin = macOfPreload(event);
+  if (!origin || !items || typeof items !== "object") return;
+  const text = JSON.stringify(items);
+  if (text.length > MAX_MAC_STORAGE) return;
+  try {
+    const file = macStorageFile(origin);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+});
 
 function setupApplicationMenu() {
   const isMac = process.platform === "darwin";
@@ -842,7 +1431,13 @@ function setupApplicationMenu() {
               {
                 label: "설정...",
                 accelerator: "CmdOrCtrl+,",
-                click: () => openSettingsInWindow(),
+                click: () => {
+                  const win = frontWindow();
+                  const other = [...macWindows.values()].find((w) => w.win === win);
+                  if (other?.showing !== "status") return openSettingsInWindow("", win);
+                  openLocal();
+                  openSettingsInWindow("");
+                },
               },
               { type: "separator" },
               {
@@ -885,11 +1480,7 @@ function setupApplicationMenu() {
         {
           label: "Bridge 홈으로 돌아가기",
           accelerator: "CmdOrCtrl+Shift+H",
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              void mainWindow.loadURL(SERVER_URL);
-            }
-          },
+          click: () => goHome(),
         },
         { type: "separator" },
         { role: "reload", label: "새로고침" },
@@ -899,7 +1490,7 @@ function setupApplicationMenu() {
         {
           label: "기본 크기 (90%)",
           accelerator: "CmdOrCtrl+0",
-          click: () => applyZoomFactor(mainWindow, DEFAULT_ZOOM_FACTOR),
+          click: () => applyZoomFactor(frontWindow(), DEFAULT_ZOOM_FACTOR),
         },
         {
           label: "확대",
@@ -913,6 +1504,29 @@ function setupApplicationMenu() {
         },
         { type: "separator" },
         { role: "togglefullscreen", label: "전체 화면" },
+      ],
+    },
+    {
+      label: "맥",
+      submenu: [
+        {
+          label: thisMacName || "이 맥",
+          accelerator: "CmdOrCtrl+Alt+1",
+          click: () => openLocal(),
+        },
+        ...otherMacs.map((mac, i) => ({
+          label: mac.name,
+          ...(i < 8 ? { accelerator: `CmdOrCtrl+Alt+${i + 2}` } : {}),
+          click: () => openMac(mac),
+        })),
+        { type: "separator" },
+        {
+          label: "다른 맥 추가...",
+          click: () => {
+            openLocal();
+            openSettingsInWindow("devices");
+          },
+        },
       ],
     },
     {
@@ -1104,7 +1718,7 @@ if (!gotLock) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
     } else {
-      createWindow();
+      openLocal();
     }
   });
 
@@ -1113,6 +1727,7 @@ if (!gotLock) {
     try {
       await ensureServer();
       createWindow();
+      void startMacs();
       setupAutoUpdater();
       if (pendingDeepLinkThreadId) {
         const tid = pendingDeepLinkThreadId;
@@ -1140,6 +1755,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   appQuitting = true;
+  rememberOpenMacs();
   saveWindowState(mainWindow);
   if (serverChild && !serverChild.killed) {
     serverChild.kill("SIGTERM");

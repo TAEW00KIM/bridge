@@ -8,6 +8,7 @@ let store: Record<string, string>;
 let browserSub: { endpoint: string; options: { applicationServerKey: ArrayBuffer }; unsubscribe: () => Promise<boolean>; toJSON: () => unknown } | null;
 let serverSubs: string[];
 let calls: string[];
+let deviceKnown: boolean;
 let permission: string;
 
 function makeSub(endpoint: string, key: Uint8Array) {
@@ -53,7 +54,7 @@ Object.assign(globalThis, {
   fetch: async (url: string, init?: { method?: string; body?: string }) => {
     if (url === "/api/push/status") {
       return new Response(
-        JSON.stringify({ publicKey: b64url(serverKey), subscriptions: serverSubs.map((endpoint) => ({ endpoint, label: "", createdAt: "" })) })
+        JSON.stringify({ publicKey: b64url(serverKey), subscriptions: serverSubs.map((endpoint) => ({ endpoint, label: "", createdAt: "", deviceKnown })) })
       );
     }
     if (url === "/api/push/subscribe") {
@@ -81,6 +82,7 @@ describe("repairPushSubscription", () => {
     browserSub = makeSub("https://push.example/a", serverKey);
     serverSubs = [];
     calls = [];
+    deviceKnown = true;
     permission = "granted";
   });
 
@@ -94,6 +96,12 @@ describe("repairPushSubscription", () => {
     serverSubs = ["https://push.example/a"];
     assert.equal(await repairPushSubscription(), "ok");
     assert.deepEqual(calls, []);
+  });
+
+  it("hands it in again when the server does not know which device it is from", async () => {
+    serverSubs = ["https://push.example/a"];
+    deviceKnown = false;
+    assert.equal(await repairPushSubscription(), "re-sent");
   });
 
   it("never undoes a turn-off, even if the browser kept its subscription", async () => {

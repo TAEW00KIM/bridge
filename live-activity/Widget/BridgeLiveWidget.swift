@@ -291,18 +291,17 @@ private struct ExpandedBodyView: View {
                             .foregroundStyle(.orange)
                     }
                     HStack(spacing: 8) {
-                        Button(intent: ResolveBridgePermissionIntent(
-                            threadId: approval.threadId,
-                            requestId: approval.requestId,
-                            optionId: approval.allowOptionId
-                        )) {
-                            Label("허용", systemImage: "checkmark")
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(maxWidth: .infinity)
+                        // Allowing needs the whole command in view, so it is done in the Bridge window.
+                        if let encoded = approval.threadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                           let url = URL(string: "bridge://thread/\(encoded)") {
+                            Link(destination: url) {
+                                Label("Bridge에서 보기", systemImage: "arrow.up.forward.app")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .controlSize(.regular)
 
                         Button(intent: ResolveBridgePermissionIntent(
                             threadId: approval.threadId,

@@ -290,42 +290,15 @@ final class BridgeLiveController {
         }
     }
 
-    private func shouldPushUpdate(next: BridgeActivityAttributes.ContentState, force: Bool) -> Bool {
-        if force { return true }
-        guard let prev = lastPushedState else { return true }
-
-        // Bridge session or usage changes always push immediately
-        if prev.activeRuns != next.activeRuns ||
-            prev.waitingApprovals != next.waitingApprovals ||
-            prev.compactingCount != next.compactingCount ||
-            prev.primaryThreadId != next.primaryThreadId ||
-            prev.primaryTitle != next.primaryTitle ||
-            prev.statusText != next.statusText ||
-            prev.provider != next.provider ||
-            prev.sessions != next.sessions ||
-            prev.pendingApproval != next.pendingApproval ||
-            prev.usage != next.usage {
-            return true
-        }
-
-        // System stats changes: push when delta is noticeable or every 15s heartbeat
-        let cpuDelta = abs(next.stats.cpuPercent - prev.stats.cpuPercent)
-        let ramDelta = abs(next.stats.ramPercent - prev.stats.ramPercent)
-        let diskDelta = abs(next.stats.diskPercent - prev.stats.diskPercent)
-        let pressureChanged = next.stats.ramPressure != prev.stats.ramPressure
-        if cpuDelta >= 3 || ramDelta >= 2 || diskDelta >= 1 || pressureChanged {
-            return true
-        }
-        if Date().timeIntervalSince(lastPushDate) >= 15 && next.stats != prev.stats {
-            return true
-        }
-        return false
-    }
-
     private func updateActivity(reason: String, force: Bool = false) async {
         guard let act = activity else { return }
         let state = makeState()
-        guard shouldPushUpdate(next: state, force: force) else { return }
+        guard PushPolicy.shouldPush(
+            prev: lastPushedState,
+            next: state,
+            sinceLastPush: Date().timeIntervalSince(lastPushDate),
+            force: force
+        ) else { return }
 
         let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(60 * 30))
         await act.update(content)

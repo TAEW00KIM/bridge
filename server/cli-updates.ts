@@ -75,6 +75,7 @@ export function resolveClaudeBin(): string {
 }
 
 export function resolveAgyBin(): string {
+  if (process.env.AGY_BIN) return process.env.AGY_BIN;
   const local = path.join(os.homedir(), ".local/bin/agy");
   return fs.existsSync(local) ? local : "agy";
 }

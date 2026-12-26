@@ -49,6 +49,9 @@ export interface LocalClaudeSessionSummary {
   sizeKB: number;
 }
 
+/** A file only some people keep: listed where it exists, not as missing everywhere else. */
+const ifThere = (file: RuleFileStatus): RuleFileStatus[] => (file.exists ? [file] : []);
+
 function statFile(label: string, filePath: string): RuleFileStatus {
   try {
     const st = fs.statSync(filePath);
@@ -121,7 +124,7 @@ export function inspectProjectEnv(
     statFile("전역 CLAUDE.md", path.join(home, ".claude/CLAUDE.md")),
     statFile("프로젝트 CLAUDE.md", path.join(realCwd, "CLAUDE.md")),
     statFile("프로젝트 CLAUDE.local.md", path.join(realCwd, "CLAUDE.local.md")),
-    statFile("도구 매뉴얼 tool-ops.md", path.join(home, ".claude/refs/tool-ops.md")),
+    ...ifThere(statFile("도구 매뉴얼 tool-ops.md", path.join(home, ".claude/refs/tool-ops.md"))),
   ];
 
   const slug = toClaudeProjectSlug(realCwd);
@@ -142,14 +145,8 @@ export function inspectProjectEnv(
   }
 
   const agyRules: RuleFileStatus[] = [
-    statFile(
-      "전역 claude-core.md (always_on)",
-      path.join(home, ".gemini/config/plugins/migrated-claude/rules/claude-core.md")
-    ),
-    statFile(
-      "전역 writing-and-docs.md",
-      path.join(home, ".gemini/config/plugins/migrated-claude/rules/writing-and-docs.md")
-    ),
+    ...ifThere(statFile("전역 claude-core.md (always_on)", path.join(home, ".gemini/config/plugins/migrated-claude/rules/claude-core.md"))),
+    ...ifThere(statFile("전역 writing-and-docs.md", path.join(home, ".gemini/config/plugins/migrated-claude/rules/writing-and-docs.md"))),
     statFile("전역 ~/.gemini/GEMINI.md", path.join(home, ".gemini/GEMINI.md")),
     statFile("프로젝트 GEMINI.md", path.join(realCwd, "GEMINI.md")),
   ];

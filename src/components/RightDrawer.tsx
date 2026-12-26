@@ -29,7 +29,6 @@ import { phoneAddress } from "../utils/phoneAddress";
 import type {
   ClaudeCodeImportPreview,
   ClaudePermMode,
-  DecisionFlag,
   DiagnosticsReport,
   GitSnapshot,
   HealthInfo,
@@ -101,6 +100,13 @@ const SEGMENT_EN_LABELS: Record<string, string> = {
   free: "Free space",
 };
 
+/** The parts of the context meter are one ink, each lighter than the one before: colours are kept for what needs an answer. */
+function segmentInk(segments: Array<{ key: string }>, key: string): string {
+  if (key === "free") return "transparent";
+  const share = [100, 62, 40, 26, 17, 11][Math.min(segments.findIndex((s) => s.key === key), 5)];
+  return `color-mix(in srgb, var(--text-primary) ${share}%, var(--surface-0))`;
+}
+
 function formatSegmentLabel(key: string, label: string, lang: Lang): string {
   if (lang !== "en") return label;
   return SEGMENT_EN_LABELS[key] || label;
@@ -153,7 +159,6 @@ interface RightDrawerProps {
   onResetSession: (role: "primary" | "verifier" | "both") => Promise<void>;
   onRunSkill?: (prompt: string) => void;
   onPrefillPrompt?: (prompt: string) => void;
-  decisionFlags?: DecisionFlag[];
   diagnostics?: DiagnosticsReport | null;
   onRunDiagnostics?: () => Promise<void>;
   onCompactSession?: () => Promise<void>;
@@ -190,7 +195,6 @@ export function RightDrawer({
   onResetSession,
   onRunSkill,
   onPrefillPrompt,
-  decisionFlags = [],
   diagnostics = null,
   onRunDiagnostics,
   onCompactSession,
@@ -782,7 +786,7 @@ export function RightDrawer({
                   switchTab: false,
                 })
               }
-              onOpenFilePath={(p) => void openFilePreview(p)}
+              onOpenFilePath={(p, lineHint) => void openFilePreview(p, lineHint)}
               onOpenBrowserUrl={(url) => {
                 setBrowserUrl(url);
                 onBrowserUrlChange?.(url);
@@ -879,7 +883,6 @@ export function RightDrawer({
             worktreeBranch={thread.worktree_branch}
             git={git}
             activeCwd={activeCwd}
-            decisionFlags={decisionFlags}
             diagnostics={diagnostics}
             onRunDiagnostics={onRunDiagnostics}
             onOpenFile={(filePath, lineHint) => void openFilePreview(filePath, lineHint)}
@@ -1191,7 +1194,7 @@ export function RightDrawer({
                           className="ctx-bar-seg"
                           style={{
                             width: `${Math.max(0.6, Math.min(100, seg.percent))}%`,
-                            backgroundColor: seg.color,
+                            backgroundColor: segmentInk(ctxReport.segments, seg.key),
                           }}
                           title={`${formatSegmentLabel(seg.key, seg.label, lang)}: ${formatTokens(seg.tokens, lang)} (${seg.percent}%)`}
                         />
@@ -1265,7 +1268,7 @@ export function RightDrawer({
                     {ctxReport.segments.map((seg) => (
                       <div key={seg.key} className="ctx-row">
                         <span className="ctx-row-left">
-                          <span className="ctx-dot" style={{ backgroundColor: seg.color }} />
+                          <span className="ctx-dot" style={{ backgroundColor: segmentInk(ctxReport.segments, seg.key) }} />
                           <span>
                             {formatSegmentLabel(seg.key, seg.label, lang)}
                             {seg.count != null && seg.count > 0 ? t(` (${seg.count}개)`, ` (${seg.count})`) : ""}
@@ -1588,7 +1591,7 @@ export function RightDrawer({
                           </div>
                         ))}
                         <div className="env-clean-row compact">
-                          <span className="env-clean-name">{t("Notion/Figma 쓰기 ask 보호", "Notion/Figma write ask guard")}</span>
+                          <span className="env-clean-name">{t("먼저 묻는 도구 규칙", "Rules that ask first")}</span>
                           <span className={`env-clean-state ${env.agy.askRuleCount > 0 ? "ok" : ""}`}>
                             {t(`${env.agy.askRuleCount}개 적용`, `${env.agy.askRuleCount} active`)}
                           </span>

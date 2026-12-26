@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { getSettings, type PushEvent } from "./settings.js";
-import { sendWebPush } from "./webpush.js";
+import { phoneKind, phones, sendToPhone, type PhoneKind, type PhoneResult } from "./phone-push.js";
+import { sendWebPush, type PushResult } from "./webpush.js";
 
 export type NotifyLevel = "ok" | "warn" | "fail";
 
@@ -13,6 +14,10 @@ export interface NotifyParams {
   threadId?: string;
   /** Run duration, used by the "done" threshold */
   elapsedMs?: number;
+  /** Rings however short the run was: a bot's schedule found something, and nobody sat waiting for it. */
+  news?: boolean;
+  /** Which sentence the iPhone app gets, where the event alone does not say it. */
+  phoneKind?: PhoneKind;
 }
 
 const lastSentByKey = new Map<string, number>();
@@ -37,7 +42,7 @@ export function emitLocalNotification(params: NotifyParams): void {
 /** Whether this event should leave the machine as a push, per the notification settings. */
 export function shouldPush(params: NotifyParams, settings = getSettings()): boolean {
   if (!settings.notify.events[params.event]) return false;
-  if (params.event === "done" && (params.elapsedMs ?? 0) < settings.notify.doneMinSeconds * 1000) return false;
+  if (params.event === "done" && !params.news && (params.elapsedMs ?? 0) < settings.notify.doneMinSeconds * 1000) return false;
   return true;
 }
 
@@ -49,44 +54,63 @@ export function notify(params: NotifyParams): void {
 
 /**
  * Best-effort push to the phone through every configured channel:
- * 1) Web Push to subscribed browsers (the installed PWA)
- * 2) HTTPS webhook (settings, first default BRIDGE_NOTIFY_WEBHOOK_URL / _TOKEN)
- * 3) SSH-tunneled endpoint (settings, first default BRIDGE_NOTIFY_SSH_*)
+ * 1) The iPhone app, with a fixed sentence and no content (phone-push.ts)
+ * 2) Web Push to subscribed browsers (the installed PWA), except those of a phone whose app got it
+ * 3) HTTPS webhook (settings, first default BRIDGE_NOTIFY_WEBHOOK_URL / _TOKEN)
+ * 4) SSH-tunneled endpoint (settings, first default BRIDGE_NOTIFY_SSH_*)
  */
 export function sendPushNotification(params: NotifyParams): void {
   // Never fire real pushes during node:test runs
   if (process.env.NODE_TEST_CONTEXT) return;
   if (!shouldPush(params)) return;
   const now = Date.now();
-  const prev = lastSentByKey.get(params.dedupeKey) ?? 0;
+  // An error right after an end is news of its own.
+  const key = `${params.event} ${params.dedupeKey}`;
+  const prev = lastSentByKey.get(key) ?? 0;
   if (now - prev < DEDUPE_MS) return;
-  lastSentByKey.set(params.dedupeKey, now);
+  lastSentByKey.set(key, now);
   if (lastSentByKey.size > 200) {
     for (const [k, ts] of lastSentByKey.entries()) {
       if (now - ts >= DEDUPE_MS) lastSentByKey.delete(k);
     }
   }
-  deliverPush(params);
+  void deliverPush(params);
+}
+
+/** The user has answered: what the session asks next rings again, also within the 30 seconds. */
+export function forgetAsk(dedupeKey: string): void {
+  for (const event of ["permission", "question"]) lastSentByKey.delete(`${event} ${dedupeKey}`);
 }
 
 /** Send through every channel without the event filter (used by the settings "send test" button too). */
-export function deliverPush(params: NotifyParams): Promise<unknown> {
+export async function deliverPush(params: NotifyParams): Promise<{ web: PushResult[]; app: PhoneResult[] }> {
   const cfg = getSettings().notify;
-  const tasks: Promise<unknown>[] = [];
-  if (cfg.webPush) {
-    tasks.push(
-      sendWebPush({
-        title: params.title.slice(0, 80),
-        body: params.body.slice(0, 260),
-        level: params.level ?? "warn",
-        tag: params.dedupeKey,
-        threadId: params.threadId ?? null,
-        url: params.threadId ? `/?thread=${encodeURIComponent(params.threadId)}` : "/",
-      }).catch(() => [])
-    );
-  }
-  tasks.push(Promise.resolve(sendLegacyPush(params, cfg)));
-  return Promise.all(tasks);
+  const web = (to: (deviceId: string | undefined) => boolean): Promise<PushResult[]> => {
+    if (!cfg.webPush) return Promise.resolve([]);
+    const payload = {
+      title: params.title.slice(0, 80),
+      body: params.body.slice(0, 260),
+      level: params.level ?? "warn",
+      tag: params.dedupeKey,
+      threadId: params.threadId ?? null,
+      url: params.threadId ? `/?thread=${encodeURIComponent(params.threadId)}` : "/",
+    };
+    return sendWebPush(payload, undefined, (sub) => to(sub.deviceId)).catch(() => []);
+  };
+  sendLegacyPush(params, cfg);
+  const apps = phones();
+  const withApp = new Set(apps.map((p) => p.deviceId));
+  const app: PhoneResult[] = [];
+  const results = await Promise.all([
+    web((id) => !id || !withApp.has(id)),
+    // One phone, one notice: its browsers only get it when the app did not.
+    ...apps.map(async (phone) => {
+      const result = await sendToPhone(phone, phoneKind(params), params.threadId);
+      app.push(result);
+      return result === "sent" ? [] : web((id) => id === phone.deviceId);
+    }),
+  ]);
+  return { web: results.flat(), app };
 }
 
 function sendLegacyPush(params: NotifyParams, cfg: ReturnType<typeof getSettings>["notify"]): void {

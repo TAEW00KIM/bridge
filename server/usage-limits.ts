@@ -1,7 +1,8 @@
 // Remaining plan usage for Claude (OAuth usage API) and AGY/Gemini (`agy -p /usage`).
 // The Claude OAuth token is read from the macOS keychain per request and never refreshed, logged, or returned.
 
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { runAgyQuiet } from "./agy-quiet.js";
 
 export interface LimitWindow {
   /** Remaining share in percent (0-100). */
@@ -128,6 +129,7 @@ export interface AgyLimitDeps {
   runUsage: () => Promise<string>;
 }
 
+/** Never "login_required": agy also says so when it was only too slow to read its saved sign-in. */
 export async function fetchAgyLimits(deps: AgyLimitDeps, now = new Date()): Promise<ProviderLimits> {
   const fetchedAt = now.toISOString();
   try {
@@ -136,8 +138,7 @@ export async function fetchAgyLimits(deps: AgyLimitDeps, now = new Date()): Prom
     const json = JSON.parse(start >= 0 ? out.slice(start) : out) as Record<string, unknown>;
     if (json.status && json.status !== "SUCCESS") {
       const err = String(json.error || json.status);
-      const login = /log ?in|sign ?in|auth|credential/i.test(err);
-      return { status: login ? "login_required" : "unavailable", fiveHour: null, weekly: null, error: err.slice(0, 160), fetchedAt };
+      return { status: "unavailable", fiveHour: null, weekly: null, error: err.slice(0, 160), fetchedAt };
     }
     return { status: "ok", ...parseAgyUsageJson(json), fetchedAt };
   } catch (err) {
@@ -175,34 +176,10 @@ export function readClaudeKeychainAccessToken(): Promise<string | null> {
 }
 
 /** `agy -p /usage --output-format json` with stdin closed (0 tokens, ~5s). */
-export function runAgyUsageCommand(agyBin: string, timeoutMs = 20_000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(agyBin, ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let errOut = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      reject(new Error("agy /usage 시간 초과"));
-    }, timeoutMs);
-    timer.unref?.();
-    child.stdout.on("data", (c: Buffer) => {
-      out += c.toString("utf8");
-    });
-    child.stderr.on("data", (c: Buffer) => {
-      errOut += c.toString("utf8");
-    });
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on("close", () => {
-      clearTimeout(timer);
-      if (out.includes("{")) resolve(out);
-      else reject(new Error(errOut.trim() || "agy /usage 출력 없음"));
-    });
-  });
+export async function runAgyUsageCommand(agyBin: string, timeoutMs = 20_000): Promise<string> {
+  const { out, err } = await runAgyQuiet(agyBin, ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"], timeoutMs);
+  if (out.includes("{")) return out;
+  throw new Error(err.trim() || "agy /usage 출력 없음");
 }
 
 export interface UsageLimitsCacheOptions {
@@ -215,15 +192,28 @@ export interface UsageLimitsCacheOptions {
   nowMs?: () => number;
 }
 
+type Key = "claude" | "agy";
+
+/** How long the whole report waits for agy once Claude has answered. */
+const AGY_GRACE_MS = 1_000;
+/** agy that does not answer is asked less and less often: 1, 2, 4 ... minutes, at most this. */
+const AGY_MAX_WAIT_MS = 30 * 60_000;
+/** How long its last numbers stay meanwhile. A window that has started anew since is left out. */
+const AGY_STALE_MS = 5 * 3_600_000;
+
 /**
  * Caches each provider separately: successes for okTtlMs (default 2 min), failures for failTtlMs (default 1 min).
  * A transient "unavailable" (429, timeout) keeps serving the last ok value for up to staleOkMs,
  * so clients don't blank the numbers; login_required is passed through as is.
+ * agy costs a process that a busy Mac may not finish in time, so its failures wait longer each time and keep the
+ * last numbers for AGY_STALE_MS.
  */
 export class UsageLimitsCache {
-  private entries = new Map<"claude" | "agy", { value: ProviderLimits; expiresAt: number }>();
-  private lastOk = new Map<"claude" | "agy", { value: ProviderLimits; at: number }>();
-  private inflight = new Map<"claude" | "agy", Promise<ProviderLimits>>();
+  private entries = new Map<Key, { fresh: ProviderLimits; expiresAt: number }>();
+  private lastOk = new Map<Key, { value: ProviderLimits; at: number }>();
+  private inflight = new Map<Key, Promise<void>>();
+  /** Failures of agy in a row. */
+  private agyFailures = 0;
   private okTtl: number;
   private failTtl: number;
   private staleOk: number;
@@ -236,43 +226,73 @@ export class UsageLimitsCache {
     this.now = opts.nowMs ?? (() => Date.now());
   }
 
-  private async getOne(key: "claude" | "agy", force: boolean): Promise<ProviderLimits> {
+  /** What is known now, without asking. */
+  private shown(key: Key): ProviderLimits {
+    const fresh = this.entries.get(key)?.fresh;
+    const prev = this.lastOk.get(key);
+    if ((!fresh || fresh.status === "unavailable") && prev && this.now() - prev.at <= (key === "agy" ? AGY_STALE_MS : this.staleOk)) {
+      if (key === "claude") return prev.value;
+      const still = (w: LimitWindow | null) => (w?.resetsAt && Date.parse(w.resetsAt) <= this.now() ? null : w);
+      const value = { ...prev.value, fiveHour: still(prev.value.fiveHour), weekly: still(prev.value.weekly) };
+      if (value.fiveHour || value.weekly) return value;
+    }
+    return fresh ?? { status: "unavailable", fiveHour: null, weekly: null, fetchedAt: new Date(this.now()).toISOString() };
+  }
+
+  /** `force`: the user asks. */
+  async one(key: Key, force = false): Promise<ProviderLimits> {
     const hit = this.entries.get(key);
-    if (!force && hit && hit.expiresAt > this.now()) return hit.value;
-    const running = this.inflight.get(key);
-    if (running) return running;
-    const p = (key === "claude" ? this.opts.claude() : this.opts.agy())
-      .then((fresh) => {
-        const now = this.now();
-        let value = fresh;
-        if (fresh.status === "ok") {
-          this.lastOk.set(key, { value: fresh, at: now });
-        } else if (fresh.status === "unavailable") {
-          const prev = this.lastOk.get(key);
-          if (prev && now - prev.at <= this.staleOk) value = prev.value;
-        }
-        // A failure is retried after failTtl even when the last good value is served meanwhile.
-        this.entries.set(key, { value, expiresAt: now + (fresh.status === "ok" ? this.okTtl : this.failTtl) });
-        return value;
-      })
-      .finally(() => {
-        this.inflight.delete(key);
-      });
-    this.inflight.set(key, p);
-    return p;
+    if (force || !hit || hit.expiresAt <= this.now()) {
+      let job = this.inflight.get(key);
+      if (!job) {
+        job = (key === "claude" ? this.opts.claude() : this.opts.agy())
+          .then((fresh) => {
+            const now = this.now();
+            if (fresh.status === "ok") this.lastOk.set(key, { value: fresh, at: now });
+            if (key === "agy") this.agyFailures = fresh.status === "ok" ? 0 : this.agyFailures + 1;
+            const wait = key === "agy" ? Math.min(this.failTtl * 2 ** (this.agyFailures - 1), AGY_MAX_WAIT_MS) : this.failTtl;
+            this.entries.set(key, { fresh, expiresAt: now + (fresh.status === "ok" ? this.okTtl : wait) });
+          })
+          .finally(() => this.inflight.delete(key));
+        this.inflight.set(key, job);
+      }
+      await job;
+    }
+    return this.shown(key);
   }
 
+  /** Both. Claude's numbers do not wait for an agy that hangs: what is known of it goes along, and the rest next time. */
   async get(force = false): Promise<UsageLimitsReport> {
-    const [claude, agy] = await Promise.all([this.getOne("claude", force), this.getOne("agy", force)]);
-    return { claude, agy };
+    const asked = this.one("agy", force);
+    asked.catch(() => {});
+    const claude = await this.one("claude", force);
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<ProviderLimits>((resolve) => {
+      timer = setTimeout(() => resolve(this.shown("agy")), AGY_GRACE_MS);
+    });
+    try {
+      return { claude, agy: await Promise.race([asked, late]) };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** Synchronously returns cached limits when both providers have been fetched at least once. */
+  /** Newer than the cache, for Bridge's own use. An agy that does not answer keeps its pause. */
+  async fresh(provider: string): Promise<UsageLimitsReport | null> {
+    if (provider === "claude" || provider === "agy") await this.one(provider, provider === "claude" || this.agyFailures === 0);
+    return this.peek();
+  }
+
+  /** The provider just did some work: agy is asked again the next time somebody looks. */
+  worked(provider: string): void {
+    if (provider !== "agy" || this.agyFailures === 0) return;
+    this.agyFailures = 0;
+    this.entries.delete("agy");
+  }
+
+  /** Synchronously returns what is known, or null before the first answer. */
   peek(): UsageLimitsReport | null {
-    const claude = this.entries.get("claude")?.value;
-    const agy = this.entries.get("agy")?.value;
-    if (!claude && !agy) return null;
-    const empty: ProviderLimits = { status: "unavailable", fiveHour: null, weekly: null, fetchedAt: new Date(this.now()).toISOString() };
-    return { claude: claude ?? empty, agy: agy ?? empty };
+    if (this.entries.size === 0) return null;
+    return { claude: this.shown("claude"), agy: this.shown("agy") };
   }
 }

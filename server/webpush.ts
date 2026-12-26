@@ -11,6 +11,8 @@ export interface PushSubscriptionRecord {
   keys: { p256dh: string; auth: string };
   /** Free-form label from the browser (e.g. "iPhone Safari") */
   label?: string;
+  /** The registered device it came from: its pushes end with its registration. Missing in those of older versions. */
+  deviceId?: string;
   createdAt: string;
 }
 
@@ -135,14 +137,24 @@ export function isValidSubscription(sub: unknown): sub is { endpoint: string; ke
   return fromB64url(s.keys.p256dh).length === 65 && fromB64url(s.keys.auth).length === 16;
 }
 
-export function addSubscription(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, label?: string) {
+export function addSubscription(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, label?: string, deviceId?: string) {
   const list = listSubscriptions().filter((s) => s.endpoint !== sub.endpoint);
-  list.push({ endpoint: sub.endpoint, keys: sub.keys, label: label?.slice(0, 80), createdAt: new Date().toISOString() });
+  list.push({ endpoint: sub.endpoint, keys: sub.keys, label: label?.slice(0, 80), deviceId, createdAt: new Date().toISOString() });
   saveSubscriptions(list);
 }
 
 export function removeSubscription(endpoint: string) {
   saveSubscriptions(listSubscriptions().filter((s) => s.endpoint !== endpoint));
+}
+
+export const ON_THIS_MAC = "this-mac";
+
+/**
+ * Also drops those nobody knows the device of: one of them may be its. A browser that still wants its pushes hands
+ * in its subscription again when Bridge is opened (repairPushSubscription).
+ */
+export function removeSubscriptionsOf(deviceId: string) {
+  saveSubscriptions(listSubscriptions().filter((s) => s.deviceId && s.deviceId !== deviceId));
 }
 
 export interface PushResult {
@@ -151,9 +163,13 @@ export interface PushResult {
   error?: string;
 }
 
-/** Send one JSON payload to every stored subscription. Expired subscriptions (404/410) are dropped. */
-export async function sendWebPush(payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch): Promise<PushResult[]> {
-  const subs = listSubscriptions();
+/** Send one JSON payload to the stored subscriptions, or those `to` picks. Expired ones (404/410) are dropped. */
+export async function sendWebPush(
+  payload: Record<string, unknown>,
+  fetchImpl: typeof fetch = fetch,
+  to: (sub: PushSubscriptionRecord) => boolean = () => true
+): Promise<PushResult[]> {
+  const subs = listSubscriptions().filter(to);
   if (subs.length === 0) return [];
   const body = Buffer.from(JSON.stringify(payload));
   const results = await Promise.all(

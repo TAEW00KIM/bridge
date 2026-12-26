@@ -260,6 +260,11 @@ function main() {
   fs.mkdirSync(appDir, { recursive: true });
   fs.copyFileSync(path.join(ROOT, "electron/main.cjs"), path.join(appDir, "main.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/preload.cjs"), path.join(appDir, "preload.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/permissions.cjs"), path.join(appDir, "permissions.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/leftover.cjs"), path.join(appDir, "leftover.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/macs.cjs"), path.join(appDir, "macs.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/mac-preload.cjs"), path.join(appDir, "mac-preload.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/mac-status.html"), path.join(appDir, "mac-status.html"));
   run("cp", ["-R", path.join(ROOT, "dist"), path.join(appDir, "dist")]);
   run("cp", ["-R", path.join(ROOT, "dist-server"), path.join(appDir, "dist-server")]);
   copyRuntimeModules(appDir);
@@ -306,6 +311,8 @@ function main() {
     ["Set :CFBundleShortVersionString", version],
     ["Set :CFBundleVersion", gitHash ? `${version}.${gitHash}` : version],
     ["Set :LSMinimumSystemVersion", "13.0"],
+    // Shown by macOS the first time the microphone is used
+    ["Set :NSMicrophoneUsageDescription", "입력창에 말로 적을 때 마이크를 씁니다. 녹음은 마이크 단추를 누른 동안만 합니다."],
   ];
   for (const [cmd, val] of plistOps) {
     spawnSync("/usr/libexec/PlistBuddy", ["-c", `${cmd} ${val}`, plist], { stdio: "ignore" });

@@ -11,6 +11,8 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { BridgeDB } from "../server/db.js";
 import { buildParentReportPrompt } from "../server/parent-report.js";
+import { BotFiles } from "../server/bots.js";
+import { createBotThread } from "../server/bot-routes.js";
 import type { Provider, TurnRole } from "../server/types.js";
 
 const dbPath = process.env.BRIDGE_DB_PATH;
@@ -442,12 +444,71 @@ const docsThread = db.createThread({
 });
 turn({ thread: docsThread.id, role: "user", prompt: "Write a short quickstart in English and Korean.", minutesAgo: 1440 });
 
+// ---------------------------------------------------------------- a bot with notes, a schedule and one conversation
+const files = new BotFiles(path.dirname(dbPath));
+const bot = db.createBot({
+  name: "Release keeper",
+  mark: "",
+  project_id: core.id,
+  provider: "claude",
+  model: "opus",
+  effort: "medium",
+  claude_perm_mode: "auto",
+});
+files.write(
+  bot.id,
+  "role",
+  "Look after this project's releases.\n- Know what goes into the next release from the commits and open work.\n- Write the changelog short, with only what users will notice.\n- Tag and publish only when I ask.",
+  "user"
+);
+files.write(bot.id, "memory", "- Releases go out on Tuesdays\n- The changelog has three parts: Added, Changed, Fixed\n- The queue tests must pass before a tag", "bot");
+files.write(bot.id, "user", "- Prefers short answers with the open question first", "bot");
+db.createSchedule({
+  name: "Morning check",
+  project_id: core.id,
+  bot_id: bot.id,
+  prompt: "Read yesterday's commits and the open work, then list up to three things to look at today.",
+  daily_time: "09:00",
+  days: "1,2,3,4,5",
+  conditions: "commits",
+  enabled: true,
+});
+const botThread = createBotThread(db, bot);
+db.updateBot(bot.id, { home_thread_id: botThread.id });
+db.updateThread(botThread.id, { title: "What is left for v0.3?" });
+turn({ thread: botThread.id, role: "user", prompt: "What is left before we can tag v0.3?", minutesAgo: 4 });
+turn({
+  thread: botThread.id,
+  role: "primary",
+  provider: "claude",
+  model: "opus",
+  prompt: "",
+  response: [
+    "One thing needs you: the version in `package.json` still says `0.2.0`. Shall I bump it?",
+    "",
+    "Everything else is ready:",
+    "",
+    "- The queue fix is in, and all 14 queue tests pass.",
+    "- `CHANGELOG.md` has a `0.3.0` section with Added, Changed and Fixed.",
+    "",
+    "Tomorrow is Tuesday, so the release can go out on the usual day. I noted that the queue tests have to pass before a tag.",
+  ].join("\n"),
+  tools: [
+    { name: "Bash", summary: "git log --oneline v0.2.0..HEAD" },
+    { name: "Read", summary: "CHANGELOG.md" },
+    { name: "bridge_bot_memory", summary: "The queue tests must pass before a tag" },
+  ],
+  usage: { input_tokens: 9800, output_tokens: 172, duration_ms: 5200, context_used: 9800, context_size: 200000 },
+  minutesAgo: 3,
+});
+
 // Close the audit session the way bridge_close_session does (archive), so the lead's "Closed" line is accurate.
 // Runs before the timestamps below because updateThread bumps updated_at.
 db.updateThread(audit.id, { archived: 1 });
 
 // Thread recency drives sidebar order inside a project.
 touchThread(lead.id, 5);
+touchThread(botThread.id, 3);
 touchThread(audit.id, 18);
 touchThread(changelog.id, 6);
 touchThread(pair.id, 93);
@@ -459,5 +520,5 @@ raw.close();
 db.close();
 
 console.log(
-  JSON.stringify({ lead: lead.id, audit: audit.id, changelog: changelog.id, pair: pair.id, mobile: mobileThread.id })
+  JSON.stringify({ lead: lead.id, audit: audit.id, changelog: changelog.id, pair: pair.id, mobile: mobileThread.id, bot: botThread.id })
 );

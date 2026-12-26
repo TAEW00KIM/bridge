@@ -1,9 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { getSettings } from "./settings.js";
+import { ConnectorStore } from "./connectors/store.js";
+import { TelegramLinks } from "./connectors/telegram/links.js";
+import { RemoteDevices } from "./devices.js";
+import { ResumeStore } from "./resume.js";
+import { SessionCrons } from "./session-crons.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type {
+  BotRecord,
   ClaudePermMode,
   EffortLevel,
   HandoffRecord,
@@ -13,6 +19,7 @@ import type {
   Provider,
   QueuedMessageRow,
   ScheduleRecord,
+  ScheduleRun,
   SessionLinkRecord,
   SurfaceBlockRecord,
   ThreadMode,
@@ -53,6 +60,11 @@ export function inferProjectGroup(name: string, cwd: string): ProjectGroup {
 
 export class BridgeDB {
   private db: DatabaseSync;
+  readonly connectors: ConnectorStore;
+  readonly telegramLinks: TelegramLinks;
+  readonly devices: RemoteDevices;
+  readonly resume: ResumeStore;
+  readonly crons: SessionCrons;
 
   constructor(dbPath = process.env.BRIDGE_DB_PATH || DEFAULT_DB_PATH) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -64,10 +76,28 @@ export class BridgeDB {
     this.db.exec("PRAGMA wal_autocheckpoint = 400;");
     this.db.exec("PRAGMA journal_size_limit = 8388608;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    // Tokens are kept here: what is deleted is overwritten, not only marked as free.
+    this.db.exec("PRAGMA secure_delete = ON;");
+    const existed = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'").get());
     this.migrate();
+    this.connectors = new ConnectorStore(this.db);
+    this.telegramLinks = new TelegramLinks(this.db);
+    this.devices = new RemoteDevices(this.db, existed);
+    this.resume = new ResumeStore(this.db);
+    this.crons = new SessionCrons(this.db);
+    // Holds conversations and connector tokens. SQLite gives its side files the same mode.
+    for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // in-memory database, or no side file yet
+      }
+    }
   }
 
   close(): void {
+    this.resume.stop();
+    this.crons.stop();
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch {
@@ -175,6 +205,13 @@ export class BridgeDB {
       );
       CREATE INDEX IF NOT EXISTS idx_queued_messages_thread ON queued_messages(thread_id, seq ASC);
 
+      -- Names of files the user sent (kept in uploads/ under random ones), as long as the files are kept.
+      CREATE TABLE IF NOT EXISTS uploads (
+        filename TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       -- Bridge MCP actions a session took toward other sessions (spawn/send/close), for its own transcript.
       CREATE TABLE IF NOT EXISTS session_links (
         id TEXT PRIMARY KEY,
@@ -206,6 +243,38 @@ export class BridgeDB {
         UNIQUE(thread_id, surface_id)
       );
       CREATE INDEX IF NOT EXISTS idx_turn_surfaces_thread ON turn_surfaces(thread_id, created_at ASC);
+
+      -- What a schedule's watch found last time (watch.ts). Apart from the schedule, whose row goes out to the windows.
+      CREATE TABLE IF NOT EXISTS schedule_seen (
+        schedule_id TEXT PRIMARY KEY,
+        seen TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS schedule_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        thread_id TEXT,
+        result TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_schedule_runs_bot ON schedule_runs(bot_id, created_at DESC);
+
+      -- Ties conversations (threads.bot_id) and schedules (schedules.bot_id) to one bot. See server/bots.ts.
+      CREATE TABLE IF NOT EXISTS bots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mark TEXT NOT NULL DEFAULT '',
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT NOT NULL,
+        claude_perm_mode TEXT NOT NULL,
+        home_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     const addedGroupCol = this.ensureColumn("projects", "group_name", "TEXT NOT NULL DEFAULT '개발'");
@@ -228,6 +297,15 @@ export class BridgeDB {
     this.ensureColumn("session_links", "queue_id", "TEXT");
     this.ensureColumn("session_links", "delivered_at", "TEXT");
     this.ensureColumn("schedules", "enabled_at", "TEXT");
+    this.ensureColumn("threads", "bot_id", "TEXT");
+    // Company work went through it (see markWork). Never cleared: what was read stays read.
+    this.ensureColumn("threads", "work", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("bots", "work", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("schedules", "bot_id", "TEXT");
+    for (const col of ["days", "window_start", "window_end", "conditions", "place", "seen_commit", "run_started_at", "last_result", "last_note", "watch", "watch_url"]) {
+      this.ensureColumn("schedules", col, "TEXT");
+    }
+    this.ensureColumn("schedules", "watch_always", "INTEGER NOT NULL DEFAULT 0");
 
     if (addedGroupCol) {
       const existingProjects = this.db.prepare("SELECT id, name, cwd FROM projects").all() as Array<{
@@ -409,6 +487,7 @@ export class BridgeDB {
     parent_thread_id?: string | null;
     worktree_path?: string | null;
     worktree_branch?: string | null;
+    bot_id?: string | null;
   }): ThreadRecord {
     const now = new Date().toISOString();
     const defaults = getSettings().models;
@@ -439,6 +518,7 @@ export class BridgeDB {
       parent_thread_id: input.parent_thread_id ?? null,
       worktree_path: input.worktree_path ?? null,
       worktree_branch: input.worktree_branch ?? null,
+      bot_id: input.bot_id ?? null,
       created_at: now,
       updated_at: now,
     };
@@ -447,8 +527,8 @@ export class BridgeDB {
         `INSERT INTO threads (
           id, project_id, title, mode, primary_provider, primary_model, primary_effort, primary_sid,
           verifier_provider, verifier_model, verifier_effort, verifier_sid, auto_verify, allow_tests,
-          verify_recipient, claude_perm_mode, pinned, archived, parent_thread_id, worktree_path, worktree_branch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          verify_recipient, claude_perm_mode, pinned, archived, parent_thread_id, worktree_path, worktree_branch, bot_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -472,9 +552,11 @@ export class BridgeDB {
         rec.parent_thread_id ?? null,
         rec.worktree_path,
         rec.worktree_branch,
+        rec.bot_id ?? null,
         rec.created_at,
         rec.updated_at
       );
+    if (this.isWorkProject(rec.project_id)) this.markWork(rec.id);
     return rec;
   }
 
@@ -484,6 +566,33 @@ export class BridgeDB {
       .prepare("UPDATE threads SET worktree_path = NULL, worktree_branch = NULL, updated_at = ? WHERE id = ?")
       .run(new Date().toISOString(), id);
     return this.getThread(id);
+  }
+
+  isWorkProject(projectId: string): boolean {
+    return this.getProject(projectId)?.group_name === "회사";
+  }
+
+  /**
+   * Company work passed through this session: it, and every session above it, which read or will read its report.
+   * Kept in the row, so deleting or moving the lower session later does not make the upper one look clean.
+   */
+  markWork(threadId: string): void {
+    const seen = new Set<string>();
+    for (let id: string | null | undefined = threadId; id && !seen.has(id); id = this.getThread(id)?.parent_thread_id) {
+      seen.add(id);
+      this.db.prepare("UPDATE threads SET work = 1 WHERE id = ? AND work = 0").run(id);
+    }
+  }
+
+  isWorkThread(threadId: string): boolean {
+    const row = this.db.prepare("SELECT work, project_id FROM threads WHERE id = ?").get(threadId) as { work: number; project_id: string } | undefined;
+    return Boolean(row && (row.work || this.isWorkProject(row.project_id)));
+  }
+
+  /** Looks after a company project now, or did: its memory and skills come from there. */
+  isWorkBot(botId: string): boolean {
+    const row = this.db.prepare("SELECT work, project_id FROM bots WHERE id = ?").get(botId) as { work: number; project_id: string } | undefined;
+    return Boolean(row && (row.work || this.isWorkProject(row.project_id)));
   }
 
   updateThread(
@@ -550,6 +659,7 @@ export class BridgeDB {
         next.updated_at,
         id
       );
+    if (next.parent_thread_id && next.parent_thread_id !== current.parent_thread_id && this.isWorkThread(id)) this.markWork(id);
     return next;
   }
 
@@ -683,6 +793,39 @@ export class BridgeDB {
     return { turns: recentDesc, totalTurns, hasMore: true };
   }
 
+  /** Under which name the user sent a file that is stored under a random one. */
+  nameUpload(filename: string, name: string) {
+    this.db.prepare("INSERT INTO uploads (filename, name, created_at) VALUES (?, ?, ?)").run(filename, name, new Date().toISOString());
+  }
+
+  uploadName(filename: string): string | null {
+    return (this.db.prepare("SELECT name FROM uploads WHERE filename = ?").get(filename) as { name: string } | undefined)?.name ?? null;
+  }
+
+  forgetUploadsBefore(iso: string) {
+    this.db.prepare("DELETE FROM uploads WHERE created_at < ?").run(iso);
+  }
+
+  /** The beginning of what was last asked of this session and by whom, leaving out what comes by itself in the user's place. */
+  lastPrompt(threadId: string, length: number): { text: string; source: "user" | NonNullable<TurnRecord["source_kind"]>; threadId: string | null } | null {
+    const row = this.db
+      .prepare("SELECT SUBSTR(prompt, 1, ?) AS text, COALESCE(source_kind, 'user') AS source, source_thread_id AS threadId FROM turns WHERE thread_id = ? AND role = 'user' AND COALESCE(source_kind, '') NOT IN ('child_report', 'resume', 'schedule') ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(length, threadId) as unknown as ReturnType<BridgeDB["lastPrompt"]> | undefined;
+    return row ? { ...row } : null;
+  }
+
+  /** The turns right before one, oldest first. `turns` is empty when that turn is gone or belongs to another session. */
+  listTurnsBefore(threadId: string, turnId: string, limit: number): { turns: TurnRecord[]; hasMore: boolean } {
+    const rows = this.db
+      .prepare(
+        `SELECT t.* FROM turns t, (SELECT created_at AS at, rowid AS seq FROM turns WHERE id = ? AND thread_id = ?) b
+         WHERE t.thread_id = ? AND (t.created_at < b.at OR (t.created_at = b.at AND t.rowid < b.seq))
+         ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`
+      )
+      .all(turnId, threadId, threadId, limit + 1) as unknown as TurnRecord[];
+    return { turns: rows.slice(0, limit).reverse(), hasMore: rows.length > limit };
+  }
+
   getTurn(id: string): TurnRecord | undefined {
     return this.db
       .prepare("SELECT * FROM turns WHERE id = ?")
@@ -700,7 +843,7 @@ export class BridgeDB {
     status?: TurnStatus;
     round?: number;
     source_thread_id?: string | null;
-    source_kind?: "session" | "child_report" | null;
+    source_kind?: TurnRecord["source_kind"];
     delivered_via?: "inbox" | null;
   }): TurnRecord {
     const rec: TurnRecord = {
@@ -832,6 +975,35 @@ export class BridgeDB {
           created_at: string;
         }
       | undefined;
+  }
+
+  getFirstUserPrompt(threadId: string): string {
+    const row = this.db
+      .prepare("SELECT SUBSTR(prompt, 1, 400) AS p FROM turns WHERE thread_id = ? AND role = 'user' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+      .get(threadId) as { p: string } | undefined;
+    return row?.p ?? "";
+  }
+
+  /**
+   * Plain text search over what was said in one bot's own conversations. Turns holding more of the words come first,
+   * then newer ones. The message the caller is answering right now is left out. Without `withWork`, so are the
+   * conversations company work went through.
+   */
+  searchBotTurns(botId: string, words: string[], callerThreadId: string, limit: number, withWork = true): Array<{ id: string; thread_id: string; role: string; created_at: string; text: string }> {
+    // instr, not LIKE: % and _ in the words are ordinary characters.
+    const said = "CASE t.role WHEN 'user' THEN t.prompt ELSE t.response END";
+    const score = words.map(() => `(instr(lower(${said}), ?) > 0)`).join(" + ");
+    return this.db
+      .prepare(
+        `SELECT id, thread_id, role, created_at, text FROM (
+           SELECT t.id, t.thread_id, t.role, t.created_at, t.rowid AS seq, ${said} AS text, ${score} AS score
+           FROM turns t JOIN threads th ON th.id = t.thread_id
+           WHERE th.bot_id = ? AND t.role IN ('user', 'primary')
+             AND (? OR (th.work = 0 AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = th.project_id AND p.group_name = '회사')))
+             AND NOT (t.thread_id = ? AND t.rowid >= COALESCE((SELECT MAX(rowid) FROM turns WHERE thread_id = ? AND role = 'user'), 0))
+         ) WHERE score > 0 ORDER BY score DESC, created_at DESC, seq DESC LIMIT ?`
+      )
+      .all(...words.map((w) => w.replace(/[A-Z]+/g, (x) => x.toLowerCase())), botId, withWork ? 1 : 0, callerThreadId, callerThreadId, limit) as never;
   }
 
   listRecentPrimaryUsageJson(threadId: string, limit = 8): string[] {
@@ -973,9 +1145,18 @@ export class BridgeDB {
     name: string;
     project_id: string;
     thread_id?: string | null;
+    bot_id?: string | null;
     prompt: string;
     interval_minutes?: number;
     daily_time?: string | null;
+    days?: string | null;
+    window_start?: string | null;
+    window_end?: string | null;
+    conditions?: string | null;
+    place?: ScheduleRecord["place"];
+    watch?: ScheduleRecord["watch"];
+    watch_url?: string | null;
+    watch_always?: number;
     enabled?: boolean;
   }): ScheduleRecord {
     const createdAt = new Date().toISOString();
@@ -984,9 +1165,22 @@ export class BridgeDB {
       name: input.name.trim() || input.prompt.slice(0, 32),
       project_id: input.project_id,
       thread_id: input.thread_id ?? null,
+      bot_id: input.bot_id ?? null,
       prompt: input.prompt.trim(),
       interval_minutes: Math.max(5, Math.min(10080, Math.round(input.interval_minutes ?? 60))),
       daily_time: input.daily_time?.trim() || null,
+      days: input.days ?? null,
+      window_start: input.window_start ?? null,
+      window_end: input.window_end ?? null,
+      conditions: input.conditions ?? null,
+      place: input.place ?? null,
+      watch: input.watch ?? null,
+      watch_url: input.watch_url ?? null,
+      watch_always: input.watch_always ? 1 : 0,
+      seen_commit: null,
+      run_started_at: null,
+      last_result: null,
+      last_note: null,
       enabled: input.enabled === false ? 0 : 1,
       last_run_at: null,
       enabled_at: createdAt,
@@ -994,17 +1188,26 @@ export class BridgeDB {
     };
     this.db
       .prepare(
-        `INSERT INTO schedules (id, name, project_id, thread_id, prompt, interval_minutes, daily_time, enabled, last_run_at, enabled_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO schedules (id, name, project_id, thread_id, bot_id, prompt, interval_minutes, daily_time, days, window_start, window_end, conditions, place, watch, watch_url, watch_always, enabled, last_run_at, enabled_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
         rec.name,
         rec.project_id,
         rec.thread_id,
+        rec.bot_id ?? null,
         rec.prompt,
         rec.interval_minutes,
         rec.daily_time,
+        rec.days,
+        rec.window_start,
+        rec.window_end,
+        rec.conditions,
+        rec.place,
+        rec.watch,
+        rec.watch_url,
+        rec.watch_always,
         rec.enabled,
         rec.last_run_at,
         rec.enabled_at,
@@ -1015,7 +1218,7 @@ export class BridgeDB {
 
   updateSchedule(
     id: string,
-    patch: Partial<Pick<ScheduleRecord, "name" | "prompt" | "interval_minutes" | "daily_time" | "enabled" | "last_run_at" | "thread_id">>
+    patch: Partial<Omit<ScheduleRecord, "id" | "bot_id" | "enabled_at" | "created_at">>
   ): ScheduleRecord | undefined {
     const cur = this.getSchedule(id);
     if (!cur) return undefined;
@@ -1023,28 +1226,122 @@ export class BridgeDB {
     const next: ScheduleRecord = { ...cur, ...defined };
     // Re-arm only on a real off-to-on switch or a new time, so a resent enabled=true keeps today's catch-up.
     const switchedOn = !cur.enabled && Boolean(next.enabled);
-    const retimed = (next.daily_time ?? null) !== (cur.daily_time ?? null);
+    const retimed = (["daily_time", "days", "window_start", "window_end"] as const).some((k) => (next[k] ?? null) !== (cur[k] ?? null));
     if (switchedOn || retimed) next.enabled_at = new Date().toISOString();
     this.db
       .prepare(
-        `UPDATE schedules SET name = ?, prompt = ?, interval_minutes = ?, daily_time = ?, enabled = ?, last_run_at = ?, thread_id = ?, enabled_at = ? WHERE id = ?`
+        `UPDATE schedules SET name = ?, prompt = ?, interval_minutes = ?, daily_time = ?, days = ?, window_start = ?, window_end = ?, conditions = ?, place = ?, watch = ?, watch_url = ?, watch_always = ?,
+         seen_commit = ?, run_started_at = ?, last_result = ?, last_note = ?, enabled = ?, last_run_at = ?, thread_id = ?, enabled_at = ?, project_id = ? WHERE id = ?`
       )
       .run(
         next.name,
         next.prompt,
         next.interval_minutes,
         next.daily_time,
+        next.days ?? null,
+        next.window_start ?? null,
+        next.window_end ?? null,
+        next.conditions ?? null,
+        next.place ?? null,
+        next.watch ?? null,
+        next.watch_url ?? null,
+        next.watch_always ? 1 : 0,
+        next.seen_commit ?? null,
+        next.run_started_at ?? null,
+        next.last_result ?? null,
+        next.last_note ?? null,
         next.enabled,
         next.last_run_at,
         next.thread_id,
         next.enabled_at ?? null,
+        next.project_id,
         id
       );
     return next;
   }
 
   deleteSchedule(id: string) {
+    this.db.prepare("DELETE FROM schedule_seen WHERE schedule_id = ?").run(id);
+    this.db.prepare("DELETE FROM schedule_runs WHERE schedule_id = ?").run(id);
     this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
+  }
+
+  scheduleSeen(id: string): string | null {
+    return (this.db.prepare("SELECT seen FROM schedule_seen WHERE schedule_id = ?").get(id) as { seen: string } | undefined)?.seen ?? null;
+  }
+
+  setScheduleSeen(id: string, seen: string) {
+    if (this.getSchedule(id)) this.db.prepare("INSERT INTO schedule_seen (schedule_id, seen) VALUES (?, ?) ON CONFLICT(schedule_id) DO UPDATE SET seen = excluded.seen").run(id, seen);
+  }
+
+  addScheduleRun(s: ScheduleRecord, run: Pick<ScheduleRun, "result" | "text" | "thread_id">) {
+    if (!s.bot_id) return;
+    this.db
+      .prepare("INSERT INTO schedule_runs (id, schedule_id, bot_id, name, thread_id, result, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(crypto.randomUUID(), s.id, s.bot_id, s.name, run.thread_id, run.result, run.text, new Date().toISOString());
+    this.db
+      .prepare("DELETE FROM schedule_runs WHERE schedule_id = ?1 AND id NOT IN (SELECT id FROM schedule_runs WHERE schedule_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 20)")
+      .run(s.id);
+  }
+
+  /** Newest first. */
+  listScheduleRuns(botId: string, limit: number): ScheduleRun[] {
+    return this.db.prepare("SELECT * FROM schedule_runs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(botId, limit) as unknown as ScheduleRun[];
+  }
+
+  listBots(): BotRecord[] {
+    return this.db.prepare("SELECT * FROM bots ORDER BY created_at ASC, rowid ASC").all() as unknown as BotRecord[];
+  }
+
+  getBot(id: string): BotRecord | undefined {
+    return this.db.prepare("SELECT * FROM bots WHERE id = ?").get(id) as unknown as BotRecord | undefined;
+  }
+
+  createBot(input: Omit<BotRecord, "id" | "home_thread_id" | "created_at" | "updated_at">): BotRecord {
+    const now = new Date().toISOString();
+    const rec: BotRecord = { ...input, id: crypto.randomUUID(), home_thread_id: null, created_at: now, updated_at: now };
+    this.db
+      .prepare(
+        "INSERT INTO bots (id, name, mark, project_id, provider, model, effort, claude_perm_mode, home_thread_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(rec.id, rec.name, rec.mark, rec.project_id, rec.provider, rec.model, rec.effort, rec.claude_perm_mode, null, now, now);
+    if (this.isWorkProject(rec.project_id)) this.db.prepare("UPDATE bots SET work = 1 WHERE id = ?").run(rec.id);
+    return rec;
+  }
+
+  updateBot(id: string, patch: Partial<Omit<BotRecord, "id" | "created_at" | "updated_at">>): BotRecord | undefined {
+    const cur = this.getBot(id);
+    if (!cur) return undefined;
+    const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    const next: BotRecord = { ...cur, ...defined, updated_at: new Date().toISOString() };
+    this.db
+      .prepare(
+        "UPDATE bots SET name = ?, mark = ?, project_id = ?, provider = ?, model = ?, effort = ?, claude_perm_mode = ?, home_thread_id = ?, updated_at = ? WHERE id = ?"
+      )
+      .run(next.name, next.mark, next.project_id, next.provider, next.model, next.effort, next.claude_perm_mode, next.home_thread_id, next.updated_at, id);
+    if (this.isWorkProject(cur.project_id) || this.isWorkProject(next.project_id)) this.db.prepare("UPDATE bots SET work = 1 WHERE id = ?").run(id);
+    return next;
+  }
+
+  /** Removes the bot and its schedules. Its conversations stay as ordinary archived sessions. */
+  deleteBot(id: string): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM schedule_seen WHERE schedule_id IN (SELECT id FROM schedules WHERE bot_id = ?)").run(id);
+      this.db.prepare("DELETE FROM schedule_runs WHERE bot_id = ?").run(id);
+      this.db.prepare("DELETE FROM schedules WHERE bot_id = ?").run(id);
+      this.db.prepare("UPDATE threads SET bot_id = NULL, archived = 1 WHERE bot_id = ?").run(id);
+      this.db.prepare("DELETE FROM bots WHERE id = ?").run(id);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /** Empties the write-ahead log, which keeps old pages: call after a secret was replaced or removed. */
+  scrub(): void {
+    this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all();
   }
 
   getSetting(key: string): string | null {

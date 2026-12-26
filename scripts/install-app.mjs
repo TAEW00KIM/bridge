@@ -18,6 +18,8 @@ const relaunch = args.has("--relaunch");
 const noLaunch = args.has("--no-launch");
 const forceRestart = args.has("--force");
 const waitMode = args.has("--wait");
+/** Running sessions stop between two tools and go on in the new app (server/resume.ts), instead of being waited for. */
+const pauseMode = args.has("--pause");
 const bgMode = args.has("--bg") || args.has("--background");
 const PORT = Number(process.env.PORT || 4173);
 
@@ -55,7 +57,7 @@ function checkActiveBridgeRuns() {
     const compacting = Array.isArray(parsed.compactingThreadIds) ? parsed.compactingThreadIds.length : 0;
     const activeBackgroundTasks = Number(parsed.activeBackgroundTasks || 0) + compacting;
     const activeThreadIds = Array.isArray(parsed.activeThreadIds) ? parsed.activeThreadIds : [];
-    return { status: "ok", activeRuns, activeBackgroundTasks, activeThreadIds };
+    return { status: "ok", activeRuns, activeBackgroundTasks, activeThreadIds, pid: Number(parsed.pid), canPause: parsed.canPause === true, pausing: parsed.pausing === true };
   } catch {
     return { status: "unknown", activeRuns: 0, activeBackgroundTasks: 0, activeThreadIds: [] };
   }
@@ -78,6 +80,27 @@ function assertNoActiveRuns(stage) {
   }
 }
 
+let toldNoPause = false;
+let pauseAskedAt = 0;
+/** The server gives up after 15 minutes when something long is running, and is asked again. */
+function askToPause(info) {
+  // A server of an earlier version would end on this signal.
+  if (!info.canPause && !toldNoPause) {
+    toldNoPause = true;
+    console.log("[install-app] 켜져 있는 앱이 멈췄다가 이어 하기를 하지 않습니다(이전 버전이거나 설정에서 끔). 작업이 끝나기를 기다립니다.");
+  }
+  if (!info.canPause || info.pausing || info.activeRuns === 0 || Date.now() - pauseAskedAt < 20 * 60_000) return;
+  const row = capture("ps", ["-p", String(info.pid), "-o", "uid=,command="]).trim();
+  if (row.split(/\s+/)[0] !== String(process.getuid()) || !row.includes("dist-server/index.mjs")) return;
+  pauseAskedAt = Date.now();
+  try {
+    process.kill(info.pid, "SIGUSR2");
+  } catch {
+    return; // it just ended
+  }
+  console.log("[install-app] 도는 세션에 하던 명령까지만 마치고 멈추라고 알렸습니다. 새 앱에서 이어 갑니다.");
+}
+
 async function waitUntilBridgeIdle() {
   if (forceRestart) return;
   const deadline = Date.now() + WAIT_TIMEOUT_MIN * 60_000;
@@ -90,6 +113,7 @@ async function waitUntilBridgeIdle() {
       }
       return;
     }
+    if (pauseMode) askToPause(info);
     const sig =
       info.status === "unknown"
         ? "unknown"
@@ -367,6 +391,11 @@ async function main() {
   fs.mkdirSync(appDir, { recursive: true });
   fs.copyFileSync(path.join(ROOT, "electron/main.cjs"), path.join(appDir, "main.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/preload.cjs"), path.join(appDir, "preload.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/permissions.cjs"), path.join(appDir, "permissions.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/leftover.cjs"), path.join(appDir, "leftover.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/macs.cjs"), path.join(appDir, "macs.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/mac-preload.cjs"), path.join(appDir, "mac-preload.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/mac-status.html"), path.join(appDir, "mac-status.html"));
   fs.writeFileSync(
     path.join(appDir, "package.json"),
     JSON.stringify(
@@ -405,6 +434,8 @@ async function main() {
     ["Set :CFBundleIconFile", "Bridge.icns"],
     ["Set :CFBundleShortVersionString", version],
     ["Set :CFBundleVersion", gitHash ? `${version}.${gitHash}` : version],
+    // Shown by macOS the first time the microphone is used
+    ["Set :NSMicrophoneUsageDescription", "입력창에 말로 적을 때 마이크를 씁니다. 녹음은 마이크 단추를 누른 동안만 합니다."],
   ];
   for (const [cmd, val] of plistSets) {
     spawnSync("/usr/libexec/PlistBuddy", ["-c", `${cmd} ${val}`, plist], { stdio: "ignore" });

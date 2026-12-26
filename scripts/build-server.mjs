@@ -10,10 +10,18 @@ const liveDir = path.join(root, "dist-server");
 // install-app.mjs builds into a staging folder so the running server keeps using its own files
 const outDir = process.env.BRIDGE_DIST_SERVER_DIR ? path.resolve(root, process.env.BRIDGE_DIST_SERVER_DIR) : liveDir;
 
+let commit = "";
+try {
+  commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+} catch {
+  // not a git checkout
+}
+
 await Promise.all([
   build({
     entryPoints: [path.join(root, "server/index.ts")],
     outfile: path.join(outDir, "index.mjs"),
+    define: { "process.env.BRIDGE_BUILD_COMMIT": JSON.stringify(commit) },
     bundle: true,
     platform: "node",
     format: "esm",

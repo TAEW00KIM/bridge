@@ -15,11 +15,20 @@ export function describeSpawnError(err: Error, cwd?: string | null): string {
 }
 
 const trackedPids = new Set<number>();
+/** The session each agent process works for. null: one process for many sessions, or a helper run. */
+const agentPids = new Map<number, string | null>();
 
-export function trackChildProcess(child: ChildProcess) {
-  if (child.pid) trackedPids.add(child.pid);
+export const runningAgents = (): Map<number, string | null> => agentPids;
+
+export function trackChildProcess(child: ChildProcess, threadId: string | null = null) {
+  if (child.pid) {
+    trackedPids.add(child.pid);
+    agentPids.set(child.pid, threadId);
+  }
   child.once("exit", () => {
-    if (child.pid) trackedPids.delete(child.pid);
+    if (!child.pid) return;
+    trackedPids.delete(child.pid);
+    agentPids.delete(child.pid);
   });
 }
 
@@ -64,6 +73,43 @@ export function killAllTrackedChildren() {
     }
   }
   trackedPids.clear();
+}
+
+/** How long a run has waited for a person to answer. */
+export class WaitMeter {
+  private done = 0;
+  private open = 0;
+  private since = 0;
+
+  async during<T>(answer: Promise<T>): Promise<T> {
+    if (this.open++ === 0) this.since = Date.now();
+    try {
+      return await answer;
+    } finally {
+      if (--this.open === 0) this.done += Date.now() - this.since;
+    }
+  }
+
+  ms(): number {
+    return this.done + (this.open > 0 ? Date.now() - this.since : 0);
+  }
+}
+
+/** Calls back after `limitMs` of work: time spent waiting for a person is added on top. Returns the way to cancel it. */
+export function workTimeout(limitMs: number, waitedMs: () => number, onTimeout: () => void, minStepMs = 1000): () => void {
+  let counted = waitedMs();
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = (ms: number) => {
+    timer = setTimeout(() => {
+      const more = waitedMs() - counted;
+      if (more <= 0) return onTimeout();
+      counted += more;
+      arm(Math.max(more, minStepMs));
+    }, ms);
+    timer.unref?.();
+  };
+  arm(limitMs);
+  return () => clearTimeout(timer);
 }
 
 export const MAX_STREAM_BUFFER_BYTES = 2 * 1024 * 1024;

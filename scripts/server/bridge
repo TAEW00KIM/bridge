@@ -1,0 +1,383 @@
+#!/bin/sh
+# Bridge as a server that is always on, for a Mac nobody sits at. See docs/remote.md.
+#
+# `sudo sh scripts/server/bridge install ...` copies this file to /Library/BridgeServer, where only root can change it.
+# Run it from there: a copy that an agent could edit must never be run with sudo. For the same reason nothing in here
+# runs a file of the user's as root.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 022
+
+HOME_DIR=/Library/BridgeServer
+DAEMONS=/Library/LaunchDaemons
+LABEL=dev.bridge.server
+SELF=$HOME_DIR/bridge
+
+die() { echo "bridge: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "관리자 권한이 필요합니다. 앞에 sudo를 붙여 주세요. (run with sudo)"; }
+
+usage() {
+  cat <<'TXT'
+관리자 계정에서:
+  sudo sh scripts/server/bridge install <이름> --user <계정> --port <포트> --app <저장소 폴더> --data <자료 폴더> [--owner <Tailscale 로그인>] [--https]
+  sudo /Library/BridgeServer/bridge allow <이름> <번호>     기기 등록 허용
+  sudo /Library/BridgeServer/bridge remove <이름> <기기>    기기 끊기
+  sudo /Library/BridgeServer/bridge uninstall <이름>        서버 지우기(자료는 남김)
+서버를 돌리는 계정에서:
+  /Library/BridgeServer/bridge devices|logs|restart|update <이름>
+아무 계정에서나:
+  /Library/BridgeServer/bridge list                         서버 목록과 상태
+TXT
+}
+
+valid_name() {
+  case "$1" in "" | *[!a-z0-9-]* | -*) return 1 ;; esac
+  [ "${#1}" -le 20 ]
+}
+valid_path() {
+  case "$1" in
+    *[!A-Za-z0-9/._\ -]* | */../* | */..) return 1 ;;
+    /?*) return 0 ;;
+  esac
+  return 1
+}
+
+# One value of a server's settings. Read as text, never run.
+get() { sed -n "s/^$2=//p" "$HOME_DIR/$1/config" | head -n 1; }
+
+load() {
+  valid_name "${1:-}" || die "서버 이름을 적어 주세요. 목록: $SELF list"
+  [ -f "$HOME_DIR/$1/config" ] || die "'$1' 서버가 없습니다."
+  NAME=$1
+  USER_NAME=$(get "$1" user)
+  PORT=$(get "$1" port)
+  APP=$(get "$1" app)
+  DATA=$(get "$1" data)
+  NODE=$(get "$1" node)
+  OWNER=$(get "$1" owner)
+  HTTPS=$(get "$1" https)
+}
+
+as_user() { [ "$(id -un)" = "$USER_NAME" ] || die "$USER_NAME 계정에서 실행해 주세요."; }
+
+server_plist() {
+  cat <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL.$1</string>
+  <key>UserName</key><string>$2</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>$SELF</string><string>run</string><string>$1</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>20</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+XML
+}
+
+cert_plist() {
+  cat <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL-cert</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>$SELF</string><string>cert</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>86400</integer>
+</dict>
+</plist>
+XML
+}
+
+wait_gone() {
+  i=0
+  while launchctl print "system/$1" >/dev/null 2>&1 && [ "$i" -lt 30 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+}
+
+# Stops a job if it is there and starts it from its file.
+start_job() {
+  chown root:wheel "$DAEMONS/$1.plist"
+  chmod 644 "$DAEMONS/$1.plist"
+  launchctl bootout "system/$1" 2>/dev/null || true
+  wait_gone "$1"
+  launchctl bootstrap system "$DAEMONS/$1.plist"
+}
+
+answers() { curl -s --max-time 3 "http://127.0.0.1:$1/api/health" 2>/dev/null | grep -q '"ok":true'; }
+
+install_server() {
+  need_root
+  NAME=${1:-}
+  valid_name "$NAME" || die "이름은 영문 소문자, 숫자, 하이픈으로 20자까지입니다."
+  shift
+  USER_NAME='' PORT='' APP='' DATA='' OWNER='' HTTPS=0 NODE=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --https ]; then
+      HTTPS=1
+      shift
+      continue
+    fi
+    [ $# -ge 2 ] || die "$1 값이 없습니다."
+    case "$1" in
+      --user) USER_NAME=$2 ;;
+      --port) PORT=$2 ;;
+      --app) APP=$2 ;;
+      --data) DATA=$2 ;;
+      --owner) OWNER=$2 ;;
+      --node) NODE=$2 ;;
+      *) die "모르는 옵션입니다: $1" ;;
+    esac
+    shift 2
+  done
+  case "$USER_NAME" in "" | root | *[!A-Za-z0-9._-]*) die "--user에 서버를 돌릴 계정을 적어 주세요." ;; esac
+  id -u "$USER_NAME" >/dev/null 2>&1 || die "'$USER_NAME' 계정이 없습니다."
+  case "$PORT" in "" | *[!0-9]*) die "--port에 숫자를 적어 주세요." ;; esac
+  { [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ]; } || die "포트는 1024에서 65000 사이로 적어 주세요."
+  valid_path "$APP" || die "--app에 저장소 폴더의 전체 경로를 적어 주세요."
+  valid_path "$DATA" || die "--data에 자료 폴더의 전체 경로를 적어 주세요."
+  case "$OWNER" in *[!A-Za-z0-9@._+-]*) die "--owner에 Tailscale 로그인 이름을 적어 주세요." ;; esac
+
+  # Everything in the user's folders is touched as the user.
+  sudo -u "$USER_NAME" test -f "$APP/dist-server/index.mjs" || die "$APP 에 빌드된 서버가 없습니다. $USER_NAME 계정에서 npm ci 와 npm run build 를 먼저 해 주세요."
+  [ -n "$NODE" ] || NODE=$(sudo -u "$USER_NAME" -H /bin/zsh -lc 'command -v node' 2>/dev/null | tail -n 1)
+  valid_path "$NODE" || die "node를 찾지 못했습니다. --node에 전체 경로를 적어 주세요."
+  sudo -u "$USER_NAME" test -x "$NODE" || die "node를 실행할 수 없습니다: $NODE"
+
+  for other in "$HOME_DIR"/*/config; do
+    [ -f "$other" ] || continue
+    o=$(basename "$(dirname "$other")")
+    [ "$o" != "$NAME" ] || continue
+    # Each server also takes the next port, for https.
+    apart=$(($(get "$o" port) - PORT))
+    { [ "$apart" -gt 1 ] || [ "$apart" -lt -1 ]; } || die "포트 $PORT 이(가) '$o' 서버와 겹칩니다. 둘 이상 띄워 주세요."
+    [ "$(get "$o" data)" != "$DATA" ] || die "이 자료 폴더는 '$o' 서버가 쓰고 있습니다."
+    [ "$(get "$o" app)" != "$APP" ] || die "이 저장소 폴더는 '$o' 서버가 쓰고 있습니다. 서버마다 따로 받아 주세요."
+  done
+
+  sudo -u "$USER_NAME" mkdir -p "$DATA"
+  sudo -u "$USER_NAME" chmod 700 "$DATA"
+  # Tells the data folder from the empty place of a volume that is not mounted yet.
+  printf '%s\n' "$NAME" | sudo -u "$USER_NAME" tee "$DATA/.bridge-server" >/dev/null
+
+  mkdir -p "$HOME_DIR/$NAME/notes" "$HOME_DIR/$NAME/tls"
+  chown root:wheel "$HOME_DIR" "$HOME_DIR/$NAME" "$HOME_DIR/$NAME/notes" "$HOME_DIR/$NAME/tls"
+  chmod 755 "$HOME_DIR" "$HOME_DIR/$NAME" "$HOME_DIR/$NAME/notes" "$HOME_DIR/$NAME/tls"
+  if [ "$0" != "$SELF" ]; then
+    cp "$0" "$SELF.new"
+    chown root:wheel "$SELF.new"
+    chmod 755 "$SELF.new"
+    mv "$SELF.new" "$SELF"
+  fi
+  {
+    echo "user=$USER_NAME"
+    echo "port=$PORT"
+    echo "app=$APP"
+    echo "data=$DATA"
+    echo "node=$NODE"
+    echo "owner=$OWNER"
+    echo "https=$HTTPS"
+  } > "$HOME_DIR/$NAME/config"
+  chown root:wheel "$HOME_DIR/$NAME/config"
+  chmod 644 "$HOME_DIR/$NAME/config"
+
+  if [ "$HTTPS" = 1 ]; then
+    cert_plist > "$DAEMONS/$LABEL-cert.plist"
+    start_job "$LABEL-cert"
+  fi
+  server_plist "$NAME" "$USER_NAME" > "$DAEMONS/$LABEL.$NAME.plist"
+  start_job "$LABEL.$NAME"
+
+  echo "'$NAME' 서버를 설치했습니다."
+  i=0
+  while [ "$i" -lt 30 ]; do
+    if answers "$PORT"; then
+      echo "http://127.0.0.1:$PORT 에서 답합니다."
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  echo "아직 답하지 않습니다. $USER_NAME 계정에서 로그를 확인해 주세요: $SELF logs $NAME"
+}
+
+# Started by launchd as the server's user.
+run_server() {
+  load "${1:-}"
+  as_user
+  HOME=$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+  # A volume with a password of its own is opened by hand after a restart. A new, empty database in its place would
+  # know no device.
+  while [ "$(cat "$DATA/.bridge-server" 2>/dev/null)" != "$NAME" ]; do sleep 5; done
+  mkdir -p "$DATA/logs"
+  log=$DATA/logs/server.log
+  if [ -f "$log" ] && [ "$(stat -f %z "$log")" -gt 10000000 ]; then mv -f "$log" "$log.1"; fi
+  # Tokens for the CLIs, readable by this user alone. NAME=value lines.
+  if [ -f "$DATA/server.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        [A-Z]*=*)
+          key=${line%%=*}
+          case "$key" in
+            *[!A-Z0-9_]*) ;;
+            *) export "$key=${line#*=}" ;;
+          esac
+          ;;
+      esac
+    done < "$DATA/server.env"
+  fi
+  # After the file above, which must not change any of these.
+  unset BRIDGE_DB_PATH BRIDGE_HTTPS_PORT BRIDGE_TRUST_LOCAL
+  export HOME USER="$USER_NAME" LOGNAME="$USER_NAME" SHELL=/bin/zsh LANG="${LANG:-ko_KR.UTF-8}"
+  PATH="$(dirname "$NODE"):$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  export PORT BRIDGE_DATA_DIR="$DATA" BRIDGE_SUPERVISED=1 BRIDGE_SERVER_NAME="$NAME" BRIDGE_OWNER_NOTES="$HOME_DIR/$NAME/notes"
+  export BRIDGE_TLS_DIR="$HOME_DIR/$NAME/tls" BRIDGE_TLS_MANAGED=1 BRIDGE_PHONE_HTTPS="$HTTPS"
+  [ -z "$OWNER" ] || export BRIDGE_TAILSCALE_OWNER="$OWNER"
+  cd "$APP"
+  exec "$NODE" dist-server/index.mjs >> "$log" 2>&1
+}
+
+# Leaves a note only root can write (server/owner-notes.ts) and waits for what the server made of it.
+note() {
+  need_root
+  id=$(date +%s)-$$
+  find "${HOME_DIR:?}/${NAME:?}/notes" -type f -mmin +5 -delete
+  printf '%s %s\n' "$1" "$2" > "$HOME_DIR/$NAME/notes/$id"
+  i=0
+  while [ "$i" -lt 8 ]; do
+    sleep 1
+    # A file of the user's: read as the user, and shown without control characters.
+    answer=$(sudo -u "$USER_NAME" head -c 20000 "$DATA/devices.txt" 2>/dev/null | awk -F '\t' -v id="$id" '$1 == "note" && $2 == id { print $3 }' | tr -cd 'A-Za-z0-9 ._-')
+    case "$answer" in
+      "") ;;
+      no-such-number) die "그 번호로 기다리는 기기가 없습니다. 기기 화면의 번호를 다시 확인해 주세요." ;;
+      no-such-device) die "그 이름의 기기가 없습니다." ;;
+      allowed*) echo "허용했습니다: ${answer#allowed }"; return 0 ;;
+      *) echo "끊었습니다: ${answer#removed }"; return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+  die "서버가 답하지 않습니다. 상태 확인: $SELF list"
+}
+
+list_servers() {
+  for c in "$HOME_DIR"/*/config; do
+    if [ ! -f "$c" ]; then
+      echo "설치한 서버가 없습니다."
+      return 0
+    fi
+    load "$(basename "$(dirname "$c")")"
+    if answers "$PORT"; then state='켜짐'; else state='답 없음'; fi
+    echo "$NAME: $state, 계정 $USER_NAME, 포트 $PORT, 자료 $DATA"
+  done
+}
+
+tailscale_bin() {
+  for t in /usr/local/bin/tailscale /opt/homebrew/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
+    if [ -x "$t" ]; then
+      echo "$t"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The name of this Mac in the tailnet.
+tailnet_name() { "$1" status --json | plutil -extract Self.DNSName raw -o - - | sed 's/\.$//'; }
+
+# Only root may ask Tailscale for the certificate; the key goes to the server's user alone.
+renew_certs() {
+  need_root
+  ts=$(tailscale_bin) || die "tailscale 명령이 없습니다."
+  host=$(tailnet_name "$ts")
+  case "$host" in "" | *[!A-Za-z0-9.-]*) die "Tailscale 이름을 읽지 못했습니다." ;; esac
+  for c in "$HOME_DIR"/*/config; do
+    [ -f "$c" ] || continue
+    load "$(basename "$(dirname "$c")")"
+    [ "$HTTPS" = 1 ] || continue
+    d=$HOME_DIR/$NAME/tls
+    (umask 077; "$ts" cert --min-validity 720h --cert-file "$d/$host.crt" --key-file "$d/$host.key" "$host")
+    chmod 644 "$d/$host.crt"
+    chown "$USER_NAME" "$d/$host.key"
+    chmod 400 "$d/$host.key"
+  done
+}
+
+# Removes what install made and nothing else. The data folder stays.
+uninstall_server() {
+  need_root
+  load "${1:-}"
+  launchctl bootout "system/$LABEL.$NAME" 2>/dev/null || true
+  wait_gone "$LABEL.$NAME"
+  rm -f -- "${DAEMONS:?}/${LABEL:?}.${NAME:?}.plist"
+  find "${HOME_DIR:?}/${NAME:?}/notes" -type f -delete
+  find "${HOME_DIR:?}/${NAME:?}/tls" -type f \( -name '*.crt' -o -name '*.key' \) -delete
+  rm -f -- "${HOME_DIR:?}/${NAME:?}/config"
+  rmdir "${HOME_DIR:?}/${NAME:?}/notes" "${HOME_DIR:?}/${NAME:?}/tls" "${HOME_DIR:?}/${NAME:?}" || echo "비어 있지 않아 남긴 폴더: $HOME_DIR/$NAME"
+  if ! grep -qs '^https=1$' "$HOME_DIR"/*/config; then
+    launchctl bootout "system/$LABEL-cert" 2>/dev/null || true
+    rm -f -- "${DAEMONS:?}/${LABEL:?}-cert.plist"
+  fi
+  echo "'$NAME' 서버를 지웠습니다. 대화와 설정은 그대로 있습니다: $DATA"
+}
+
+cmd=${1:-}
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  install) install_server "$@" ;;
+  uninstall) uninstall_server "$@" ;;
+  allow)
+    need_root
+    load "${1:-}"
+    # The device shows it as "123 456".
+    code=${2:-}${3:-}
+    case "$code" in
+      [0-9][0-9][0-9][0-9][0-9][0-9]) note allow "$code" ;;
+      *) die "기기 화면의 번호 여섯 자리를 적어 주세요." ;;
+    esac
+    ;;
+  remove)
+    need_root
+    load "${1:-}"
+    case "${2:-}" in
+      "" | *[!A-Za-z0-9._-]*) die "끊을 기기 이름을 적어 주세요. 이름은 $USER_NAME 계정에서 봅니다: $SELF devices $NAME" ;;
+      *) note remove "$2" ;;
+    esac
+    ;;
+  devices)
+    load "${1:-}"
+    as_user
+    sed '/^note/d' "$DATA/devices.txt"
+    ;;
+  logs)
+    load "${1:-}"
+    as_user
+    exec tail -n 100 -F "$DATA/logs/server.log"
+    ;;
+  restart | update)
+    load "${1:-}"
+    as_user
+    shift
+    cd "$APP"
+    PATH="$(dirname "$NODE"):/opt/homebrew/bin:/usr/local/bin:$PATH"
+    exec "$NODE" scripts/server/update.mjs "$cmd" --port "$PORT" "$@"
+    ;;
+  list) list_servers ;;
+  cert) renew_certs ;;
+  run) run_server "$@" ;;
+  "") usage ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { pictureFailed } from "../api";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import { ArrowLeft, Check, Code2, Copy, Download, ExternalLink, Eye, FileCode2, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import { useI18n } from "../i18n";
-import { parseInlineCodeUrl } from "../utils/inlineLink";
+import { textSizeVars, useAppSettings } from "../settingsStore";
+import { parseInlineCodePath, parseInlineCodeUrl } from "../utils/inlineLink";
+import { loadsByItself } from "../utils/markdownImage";
+import { MARKDOWN_PLUGINS } from "../utils/markdownPlugins";
 import { openFileContextMenu } from "./FileContextMenu";
 
 const InsideDocPreContext = React.createContext<boolean>(false);
@@ -36,11 +39,9 @@ interface DocumentPreviewProps {
   theme?: "light" | "dark";
   onBack: () => void;
   onRefresh: () => void;
-  onOpenFilePath?: (path: string) => void;
+  onOpenFilePath?: (path: string, lineHint?: string) => void;
   onOpenBrowserUrl?: (url: string) => void;
 }
-
-const REMARK_PLUGINS = [remarkGfm];
 
 function extToHljsLang(filePath: string): string | undefined {
   const ext = filePath.split(".").pop()?.toLowerCase();
@@ -96,6 +97,7 @@ export function DocumentPreview({
   onOpenBrowserUrl,
 }: DocumentPreviewProps) {
   const { t } = useI18n();
+  const { device } = useAppSettings();
   const [rawMode, setRawMode] = useState(false);
   const [copiedMode, setCopiedMode] = useState<"path" | "content" | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -401,6 +403,14 @@ export function DocumentPreview({
           <pre {...props}>{children}</pre>
         </InsideDocPreContext.Provider>
       ),
+      img: ({ src, alt }: { src?: string; alt?: string }) =>
+        !src || loadsByItself(src) ? (
+          <img src={src} alt={alt || ""} />
+        ) : (
+          <a href={src} target="_blank" rel="noreferrer">
+            {t(`웹 이미지: ${alt || src}`, `Web image: ${alt || src}`)}
+          </a>
+        ),
       a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
         if (!href) return <a>{children}</a>;
         if (!href.startsWith("#") && !/^(https?:|mailto:|tel:|data:|javascript:|conversation:)/i.test(href)) {
@@ -487,6 +497,21 @@ export function DocumentPreview({
             return (
               <a href={url} className="md-code-link" target="_blank" rel="noreferrer">
                 {url}
+              </a>
+            );
+          }
+          const linked = onOpenFilePath ? parseInlineCodePath(raw) : null;
+          if (linked) {
+            return (
+              <a
+                href={encodeURI(linked.path)}
+                className="md-code-link"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenFilePath?.(linked.path, linked.lineHint);
+                }}
+              >
+                {raw}
               </a>
             );
           }
@@ -667,6 +692,7 @@ export function DocumentPreview({
             <img
               ref={imgRef}
               src={file.rawUrl}
+              onError={(e) => void pictureFailed(e.currentTarget, () => {})}
               alt={fileName}
               className="doc-preview-image"
               draggable={false}
@@ -790,9 +816,9 @@ export function DocumentPreview({
         ) : showRendered && file.kind === "markdown" ? (
           <div
             className="md-body doc-preview-md"
-            style={zoom !== 1 ? { fontSize: `${(13.5 * zoom).toFixed(1)}px` } : undefined}
+            style={zoom !== 1 ? (textSizeVars(device, zoom) as React.CSSProperties) : undefined}
           >
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponents}>
+            <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={mdComponents}>
               {file.content}
             </ReactMarkdown>
           </div>

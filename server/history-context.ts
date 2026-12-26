@@ -256,6 +256,7 @@ interface DecisionRow {
 /**
  * Loads recent non-superseded decision records from ~/Archive/ai-history/history.db (read-only).
  * Uses INDEXED BY idx_records_source so lookups finish in ~10ms even on multi-GB DBs.
+ * All decisions of a day share one ts and are stored most important first, hence rid ASC within the day.
  * Any missing DB, lock, or schema drift returns an empty block so turns are never delayed or broken.
  */
 export function loadHistoryDecisionsBlock(opts: LoadHistoryContextOptions): HistoryContextResult {
@@ -340,7 +341,7 @@ function loadBaseBlock(opts: LoadHistoryContextOptions): HistoryContextResult {
       const stmt = db.prepare(
         "SELECT id, project, ts, text, meta FROM records INDEXED BY idx_records_source " +
           "WHERE source = 'decision' AND org = 'personal' " +
-          "ORDER BY ts DESC, rid DESC LIMIT ?"
+          "ORDER BY ts DESC, rid ASC LIMIT ?"
       );
       rows = stmt.all(maxLines * 5) as unknown as DecisionRow[];
     } else {
@@ -352,7 +353,7 @@ function loadBaseBlock(opts: LoadHistoryContextOptions): HistoryContextResult {
       const stmt = db.prepare(
         "SELECT id, project, ts, text, meta FROM records INDEXED BY idx_records_source " +
           `WHERE source = 'decision' AND org = ? AND project IN (${placeholders}) ` +
-          "ORDER BY ts DESC, rid DESC LIMIT ?"
+          "ORDER BY ts DESC, rid ASC LIMIT ?"
       );
       rows = stmt.all(target.org, ...names, maxLines * 4) as unknown as DecisionRow[];
     }

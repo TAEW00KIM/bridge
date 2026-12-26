@@ -81,6 +81,8 @@ export default function TerminalPane({ projectId, threadId, cwd, theme: appTheme
     fitRef.current = fit;
 
     let cancelled = false;
+    let exited = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let es: EventSource | null = null;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let focusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -148,33 +150,45 @@ export default function TerminalPane({ projectId, threadId, cwd, theme: appTheme
         sessionIdRef.current = session.id;
         setSessionCwd(session.cwd);
         setStatus("connected");
-        es = new EventSource(`/api/terminals/${session.id}/stream`);
-        es.addEventListener("replay", (ev) => {
-          try {
-            const payload = JSON.parse((ev as MessageEvent).data) as { data?: string };
-            term.reset();
-            if (payload.data) term.write(payload.data);
-          } catch {
-            // ignore
-          }
-        });
-        es.addEventListener("output", (ev) => {
-          try {
-            const payload = JSON.parse((ev as MessageEvent).data) as { data?: string };
-            if (payload.data) term.write(payload.data);
-          } catch {
-            // ignore
-          }
-        });
-        es.addEventListener("exit", (ev) => {
-          setStatus("exited");
-          try {
-            const payload = JSON.parse((ev as MessageEvent).data) as { code?: number };
-            term.writeln(`\r\n\x1b[90m[${tr("프로세스 종료됨", "Process exited")}: code ${payload.code ?? 0}]\x1b[0m`);
-          } catch {
-            term.writeln(`\r\n\x1b[90m[${tr("터미널 종료됨", "Terminal exited")}]\x1b[0m`);
-          }
-        });
+        const listen = (tries: number) => {
+          const stream = new EventSource(`/api/terminals/${session.id}/stream`);
+          es = stream;
+          stream.onopen = () => (tries = 0);
+          // The browser gives up after a refused answer. The first event brings back everything on the screen.
+          stream.onerror = () => {
+            if (stream.readyState !== stream.CLOSED || cancelled || exited || tries > 40) return;
+            void api.getSettings().catch(() => {});
+            retryTimer = setTimeout(() => !cancelled && listen(tries + 1), Math.min(1_000 * 2 ** tries, 15_000));
+          };
+          stream.addEventListener("replay", (ev) => {
+            try {
+              const payload = JSON.parse((ev as MessageEvent).data) as { data?: string };
+              term.reset();
+              if (payload.data) term.write(payload.data);
+            } catch {
+              // ignore
+            }
+          });
+          stream.addEventListener("output", (ev) => {
+            try {
+              const payload = JSON.parse((ev as MessageEvent).data) as { data?: string };
+              if (payload.data) term.write(payload.data);
+            } catch {
+              // ignore
+            }
+          });
+          stream.addEventListener("exit", (ev) => {
+            exited = true;
+            setStatus("exited");
+            try {
+              const payload = JSON.parse((ev as MessageEvent).data) as { code?: number };
+              term.writeln(`\r\n\x1b[90m[${tr("프로세스 종료됨", "Process exited")}: code ${payload.code ?? 0}]\x1b[0m`);
+            } catch {
+              term.writeln(`\r\n\x1b[90m[${tr("터미널 종료됨", "Terminal exited")}]\x1b[0m`);
+            }
+          });
+        };
+        listen(0);
         focusTimer = setTimeout(() => {
           syncSize();
           term.focus();
@@ -190,6 +204,7 @@ export default function TerminalPane({ projectId, threadId, cwd, theme: appTheme
       cancelled = true;
       if (resizeTimer) clearTimeout(resizeTimer);
       if (focusTimer) clearTimeout(focusTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       if (inputTimer) clearTimeout(inputTimer);
       ro.disconnect();
       dataDisposable.dispose();

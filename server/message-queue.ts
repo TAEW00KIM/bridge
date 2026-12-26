@@ -3,6 +3,7 @@
 // server sends it when the session's turn ends, one message per turn, in arrival order. The server is the only
 // dispatcher, so the list survives session switches, reloads and devices, and two clients never both send.
 
+import { type ConnectorId, isConnectorId } from "./connectors/types.js";
 import crypto from "node:crypto";
 import type { QueuedMessageRow } from "./types.js";
 
@@ -13,7 +14,7 @@ export interface QueuedMessage {
   target: "primary" | "verifier";
   attachments: string[];
   autoVerify: boolean | null;
-  source: "user" | "session";
+  source: "user" | "session" | ConnectorId;
   sourceThreadId: string | null;
   createdAt: string;
 }
@@ -23,7 +24,7 @@ export interface EnqueueInput {
   target?: "primary" | "verifier";
   attachments?: string[];
   autoVerify?: boolean | null;
-  source?: "user" | "session";
+  source?: "user" | "session" | ConnectorId;
   sourceThreadId?: string | null;
 }
 
@@ -65,7 +66,7 @@ function fromRow(r: QueuedMessageRow): QueuedMessage {
     target: r.target === "verifier" ? "verifier" : "primary",
     attachments,
     autoVerify: r.auto_verify === null || r.auto_verify === undefined ? null : Boolean(r.auto_verify),
-    source: r.source === "session" ? "session" : "user",
+    source: r.source === "session" || isConnectorId(r.source) ? r.source : "user",
     sourceThreadId: r.source_thread_id ?? null,
     createdAt: r.created_at,
   };
@@ -110,7 +111,7 @@ export class MessageQueue {
       target: input.target === "verifier" ? "verifier" : "primary",
       attachments_json: JSON.stringify(input.attachments ?? []),
       auto_verify: input.autoVerify === null || input.autoVerify === undefined ? null : input.autoVerify ? 1 : 0,
-      source: input.source === "session" ? "session" : "user",
+      source: input.source ?? "user",
       source_thread_id: input.sourceThreadId ?? null,
       created_at: new Date().toISOString(),
     });

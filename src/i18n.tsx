@@ -45,7 +45,6 @@ export function formatGroupLabel(group: ProjectGroup, lang: Lang = activeLang): 
 interface I18nContextValue {
   lang: Lang;
   setLang: (next: Lang) => void;
-  toggleLang: () => void;
   t: (ko: string, en: string) => string;
   groupLabel: (group: ProjectGroup) => string;
 }
@@ -53,7 +52,6 @@ interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue>({
   lang: "en",
   setLang: () => {},
-  toggleLang: () => {},
   t: (ko, en) => tr(ko, en),
   groupLabel: (g) => formatGroupLabel(g),
 });
@@ -81,16 +79,12 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     }
   }, [lang]);
 
-  const toggleLang = useCallback(() => {
-    setLang(lang === "ko" ? "en" : "ko");
-  }, [lang, setLang]);
-
   const t = useCallback((ko: string, en: string) => (lang === "en" ? en : ko), [lang]);
   const groupLabel = useCallback((group: ProjectGroup) => formatGroupLabel(group, lang), [lang]);
 
   const value = useMemo(
-    () => ({ lang, setLang, toggleLang, t, groupLabel }),
-    [lang, setLang, toggleLang, t, groupLabel]
+    () => ({ lang, setLang, t, groupLabel }),
+    [lang, setLang, t, groupLabel]
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

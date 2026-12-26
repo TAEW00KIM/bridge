@@ -31,9 +31,10 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      # Before the tests: some of them run the built MCP server.
+      - name: Build web and server
+        run: npm run build
+
       - name: Test
         timeout-minutes: 15
         run: npm test
-
-      - name: Build web and server
-        run: npm run build

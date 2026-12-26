@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, Clock, GitBranch, LayoutGrid, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Clock, GitBranch, LayoutGrid, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { type Lang, tr, useI18n } from "../i18n";
+import { formatPermOptionLabel } from "../utils/permLabel";
 import type { BoardItem, ProjectRecord, ReviewQueueItem, ScheduleRecord } from "../types";
+import { askReach } from "../utils/askOptions";
 
 interface MissionBoardProps {
   projects: ProjectRecord[];
@@ -26,22 +28,16 @@ function formatRelTime(iso: string | null | undefined, lang: Lang): string {
   return tr(`${Math.floor(sec / 86400)}일 전`, `${Math.floor(sec / 86400)}d ago`, lang);
 }
 
-function formatPermOptionLabel(label: string, lang: Lang): string {
-  if (lang !== "en") return label;
-  if (label === "허용") return "Allow";
-  if (label === "거부") return "Deny";
-  if (label === "이번만 허용") return "Allow once";
-  const m = /^이 턴 (.+) 모두 허용$/.exec(label);
-  if (m) return `Allow all ${m[1]} this turn`;
-  return label;
-}
+/** A server from before 12/25 also lists sessions for words in their answers, which are no longer shown. */
+const hasReasonToReview = (r: ReviewQueueItem) =>
+  r.pendingPermissions.length > 0 || r.latestVerdict === "revise" || r.git.changedCount > 0 || r.git.aheadCount > 0;
 
 export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClose }: MissionBoardProps) {
   const { lang, t } = useI18n();
   const [tab, setTab] = useState<"board" | "review" | "schedules">("board");
   const [items, setItems] = useState<BoardItem[]>([]);
   const [reviewItems, setReviewItems] = useState<ReviewQueueItem[]>([]);
-  const [reviewFilter, setReviewFilter] = useState<"all" | "flags" | "worktree">("all");
+  const [reviewFilter, setReviewFilter] = useState<"all" | "worktree">("all");
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -79,7 +75,7 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
         return b.thread.updated_at.localeCompare(a.thread.updated_at);
       });
       setItems(sorted);
-      setReviewItems(reviewRes.items);
+      setReviewItems(reviewRes.items.filter(hasReasonToReview));
       setSchedules(res.schedules);
       setErr("");
     } catch (ex) {
@@ -287,19 +283,16 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
                         <div key={perm.id} className="mission-perm">
                           <div className="mission-perm-title">{t("승인 대기", "Awaiting approval")}: {perm.title}</div>
                           <div className="mission-perm-actions">
-                            {perm.options.map((opt) => {
-                              const isAllow = opt.kind.includes("allow");
-                              return (
-                                <button
-                                  key={opt.optionId}
-                                  type="button"
-                                  className={isAllow ? "primary-btn" : "perm-deny-btn"}
-                                  onClick={() => void handleResolvePerm(thread.id, perm.id, opt.optionId)}
-                                >
-                                  {formatPermOptionLabel(opt.label, lang)}
-                                </button>
-                              );
-                            })}
+                            {perm.options.map((opt) => (
+                              <button
+                                key={opt.optionId}
+                                type="button"
+                                className={`ask-btn ask-${askReach(opt.kind)}`}
+                                onClick={() => void handleResolvePerm(thread.id, perm.id, opt.optionId)}
+                              >
+                                {formatPermOptionLabel(opt.label, lang)}
+                              </button>
+                            ))}
                           </div>
                         </div>
                       ))}
@@ -324,16 +317,6 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
                 </button>
                 <button
                   type="button"
-                  className={reviewFilter === "flags" ? "active" : ""}
-                  onClick={() => setReviewFilter("flags")}
-                >
-                  {t(
-                    `결정 주의 (${reviewItems.filter((r) => r.decisionFlags.length > 0).length})`,
-                    `Flagged (${reviewItems.filter((r) => r.decisionFlags.length > 0).length})`
-                  )}
-                </button>
-                <button
-                  type="button"
                   className={reviewFilter === "worktree" ? "active" : ""}
                   onClick={() => setReviewFilter("worktree")}
                 >
@@ -347,7 +330,6 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
 
             {(() => {
               const filtered = reviewItems.filter((item) => {
-                if (reviewFilter === "flags") return item.decisionFlags.length > 0;
                 if (reviewFilter === "worktree") return item.isWorktree;
                 return true;
               });
@@ -355,8 +337,8 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
                 return (
                   <div className="empty-state">
                     {t(
-                      "현재 검토가 필요한 변경 사항이나 미해결 결정이 없습니다.",
-                      "No pending changes or unresolved decisions to review."
+                      "지금 검토할 변경 사항이 없습니다.",
+                      "No pending changes to review."
                     )}
                   </div>
                 );
@@ -398,23 +380,7 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
                             {t(`워크트리 커밋 ${item.git.aheadCount}개`, `${item.git.aheadCount} commit(s) ahead`)}
                           </span>
                         )}
-                        {item.decisionFlags.length > 0 && (
-                          <span className="review-queue-flag-count">
-                            <AlertTriangle size={11} />
-                            {t(`결정 주의 ${item.decisionFlags.length}건`, `${item.decisionFlags.length} flag(s)`)}
-                          </span>
-                        )}
                       </div>
-
-                      {item.decisionFlags.length > 0 && (
-                        <ul className="review-queue-flags">
-                          {item.decisionFlags.map((flag) => (
-                            <li key={flag.id}>
-                              <strong>{flag.label}</strong>: {flag.excerpt}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
 
                       {item.git.changedFiles.length > 0 && (
                         <div className="review-queue-files">
@@ -442,18 +408,6 @@ export function MissionBoard({ projects, onSelectThread, onOpenThreadDiff, onClo
                         >
                           <span>{t("세션 열기", "Open session")}</span>
                         </button>
-                        {item.decisionFlags.length > 0 && (
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            onClick={() => {
-                              void api.dismissDecisionFlag(item.thread.id).then(() => loadBoard());
-                            }}
-                          >
-                            <Check size={11} />
-                            <span>{t("결정 모두 확인", "Dismiss flags")}</span>
-                          </button>
-                        )}
                       </div>
                     </div>
                   ))}

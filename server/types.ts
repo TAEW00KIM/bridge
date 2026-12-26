@@ -1,3 +1,5 @@
+import type { InterruptionView } from "./resume.js";
+import type { SessionCron } from "./session-crons.js";
 export type Provider = "claude" | "agy" | "codex";
 export type ThreadMode = "single" | "pair";
 export type TurnRole = "user" | "primary" | "verifier" | "system";
@@ -19,7 +21,7 @@ export interface ProjectRecord {
   created_at: string;
 }
 
-/** A message waiting for a busy session. source "session" means another Bridge session sent it (MCP). */
+/** A message waiting for a busy session. source "session" means another Bridge session sent it (MCP), "slack" and "telegram" the connectors. */
 export interface QueuedMessageRow {
   id: string;
   thread_id: string;
@@ -28,7 +30,7 @@ export interface QueuedMessageRow {
   target: "primary" | "verifier";
   attachments_json: string;
   auto_verify: number | null;
-  source: "user" | "session";
+  source: "user" | "session" | "slack" | "telegram";
   source_thread_id: string | null;
   created_at: string;
 }
@@ -56,6 +58,25 @@ export interface ThreadRecord {
   parent_thread_id?: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
+  /** Set on conversations that belong to a bot. */
+  bot_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A bot: settings for its conversations. Role and memory live in files (server/bots.ts). */
+export interface BotRecord {
+  id: string;
+  name: string;
+  /** Up to two characters shown before the name, when the user set them. */
+  mark: string;
+  project_id: string;
+  provider: Provider;
+  model: string;
+  effort: EffortLevel;
+  claude_perm_mode: ClaudePermMode;
+  /** The conversation that opens when the bot is selected; schedules run here. */
+  home_thread_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -106,8 +127,8 @@ export interface TurnRecord {
   created_at: string;
   /** User turns sent by another Bridge session: the sender's thread id (for a child report, the first child). */
   source_thread_id?: string | null;
-  /** "session" = sent over bridge MCP (spawn/send), "child_report" = automatic child completion report. */
-  source_kind?: "session" | "child_report" | null;
+  /** "session" = sent over bridge MCP (spawn/send), "child_report" = automatic child completion report, "resume" = Bridge going on with a run that was cut off (resume.ts), "slack" / "telegram" = that connector. */
+  source_kind?: "session" | "child_report" | "resume" | "slack" | "telegram" | null;
   /** "inbox": the session pulled this message with bridge_check_inbox during a running turn. */
   delivered_via?: "inbox" | null;
 }
@@ -143,13 +164,49 @@ export interface ScheduleRecord {
   name: string;
   project_id: string;
   thread_id: string | null;
+  /** Runs in this bot's current conversation instead of thread_id. */
+  bot_id?: string | null;
   prompt: string;
   interval_minutes: number;
   daily_time: string | null;
+  /** ISO weekdays (1 Monday to 7 Sunday) joined by commas; null means every day. */
+  days: string | null;
+  /** Interval schedules only: runs between these local times ("08:00"). */
+  window_start: string | null;
+  window_end: string | null;
+  /** "active": the Mac was used in the last minutes. "commits": the project has new commits. Joined by commas. */
+  conditions: string | null;
+  /** Which conversation it runs in. null is the bot's main one. */
+  place: "fresh" | "slack" | "telegram" | null;
+  /** What the server looks at first; the bot is woken only when something is new there. See watch.ts. */
+  watch: "sessions" | "repo" | "page" | null;
+  watch_url: string | null;
+  /** 1: wakes the bot each time, also when nothing is new. */
+  watch_always: number;
+  /** The project's commit at the last run, for the "commits" condition. */
+  seen_commit: string | null;
+  /** Set while a run goes on, so that a run cut off by a restart is noticed. */
+  run_started_at: string | null;
+  last_result: "ok" | "quiet" | "failed" | null;
+  /** Why it failed or did not run, for the user. */
+  last_note: string | null;
   enabled: number;
   last_run_at: string | null;
   /** When the schedule was last switched on or retimed; a daily job armed after today's time waits for tomorrow. */
   enabled_at: string | null;
+  created_at: string;
+}
+
+/** A run of a bot's schedule that had something to tell, or the first one that failed. */
+export interface ScheduleRun {
+  id: string;
+  schedule_id: string;
+  bot_id: string;
+  name: string;
+  thread_id: string | null;
+  result: "ok" | "failed";
+  /** The start of the answer, or why it failed. */
+  text: string;
   created_at: string;
 }
 
@@ -202,6 +259,8 @@ export interface PermissionRequestItem {
   toolName: string;
   title: string;
   detail?: string;
+  /** The whole shell command, when that is what needs approval (title shortens it). */
+  command?: string;
   options: PermissionOption[];
   questions?: QuestionFieldItem[];
   createdAt: string;
@@ -215,7 +274,6 @@ export interface CompactingInfo {
   idleMinutes?: number;
 }
 
-import type { DecisionFlag } from "./decision-flags.js";
 import type { DiagnosticItem, DiagnosticsReport } from "./diagnostics.js";
 import type { SurfaceBlockRecord } from "./surfaces.js";
 import type { WatchdogAlert } from "./watchdog.js";
@@ -225,18 +283,19 @@ export type { DiagnosticItem, DiagnosticsReport, SurfaceBlockRecord, WatchdogAle
 export type StreamEvent =
   | { type: "turn_start"; threadId: string; turn: TurnRecord }
   | { type: "init"; threadId: string; turnId: string; sessionId: string; provider: Provider }
-  | { type: "delta"; threadId: string; turnId: string; text: string }
+  /** `end`: length of the turn's answer with this piece (UTF-16), to tell a piece already in a snapshot from a missing one. */
+  | { type: "delta"; threadId: string; turnId: string; text: string; end?: number }
   | { type: "thinking_delta"; threadId: string; turnId: string; text: string }
   | { type: "tool"; threadId: string; turnId: string; tool: ToolEventItem }
   | { type: "permission_request"; threadId: string; request: PermissionRequestItem }
-  | { type: "permission_resolved"; threadId: string; requestId: string; optionId: string | null }
+  | { type: "permission_resolved"; threadId: string; requestId: string; optionId: string | null; expired?: true }
   | { type: "turn_done"; threadId: string; turn: TurnRecord }
   | { type: "handoff"; threadId: string; handoff: HandoffRecord }
   | { type: "thread_updated"; thread: ThreadRecord }
   | { type: "run_state"; threadId: string; running: boolean; round?: number; stage?: string }
   | { type: "compact_state"; threadId: string; compacting: CompactingInfo | null }
   | { type: "session_link"; threadId: string; link: SessionLinkRecord }
-  | { type: "decision_flags"; threadId: string; flags: DecisionFlag[] }
+  | { type: "interruption"; threadId: string; interruption: InterruptionView | null }
   | { type: "surface_upsert"; threadId: string; surface: SurfaceBlockRecord }
   | { type: "surface_removed"; threadId: string; surfaceId: string }
   | { type: "watchdog_alert"; threadId: string; alert: WatchdogAlert | null }
@@ -245,6 +304,7 @@ export type StreamEvent =
 
 export interface AsyncTurnSink {
   signal: AbortSignal;
+  onProcess?: (pid: number | undefined) => void;
   onInit?: (sessionId: string, meta?: RuntimeInitMeta) => void;
   onDelta?: (text: string) => void;
   onThinking?: (text: string) => void;
@@ -271,6 +331,8 @@ export interface AdapterRunOptions {
   extraDirs?: string[];
   projectInstructions?: string;
   signal?: AbortSignal;
+  /** The process that gets the message, before it does. */
+  onProcess?: (pid: number | undefined) => void;
   onInit?: (sessionId: string, meta?: RuntimeInitMeta) => void;
   onDelta?: (text: string) => void;
   onThinking?: (text: string) => void;
@@ -282,6 +344,7 @@ export interface AdapterRunOptions {
     toolName: string;
     title: string;
     detail?: string;
+    command?: string;
     options: PermissionOption[];
     questions?: QuestionFieldItem[];
   }) => Promise<string | null>;
@@ -289,16 +352,34 @@ export interface AdapterRunOptions {
     summary?: string;
     taskId?: string;
     sessionId?: string | null;
+    /** What the session had scheduled for itself, when that is what starts now. */
+    scheduled?: string;
   }) => AsyncTurnSink | null;
+  /** Keeps what the session schedules for itself (session-crons.ts). */
+  crons?: {
+    record: (sessionId: string, jobs: SessionCron[], deleted: Set<string>) => SessionCron[];
+    mayFire: (sessionId: string | null, last: boolean) => boolean | "wait";
+    fired: () => void;
+    dueLabel: () => string;
+  };
 }
 
 export interface AdapterRunResult {
   sessionId: string | null;
   response: string;
+  /** The closing answer alone, when the adapter knows it. `response` also has the text written between tool calls. */
+  finalText?: string;
   thinkingText?: string;
   toolEvents: ToolEventItem[];
   usage: TurnUsage;
   isError: boolean;
   aborted: boolean;
   errorMessage?: string;
+  /**
+   * Set when a message sent into this running turn took over the session. "cut": the CLI read it mid-turn, so this
+   * result is only the part before it. "answered": this turn ended with its own answer and the message comes next.
+   */
+  steered?: "cut" | "answered";
+  /** The session ended before the CLI read this run's message. */
+  unread?: boolean;
 }

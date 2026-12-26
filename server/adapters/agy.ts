@@ -1,3 +1,5 @@
+import { withoutSignInWindow } from "../agy-quiet.js";
+import { ASIDE_TIMEOUT_MS, asidePrompt, AsideError, LEFT, NOT_LIVE } from "../aside.js";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { getSettings } from "../settings.js";
 import fs from "node:fs";
@@ -18,7 +20,10 @@ import {
   killProcessGroup,
   MAX_STREAM_BUFFER_BYTES,
   trackChildProcess,
+  WaitMeter,
+  workTimeout,
 } from "./proc.js";
+import { undecidedText } from "../ask-outcome.js";
 import { buildToolSignature } from "../watchdog.js";
 
 function summarizeAcpTool(u: Record<string, unknown>): string {
@@ -377,6 +382,9 @@ export function getBridgeAcpMcpServers(threadId?: string | null): Array<Record<s
   ];
 }
 
+/** How often one run goes on after a request nobody decided. */
+const MAX_UNDECIDED_FOLLOW_UPS = 3;
+
 interface SessionTurnSubscriber {
   onUpdate: (update: Record<string, unknown>) => void;
   onPermissionRequest: (params: Record<string, unknown>) => Promise<string | null>;
@@ -427,7 +435,7 @@ export class AgyAcpDaemon {
   private nextId = 1;
   private pending = new Map<
     number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    { resolve: (val: unknown) => void; reject: (err: Error) => void; clearTimer: () => void }
   >();
   protected subscribers = new Map<string, SessionTurnSubscriber>();
   protected knownSessions = new Set<string>();
@@ -446,7 +454,7 @@ export class AgyAcpDaemon {
     const agyBin = path.join(os.homedir(), ".local/bin/agy");
     const bin = process.env.AGY_BIN || (fs.existsSync(agyBin) ? agyBin : "agy");
     const child = spawn(bin, ["acp"], {
-      env: buildAgyDaemonEnv(),
+      env: withoutSignInWindow(buildAgyDaemonEnv()),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
@@ -475,7 +483,7 @@ export class AgyAcpDaemon {
       if (typeof msg.id === "number" && !msg.method && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
+        entry.clearTimer();
         if (msg.error) {
           const e = msg.error as { message?: string; code?: number };
           entry.reject(new Error(e.message || `ACP error ${e.code ?? ""}`));
@@ -585,7 +593,7 @@ export class AgyAcpDaemon {
       }
       for (const [id, entry] of this.pending.entries()) {
         this.pending.delete(id);
-        clearTimeout(entry.timer);
+        entry.clearTimer();
         entry.reject(new Error(`AGY ACP 프로세스 종료됨 (${reason})`));
       }
     };
@@ -598,7 +606,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.7.0" },
+        clientInfo: { name: "bridge", version: "0.8.0" },
       },
       20_000
     )
@@ -615,32 +623,36 @@ export class AgyAcpDaemon {
     return this.initPromise;
   }
 
-  protected rpc<T = unknown>(method: string, params: Record<string, unknown>, timeoutMs = turnTimeoutMs()): Promise<T> {
+  protected rpc<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = turnTimeoutMs(),
+    waitedMs: () => number = () => 0
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (!this.child || this.child.exitCode !== null || this.child.killed) {
         reject(new Error("AGY ACP 데몬이 실행 중이 아닙니다."));
         return;
       }
       const id = this.nextId++;
-      const timer = setTimeout(() => {
+      const clearTimer = workTimeout(timeoutMs, waitedMs, () => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error(`AGY ACP 요청 시간 초과 (${method})`));
         }
-      }, timeoutMs);
-      timer.unref?.();
+      });
 
       this.pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
-        timer,
+        clearTimer,
       });
 
       try {
         this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       } catch (err) {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimer();
         reject(err instanceof Error ? err : new Error("ACP stdin 쓰기 실패"));
       }
     });
@@ -724,6 +736,7 @@ export class AgyAcpDaemon {
       };
     }
     await this.ensureStarted();
+    opts.onProcess?.(this.child?.pid);
 
     let sessionId = opts.sessionId ?? null;
     const isReadOnly = opts.role === "verifier" || Boolean(opts.readOnly);
@@ -916,7 +929,11 @@ export class AgyAcpDaemon {
       }
     };
 
-    const maxAttempts = opts.steer ? 2 : 1;
+    let maxAttempts = opts.steer ? 2 : 1;
+    const waiting = new WaitMeter();
+    /** Requests of the current attempt that nobody decided, as the agent has to hear it. */
+    let undecided: string[] = [];
+    let followUps = 0;
     let currentSubscriber: SessionTurnSubscriber | null = null;
 
     try {
@@ -1108,13 +1125,22 @@ export class AgyAcpDaemon {
               const detail = toolCall?.args
                 ? JSON.stringify(toolCall.args, null, 2).slice(0, 800)
                 : undefined;
-              return opts.onPermissionRequest({
-                provider: "agy",
-                toolName,
-                title,
-                detail,
-                options,
-              });
+              const picked = await waiting.during(
+                opts.onPermissionRequest({
+                  provider: "agy",
+                  toolName,
+                  title,
+                  detail,
+                  command: (() => {
+                    const line = (toolCall?.args as Record<string, unknown> | undefined)?.CommandLine;
+                    return typeof line === "string" ? line : undefined;
+                  })(),
+                  options,
+                })
+              );
+              const why = undecidedText(picked, "permission");
+              if (!why) return picked;
+              undecided.push(`${why}\n요청: ${title}`);
             }
 
             const deny = options.find((o) => o.kind.includes("reject") || o.kind.includes("deny"));
@@ -1127,14 +1153,18 @@ export class AgyAcpDaemon {
             const msg = typeof params.message === "string" ? params.message.trim() : "";
             const title =
               questions.length === 1 ? questions[0].question : msg || `질문 ${questions.length}개`;
-            const rawPicked = await opts.onPermissionRequest({
-              provider: "agy",
-              kind: "question",
-              toolName: "ask_question",
-              title,
-              options: [],
-              questions,
-            });
+            const rawPicked = await waiting.during(
+              opts.onPermissionRequest({
+                provider: "agy",
+                kind: "question",
+                toolName: "ask_question",
+                title,
+                options: [],
+                questions,
+              })
+            );
+            const why = undecidedText(rawPicked, "question");
+            if (why) undecided.push(`${why}\n질문: ${title}`);
             return buildAgyElicitationContent(questions, rawPicked);
           },
         };
@@ -1157,7 +1187,8 @@ export class AgyAcpDaemon {
           }>(
             "session/prompt",
             { sessionId: activeSid, prompt: promptBlocks },
-            turnTimeoutMs()
+            turnTimeoutMs(),
+            () => waiting.ms()
           );
           trackedPrompt = promptRpc.catch(() => {});
           this.inflightPromptBySid.set(activeSid, trackedPrompt);
@@ -1206,6 +1237,29 @@ export class AgyAcpDaemon {
             if (item.status === "running") item.status = "done";
           }
           usage.duration_ms = Date.now() - startedAt;
+
+          // agy has no field for a reason: it ends the turn and tells the model "user denied permission". The next
+          // prompt of the same run says what happened. A newer message owns the session by now if there is one.
+          if (
+            undecided.length > 0 &&
+            !aborted &&
+            !sawInvalidArgError &&
+            followUps < MAX_UNDECIDED_FOLLOW_UPS &&
+            this.subscribers.get(activeSid) === mySubscriber
+          ) {
+            followUps += 1;
+            maxAttempts = attempt + 2;
+            promptBlocks.splice(0, promptBlocks.length, {
+              type: "text",
+              text: `[Bridge 알림]\n도구 결과에 사용자가 거부했다고 적혀 있어도 거부가 아닙니다.\n\n${undecided.join("\n\n")}`,
+            });
+            undecided = [];
+            if (streamedText.length > 0 && !streamedText.endsWith("\n\n")) {
+              streamedText += "\n\n";
+              opts.onDelta?.("\n\n");
+            }
+            continue;
+          }
 
           if (!aborted && (sawInvalidArgError || res?.stopReason === "__invalid_arg_hang__")) {
             return {
@@ -1279,6 +1333,73 @@ export class AgyAcpDaemon {
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
     }
   }
+  /**
+   * A question about the session, put to a fork of it. The fork stays in the mode that asks before edits and commands,
+   * and every such request is refused. Tools the user's own agy settings allow come without a request: at the first one
+   * that does not only read, the fork is stopped.
+   */
+  async askAside(sessionId: string | null, cwd: string, model: string, question: string, timeoutMs: number, left?: AbortSignal): Promise<string> {
+    if (!sessionId || !this.isProcessRunning() || !this.knownSessions.has(sessionId)) throw new AsideError(NOT_LIVE);
+    this.activeTurnCount += 1;
+    let fork = "";
+    let text = "";
+    let stopped = false;
+    const gone = new Promise<never>((_, reject) => left?.addEventListener("abort", () => reject(new AsideError(LEFT)), { once: true }));
+    gone.catch(() => {});
+    let last: Promise<unknown> = Promise.resolve();
+    const step = (rpc: Promise<unknown>) => {
+      last = rpc.catch(() => {});
+      return Promise.race([gone, rpc]);
+    };
+    try {
+      if (left?.aborted) throw new AsideError(LEFT);
+      // Waited for in any case: a copy whose name is not known could not be closed.
+      const made = await this.rpc<{ sessionId?: string }>("session/fork", { sessionId, cwd, mcpServers: [] }, 30_000);
+      fork = made.sessionId ?? "";
+      if (!fork || fork === sessionId) throw new AsideError("agy가 대화의 사본을 만들지 못했습니다.");
+      if (left?.aborted) throw new AsideError(LEFT);
+      const stop = () => {
+        stopped = true;
+        this.notify("session/cancel", { sessionId: fork });
+      };
+      this.subscribers.set(fork, {
+        onUpdate: (u) => {
+          if (u.sessionUpdate === "agent_message_chunk") {
+            const content = u.content as { type?: string; text?: string } | undefined;
+            if (content?.type === "text" && content.text) text += content.text;
+          } else if (u.sessionUpdate === "tool_call" && !isReadOnlyToolCall(u)) stop();
+        },
+        onPermissionRequest: async (params) => {
+          const options = Array.isArray(params.options) ? (params.options as Array<{ optionId?: string; kind?: string }>) : [];
+          return options.find((o) => /reject|deny/.test(String(o.kind)))?.optionId ?? null;
+        },
+        onElicitationRequest: async () => null,
+      });
+      // Not best effort: a fork left in another mode could act without asking.
+      await step(this.rpc("session/set_mode", { sessionId: fork, modeId: "default" }, 10_000));
+      await step(this.rpc("session/set_model", { sessionId: fork, modelId: model }, 10_000).catch(() => {}));
+      await step(this.rpc("session/prompt", { sessionId: fork, prompt: [{ type: "text", text: asidePrompt(question) }] }, timeoutMs));
+      if (!text.trim()) throw new AsideError(stopped ? "답 대신 도구를 쓰려고 해서 멈췄습니다. 질문을 바꿔 보세요." : "agy가 답하지 못했습니다.");
+      return text.trim();
+    } catch (err) {
+      if (err instanceof AsideError) throw err;
+      throw new AsideError(`agy가 답하지 못했습니다: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`);
+    } finally {
+      if (fork && fork !== sessionId) {
+        this.notify("session/cancel", { sessionId: fork });
+        await this.rpc("session/close", { sessionId: fork }, 5_000).catch(() => {});
+        this.subscribers.delete(fork);
+      }
+      this.activeTurnCount -= 1;
+      const recycle = () => {
+        if (this.recyclePending && this.isIdle()) this.recycleNow();
+      };
+      recycle();
+      // When it was left, its last request is still under way and keeps the process from being idle.
+      void last.then(recycle);
+    }
+  }
+
   hasActiveInflightSession(sessionId: string | null | undefined): boolean {
     if (!sessionId) return false;
     return this.knownSessions.has(sessionId) && this.inflightPromptBySid.has(sessionId);
@@ -1317,6 +1438,9 @@ export function recycleAgyDaemon(): "recycled" | "deferred" | "not_running" {
 export function canSteerAgySession(sessionId: string | null | undefined): boolean {
   return agyDaemon.hasActiveInflightSession(sessionId);
 }
+
+export const askAgyAside = (sessionId: string | null, cwd: string, model: string, question: string, left?: AbortSignal) =>
+  agyDaemon.askAside(sessionId, cwd, model, question, ASIDE_TIMEOUT_MS, left);
 
 export async function runAgyAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
   return agyDaemon.runTurn(opts);

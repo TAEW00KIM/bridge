@@ -10,10 +10,31 @@ export interface FileContextTarget {
   onPreview?: () => void;
 }
 
+export interface MenuItem {
+  label: string;
+  icon: React.ReactNode;
+  onSelect: () => void;
+  /** Stands apart below a line, in the colour of what takes something away. */
+  removes?: boolean;
+}
+
+export interface ItemMenu {
+  title: string;
+  items: MenuItem[];
+  onClose?: () => void;
+}
+
 interface MenuState {
   x: number;
   y: number;
-  target: FileContextTarget;
+  target?: FileContextTarget;
+  list?: ItemMenu;
+  /** What it was opened on. The menu stays while something else scrolls. */
+  anchor?: HTMLElement;
+  /** Where Esc puts the focus back. */
+  focusBack?: HTMLElement | null;
+  /** Opened by a button, which also closes it. */
+  byButton?: boolean;
 }
 
 const CONTEXT_MENU_EVENT = "bridge:file-context-menu";
@@ -38,6 +59,22 @@ export function openFileContextMenu(
   window.dispatchEvent(
     new CustomEvent<MenuState>(CONTEXT_MENU_EVENT, {
       detail: { x: e.clientX, y: e.clientY, target: { ...target, absPath } },
+    })
+  );
+}
+
+/** The same menu with entries of the caller, at the pointer after a right click and below the button after a click. */
+export function openItemMenu(e: React.MouseEvent<HTMLElement>, list: ItemMenu): void {
+  e.preventDefault();
+  e.stopPropagation();
+  const anchor = e.currentTarget;
+  const box = anchor.getBoundingClientRect();
+  const byButton = e.type === "click";
+  // A right click made with the keyboard has no place of its own.
+  const atBox = byButton || (e.clientX === 0 && e.clientY === 0);
+  window.dispatchEvent(
+    new CustomEvent<MenuState>(CONTEXT_MENU_EVENT, {
+      detail: { x: atBox ? box.left : e.clientX, y: atBox ? box.bottom + 4 : e.clientY, list, anchor, byButton, focusBack: byButton ? anchor : (document.activeElement as HTMLElement | null) },
     })
   );
 }
@@ -86,8 +123,8 @@ export function FileContextMenuHost() {
   useEffect(() => {
     const onOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<MenuState>).detail;
-      if (!detail?.target?.absPath) return;
-      setMenu(detail);
+      if (!detail?.target?.absPath && !detail?.list) return;
+      setMenu((cur) => (detail.byButton && cur?.byButton && cur.anchor === detail.anchor ? null : detail));
       setPos({ left: detail.x, top: detail.y });
     };
     window.addEventListener(CONTEXT_MENU_EVENT, onOpen);
@@ -107,23 +144,52 @@ export function FileContextMenuHost() {
   }, [menu]);
 
   useEffect(() => {
+    if (!menu?.list) return;
+    menuRef.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });
+    return menu.list.onClose;
+  }, [menu]);
+
+  useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
-    const onMouseDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      if (menu.byButton && menu.anchor?.contains(e.target as Node)) return;
       close();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
+      if (!menu.list) {
+        if (e.key === "Escape") close();
+        return;
+      }
+      if (e.key === "Escape" || e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        menu.focusBack?.focus({ preventScroll: true });
+        return;
+      }
+      const rows = [...(menuRef.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+      const at = rows.indexOf(document.activeElement as HTMLElement);
+      const next = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
+      if (next === undefined || rows.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      rows[(next + rows.length) % rows.length].focus({ preventScroll: true });
     };
-    window.addEventListener("mousedown", onMouseDown, true);
+    const onScroll = (e: Event) => {
+      if (menu.anchor && !(e.target as Node).contains(menu.anchor)) return;
+      close();
+    };
+    // Not mousedown: a phone sends none for a tap on an empty place.
+    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", close);
     return () => {
-      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", close);
     };
   }, [menu]);
@@ -198,6 +264,35 @@ export function FileContextMenuHost() {
 
   return (
     <>
+      {menu?.list && (
+        <div
+          ref={menuRef}
+          className="file-ctx-menu"
+          role="menu"
+          aria-label={menu.list.title}
+          style={{ left: pos.left, top: pos.top }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="file-ctx-header">{menu.list.title}</div>
+          {menu.list.items.map((item) => (
+            <React.Fragment key={item.label}>
+              {item.removes && <div className="file-ctx-sep" role="separator" />}
+              <button
+                type="button"
+                role="menuitem"
+                className={`file-ctx-item ${item.removes ? "removes" : ""}`}
+                onClick={() => {
+                  setMenu(null);
+                  item.onSelect();
+                }}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            </React.Fragment>
+          ))}
+        </div>
+      )}
       {menu && target && (
         <div
           ref={menuRef}

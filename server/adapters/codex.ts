@@ -88,7 +88,8 @@ export async function runCodexAdapter(opts: AdapterRunOptions): Promise<AdapterR
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
-    trackChildProcess(child);
+    trackChildProcess(child, opts.threadId ?? null);
+    opts.onProcess?.(child.pid);
 
     let settled = false;
     let drainTimer: ReturnType<typeof setTimeout> | null = null;

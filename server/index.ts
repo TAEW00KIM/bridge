@@ -1,12 +1,22 @@
+import { ASIDE_MAX_CHARS, AsideError } from "./aside.js";
 import { serve } from "@hono/node-server";
 import https from "node:https";
 import { certNeedsRenewal, ensureTailscaleCert, httpsPortFor, lastCertError, readTlsMaterial } from "./tls.js";
-import { addSubscription, initWebPush, isValidSubscription, listSubscriptions, removeSubscription, vapidPublicKey } from "./webpush.js";
-import { deliverPush, emitLocalNotification, setLocalNotificationSink } from "./notify.js";
+import { addSubscription, initWebPush, isValidSubscription, listSubscriptions, removeSubscription, ON_THIS_MAC, removeSubscriptionsOf, vapidPublicKey } from "./webpush.js";
+import { devicePage } from "./device-page.js";
+import { OwnerNotes } from "./owner-notes.js";
+import { COOKIE_MAX_AGE_S, type Cuttable, type Peer } from "./devices.js";
+import { liveAvailable, liveWork, PhoneLive, type LiveDeps } from "./phone-live.js";
+import { addPhone, hasPhone, initPhonePush, phonePushAvailable, phones, removePhone, sendToPhone } from "./phone-push.js";
+import { deliverPush, emitLocalNotification, notify, setLocalNotificationSink } from "./notify.js";
 import { getSettings, initSettings, onSettingsChange, PERM_MODES, publicSettings, updateSettings } from "./settings.js";
-import { dailyScheduleDue, scheduleMessage } from "./schedule-due.js";
+import { asTime, readScheduleOptions, watchProblem } from "./schedule-due.js";
+import { thumbnail } from "./thumbs.js";
+import { ScheduleRunner } from "./schedule-runner.js";
+import { look, type WatchDeps } from "./watch.js";
+import { askClaude } from "./bot-draft.js";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { compress } from "hono/compress";
 import { streamSSE } from "hono/streaming";
 import { execFile } from "node:child_process";
@@ -28,6 +38,7 @@ import {
   listProjectWorkspaceDetails,
 } from "./env-inspect.js";
 import {
+  branchNow,
   createThreadWorktree,
   getGitSnapshot,
   getWorktreeLoss,
@@ -44,6 +55,8 @@ import {
   getClaudeWorkerGenerationSummary,
   markClaudeBinaryUpdated,
   runClaudeAdapter,
+  askClaudeAside,
+  hasLiveClaudeWorker,
 } from "./adapters/claude.js";
 import { shouldCompactAgyAfterTurn } from "./compact-policy.js";
 import {
@@ -53,8 +66,7 @@ import {
   runAgyAdapter,
   setAgyAutoCompactOverride,
   warmupAgyDaemon,
-  isAgyInvalidArgumentError,
-} from "./adapters/agy.js";
+  isAgyInvalidArgumentError, askAgyAside } from "./adapters/agy.js";
 import {
   parseCliVersionState,
   resolveAgyBin,
@@ -64,9 +76,8 @@ import {
   type CliVersionState,
 } from "./cli-updates.js";
 import { fetchCliReleaseNotes } from "./cli-changelog.js";
-import { detectDecisionFlags, type DecisionFlag } from "./decision-flags.js";
 import { runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
-import { buildReviewQueue } from "./review-queue.js";
+import { buildReviewQueue, type ReviewQueueSourceItem } from "./review-queue.js";
 import {
   findSurfaceAction,
   formatSurfaceActionPrompt,
@@ -83,16 +94,28 @@ import {
   readClaudeKeychainAccessToken,
   runAgyUsageCommand,
 } from "./usage-limits.js";
-import { killAllTrackedChildren } from "./adapters/proc.js";
+import { killAllTrackedChildren, runningAgents } from "./adapters/proc.js";
+import { runAgyQuiet } from "./agy-quiet.js";
+import { agentScope, inBotTree, narrowerMode, personalBotAbove, refuseAgentCall, refuseHandOff, type AgentScope, hiddenBots, hiddenThread } from "./agent-access.js";
+import { CallerLookup, parentIsApp, type Connection } from "./caller.js";
+import { transcribe, VoiceError, voiceError, voiceRefusal } from "./voice.js";
 import { ListenerSlot, portAccepts } from "./listener-slot.js";
 import {
   getTailscaleHostInfo,
   isLoopbackIp,
+  normalizeRemoteIp,
+  shortName,
   verifyTailscalePeer,
   type TailscaleHostInfo,
 } from "./tailscale.js";
+import { SlackConnector } from "./connectors/slack/index.js";
+import { SLACK_MANIFEST } from "./connectors/slack/manifest.js";
+import { TelegramConnectors, TelegramSetupError } from "./connectors/telegram/manager.js";
+import { type ConnectorId, isConnectorId } from "./connectors/types.js";
+import { registerBotRoutes } from "./bot-routes.js";
+import { BotFiles } from "./bots.js";
 import { MessageQueue, type QueuedMessage } from "./message-queue.js";
-import { buildParentReportPrompt, summarizeReportText } from "./parent-report.js";
+import { buildParentReportPrompt, type ChildReport, summarizeReportText } from "./parent-report.js";
 import { TerminalManager } from "./terminal.js";
 import { generateSmartSessionTitle } from "./title-gen.js";
 import type {
@@ -103,7 +126,9 @@ import type {
   ProjectGroup,
   Provider,
   ThreadMode,
+  ProjectRecord,
   ThreadRecord,
+  TurnRecord,
 } from "./types.js";
 import {
   ALLOWED_UPLOAD_EXTS as UPLOAD_EXTS_ALLOWED,
@@ -240,7 +265,8 @@ function sniffImageExt(buf: Buffer, dataUri?: string): string | null {
     ) {
       return ".tiff";
     }
-    if (buf[0] === 0x42 && buf[1] === 0x4d) return ".bmp";
+    // "BM" also begins texts ("BM25.md"): behind it stands how long the header is, one of a few numbers.
+    if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 18 && [12, 16, 40, 52, 56, 64, 108, 124].includes(buf.readUInt32LE(14))) return ".bmp";
     if (buf.subarray(4, 8).toString("ascii") === "ftyp") {
       const brand = buf.subarray(8, 12).toString("ascii").toLowerCase();
       if (["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"].includes(brand)) {
@@ -261,6 +287,19 @@ function sniffImageExt(buf: Buffer, dataUri?: string): string | null {
     if (sub === "bmp" || sub === "x-ms-bmp") return ".bmp";
   }
   return null;
+}
+
+/**
+ * The name to show for a stored file: the user's own, with the ending of what was stored. Clients tell a picture by it,
+ * and a HEIC is a JPEG by then.
+ */
+function uploadShownName(name: string, ext: string): string {
+  // Whole letters, also of a name from macOS: a long one is cut between them.
+  const base = path.basename(name.normalize("NFC").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")).trim() || "file";
+  const had = path.extname(base);
+  const known = had.toLowerCase() === ext || ALLOWED_UPLOAD_EXTS.has(had.toLowerCase());
+  const stem = known ? base.slice(0, -had.length) : base;
+  return [...stem].slice(0, 120).join("") + (had.toLowerCase() === ext ? had : ext);
 }
 
 async function convertImageToJpegWithSips(inputPath: string, outputPath: string): Promise<void> {
@@ -356,14 +395,62 @@ function clientIp(c: { env?: unknown }): string | undefined {
 
 // A refused phone retries (event stream, health probe), so one line per address and reason per minute is enough
 const remoteDenyLoggedAt = new Map<string, number>();
-function logRemoteDenied(ip: string, reason: string, method: string, reqPath: string) {
+function logRemoteDenied(ip: string, reason: string, method: string, reqPath: string, status = 403) {
   const key = `${ip}|${reason}`;
   const now = Date.now();
   if (now - (remoteDenyLoggedAt.get(key) ?? 0) < 60_000) return;
   remoteDenyLoggedAt.set(key, now);
   if (remoteDenyLoggedAt.size > 200) remoteDenyLoggedAt.clear();
-  console.warn(`[remote] 403 ${reason}: ${ip} ${method} ${reqPath}`);
+  console.warn(`[remote] ${status} ${reason}: ${ip} ${method} ${reqPath}`);
 }
+
+type ServerSocket = Connection & Cuttable & { encrypted?: boolean };
+const socketOf = (c: { env?: unknown }) => (c.env as { incoming?: { socket?: ServerSocket } } | undefined)?.incoming?.socket;
+
+/**
+ * A connection from this Mac itself, also when it calls its own Tailscale address. Every request is one or the other:
+ * from here, then the program that calls is looked up (caller.ts), or from another device, then that device has to be
+ * registered (devices.ts).
+ */
+const fromThisMac = (socket: Connection) =>
+  isLoopbackIp(socket.remoteAddress) || (Boolean(socket.remoteAddress) && normalizeRemoteIp(socket.remoteAddress) === normalizeRemoteIp(socket.localAddress));
+
+/** Over https the browser then takes it from this host alone and over https alone, and keeps it from plain http. */
+const cookieName = (name: string, secure: boolean) => (secure ? `__Host-${name}` : name);
+/** Lax: a link from another app must open Bridge, not the registration page. Writes are guarded by their Origin. */
+const cookieLine = (name: string, value: string, secure: boolean, maxAge: number) =>
+  `${cookieName(name, secure)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
+/** Both kinds: a phone registered over http is known over https, too. */
+function cookieValues(header: string | undefined, name: string): string[] {
+  const wanted = [cookieName(name, true), cookieName(name, false)];
+  const found = (header ?? "").split(";").map((part) => {
+    const at = part.indexOf("=");
+    return at < 0 ? ["", ""] : [part.slice(0, at).trim(), part.slice(at + 1).trim()];
+  });
+  return wanted.flatMap((w) => found.filter(([k]) => k === w).map(([, v]) => v));
+}
+
+/** Of the running code. The commit is written in by scripts/build-server.mjs. */
+const APP_VERSION = (() => {
+  try {
+    return String((JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8")) as { version?: unknown }).version ?? "");
+  } catch {
+    return "";
+  }
+})();
+const APP_COMMIT = process.env.BRIDGE_BUILD_COMMIT ?? "";
+
+/** The page with the Mac's name as its title and as the name iOS suggests for the Home Screen. */
+function namedPage(html: string, name: string): string {
+  const safe = name.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+  return html
+    .replace(/<title>[^<]*<\/title>/, () => `<title>${safe} - Bridge</title>`)
+    .replace(/(<meta name="apple-mobile-web-app-title" content=")[^"]*/, (_, head: string) => head + safe);
+}
+
+/** Fetched by browsers without cookies, and in the published source anyway: the name and icons of the Home Screen app. */
+const PUBLIC_FILES = new Set(["/manifest.json", "/apple-touch-icon.png", "/icon-512.png"]);
+const REGISTRATION = "/api/device-registration";
 
 function buildAllowedHosts(remoteInfo?: TailscaleHostInfo | null): Set<string> {
   const hosts = new Set<string>(["127.0.0.1", "localhost"]);
@@ -453,13 +540,19 @@ export const remoteListenerState: { listening: boolean; httpsUrl: string | null;
 export function createApp(
   dbPath?: string,
   remoteInfo?: TailscaleHostInfo | null,
-  listenPort = Number(process.env.PORT || 4173)
+  listenPort = Number(process.env.PORT || 4173),
+  opts: { callers?: Pick<CallerLookup, "of">; ownerNotes?: OwnerNotes; askForDraft?: typeof askClaude; watch?: WatchDeps; live?: Pick<LiveDeps, "now" | "later">; appManaged?: boolean } = {}
 ) {
   const db = new BridgeDB(dbPath);
+  // Before the settings are read: they no longer know the old Telegram section and would drop it.
+  db.telegramLinks.adoptOldSettings();
   initSettings(db);
   initWebPush(db);
+  initPhonePush(db);
   db.ensureDefaultProject(resolveDefaultWorkspaceCwd());
   const orchestrator = new Orchestrator(db);
+  const phoneLive = new PhoneLive({ store: db, look: () => liveWork(db, orchestrator), ...opts.live });
+  orchestrator.subscribeGlobal(() => phoneLive.wake());
   setCatalogListener((provider, models) => {
     const moves = followNewModels(db, provider, models, {
       enabled: getSettings().models.followNewModels,
@@ -516,7 +609,48 @@ export function createApp(
     // Replace, not add: an old Tailscale address or name must stop being accepted once it changes
     allowedHosts.clear();
     for (const h of buildAllowedHosts(info)) allowedHosts.add(h);
+    db.devices.keepPhones(info.peers, getSettings().advanced.remoteAccess);
   };
+  /** Set for a server without a window, which launchd keeps running (docs/remote.md): its name in the bridge command. */
+  const supervised = process.env.BRIDGE_SUPERVISED === "1" ? (process.env.BRIDGE_SERVER_NAME ?? "") : null;
+  const allowCommand = supervised === null ? null : `sudo /Library/BridgeServer/bridge allow ${supervised}`;
+  const notesDir = supervised === null ? "" : (process.env.BRIDGE_OWNER_NOTES ?? "");
+  const ownerNotes = opts.ownerNotes ?? (notesDir ? new OwnerNotes(notesDir) : null);
+  const listDir = process.env.BRIDGE_DATA_DIR ? path.resolve(process.env.BRIDGE_DATA_DIR) : null;
+  let lastNote: { name: string; result: string } | null = null;
+  /** For the bridge command, which has no way to ask the server. Holds no secret and no number. */
+  const writeDeviceList = () => {
+    if (!ownerNotes || !listDir) return;
+    const lines = db.devices.list().map((d) => `${d.name}\t${d.os}\t${d.lastUsedAt ? new Date(d.lastUsedAt).toISOString() : "-"}`);
+    try {
+      fs.writeFileSync(path.join(listDir, "devices.txt"), [`note\t${lastNote?.name ?? "-"}\t${lastNote?.result ?? "-"}`, ...lines, ""].join("\n"), { mode: 0o600 });
+    } catch (err) {
+      console.warn(`[devices] could not write the list: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  db.devices.onChange = () => {
+    writeDeviceList();
+    orchestrator.emitGlobal({ type: "devices_changed" });
+  };
+  ownerNotes?.watch((note) => {
+    let result: string;
+    if (note.action === "allow") {
+      const name = db.devices.allowByCode(note.code);
+      result = name ? `allowed ${name}` : "no-such-number";
+    } else {
+      result = db.devices.removeByName(note.device) ? `removed ${note.device}` : "no-such-device";
+    }
+    console.log(`[devices] by the owner in the terminal: ${result}`);
+    lastNote = { name: note.name, result };
+    writeDeviceList();
+  });
+  writeDeviceList();
+  db.devices.onRemoved = (deviceId) => {
+    removeSubscriptionsOf(deviceId);
+    removePhone(deviceId);
+    phoneLive.remove(deviceId, true);
+  };
+  db.devices.keepPhones(remoteInfo?.peers, getSettings().advanced.remoteAccess);
 
   const app = new Hono();
 
@@ -562,9 +696,50 @@ export function createApp(
         );
         return c.text("허용되지 않은 Tailscale 기기입니다.", 403);
       }
+      const socket = socketOf(c);
+      if (!socket || !fromThisMac(socket)) {
+        if (!verified.nodeId) {
+          logRemoteDenied(remoteIp, "tailscale gave no device id", c.req.method, c.req.path);
+          return c.text("Tailscale에서 이 기기를 확인하지 못했습니다.", 403);
+        }
+        return admitDevice(c, next, { nodeId: verified.nodeId, name: shortName(verified.nodeName ?? "") || remoteIp, os: verified.os ?? "" });
+      }
     }
     await next();
   });
+
+  const DEVICE_COOKIE = `bridge_device_${db.devices.serverId}`;
+  const TICKET_COOKIE = `bridge_request_${db.devices.serverId}`;
+  // Tailscale says whose device it is, not which program on it calls. It has to be registered (server/devices.ts).
+  const remotePeers = new WeakMap<Request, { peer: Peer; deviceId: string | null }>();
+  const admitDevice = async (c: Context, next: () => Promise<void>, peer: Peer): Promise<Response | void> => {
+    const socket = socketOf(c);
+    const secure = Boolean(socket?.encrypted);
+    // Only to an address of this Mac: under another name the answer may go to a page that is not Bridge's.
+    const canSetCookie = isAllowedHost(c.req.header("host"), allowedHosts, allowedPorts) && !PUBLIC_FILES.has(c.req.path);
+    const admitted = db.devices.admit(peer, cookieValues(c.req.header("cookie"), DEVICE_COOKIE), canSetCookie);
+    remotePeers.set(c.req.raw, { peer, deviceId: admitted?.deviceId ?? null });
+    if (admitted) {
+      if (socket) db.devices.track(admitted.deviceId, socket);
+      await next();
+      if (admitted.renew) c.header("Set-Cookie", cookieLine(DEVICE_COOKIE, admitted.renew, secure, COOKIE_MAX_AGE_S), { append: true });
+      return;
+    }
+    const { method, path: reqPath } = c.req;
+    if (reqPath === REGISTRATION && (method === "GET" || method === "POST")) return next();
+    if (method === "GET" && PUBLIC_FILES.has(reqPath)) return next();
+    logRemoteDenied(clientIp(c) ?? "?", `not registered (${peer.name})`, method, reqPath, 401);
+    c.header("Cache-Control", "no-store");
+    // Not 200: the service worker of a phone would keep this page in place of the app.
+    const mode = c.req.header("sec-fetch-mode");
+    const opensPage = method === "GET" && !reqPath.startsWith("/api/") && (mode ? mode === "navigate" : (c.req.header("accept") ?? "").includes("text/html"));
+    if (!opensPage) return c.json({ error: "등록하지 않은 기기입니다. Bridge를 새로 열어 등록해 주세요.", code: "device_unregistered" }, 401);
+    const { html, csp } = devicePage(peer.name, c.req.header("accept-language"), allowCommand);
+    c.header("Content-Security-Policy", csp);
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    return c.html(html, 401);
+  };
 
   // DNS rebinding 및 교차 포트/교차 사이트 CSRF 차단
   app.use("/api/*", async (c, next) => {
@@ -590,6 +765,73 @@ export function createApp(
     await next();
   });
 
+  // Which program is calling. Phones and other devices were checked above; on this Mac every process can connect.
+  // Never on a server that runs by itself: every program there would pass for the user.
+  const trustLocal = process.env.BRIDGE_TRUST_LOCAL === "1" && supervised === null;
+  // The Bridge app started this server: a window can exist, so only the window acts as the user for write requests.
+  const appManaged = Boolean(opts.appManaged) && !trustLocal;
+  const callers = opts.callers ?? (process.platform === "darwin" && !trustLocal ? new CallerLookup(runningAgents, { serverParentIsApp: appManaged }) : null);
+  const agentCalls = new WeakMap<Request, AgentScope>();
+  /** Set when an agent's program is calling, not the user. */
+  const agentOf = (c: Context): AgentScope | undefined => agentCalls.get(c.req.raw);
+  const onlyStops = async (c: Context): Promise<boolean> => {
+    if (c.req.method !== "POST") return false;
+    if (/^\/api\/threads\/[^/]+\/abort$/.test(c.req.path)) return true;
+    const answer = c.req.path.match(/^\/api\/threads\/([^/]+)\/permissions\/([^/]+)$/);
+    if (!answer) return false;
+    const body = (await c.req.json().catch(() => null)) as { optionId?: unknown } | null;
+    return orchestrator.isRefusal(decodeURIComponent(answer[1]), decodeURIComponent(answer[2]), body?.optionId);
+  };
+  /** Requests known to come from Bridge's own window on this Mac. Never set when it could not be told. */
+  const windowCalls = new WeakSet<Request>();
+  app.use("/api/*", async (c, next) => {
+    if (remotePeers.has(c.req.raw)) return next();
+    const socket = socketOf(c);
+    if (!callers || (!socket && !opts.callers)) {
+      if (trustLocal) windowCalls.add(c.req.raw);
+      return next();
+    }
+    const caller = await callers.of(socket ?? {});
+    const write = c.req.method !== "GET" && c.req.method !== "HEAD";
+    if (caller.kind === "user") {
+      if (caller.window) {
+        windowCalls.add(c.req.raw);
+        return next();
+      }
+      // A local program that is not the Bridge window (another app, a terminal, or one that renamed itself to look
+      // like an app) may read, but only the window changes approvals, permissions, settings, bots or schedules.
+      // Stopping a run and refusing a request are open to it: the Live Activity on this Mac has buttons for both, and
+      // neither gives an agent anything.
+      if (appManaged && write && !(await onlyStops(c))) {
+        logRemoteDenied("local", "not the Bridge window", c.req.method, c.req.path, 403);
+        return c.json({ error: NOT_THE_WINDOW }, 403);
+      }
+      return next();
+    }
+    if (caller.kind === "unknown") {
+      // It may be a program of a bot, which must not read more by making the check fail. Streams stay open once
+      // given, so they are refused too. The window asks again by itself (src/utils/refusedReads.ts).
+      if (!write && c.req.path === "/api/health") return next();
+      console.warn(`[agent-access] no answer from lsof or ps in time: ${c.req.method} ${c.req.path} not done`);
+      const error = "맥이 바빠 어느 프로그램의 요청인지 제때 확인하지 못해 처리하지 않았습니다. 잠시 뒤 다시 시도하면 됩니다.";
+      c.header("Retry-After", "3");
+      // A file preview loads as a page of its own: nobody else could ask again for it.
+      if (!write && c.req.header("sec-fetch-dest") === "iframe") {
+        return c.html(`<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3"><p style="font:13px system-ui;color:#888;margin:16px">맥이 바빠 잠시 뒤 다시 불러옵니다.</p>`, 503);
+      }
+      return c.json({ error, code: "caller_unknown" }, 503);
+    }
+    const scope = agentScope(db, caller, c.req.header("x-bridge-caller"));
+    const body = write ? await c.req.json().catch(() => ({})) : {};
+    const refused = refuseAgentCall(db, scope, c.req.method, c.req.path, body && typeof body === "object" ? (body as Record<string, unknown>) : {});
+    if (refused) {
+      console.warn(`[agent-access] refused ${c.req.method} ${c.req.path} from session ${scope.threadId ?? "?"}`);
+      return c.json({ error: refused }, 403);
+    }
+    agentCalls.set(c.req.raw, scope);
+    await next();
+  });
+
   const compactingThreads = new Map<string, CompactingInfo>();
   const getThreadCompacting = (threadId: string): CompactingInfo | null =>
     compactingThreads.get(threadId) ?? orchestrator.getCompactingInfo(threadId);
@@ -598,6 +840,71 @@ export function createApp(
     for (const tid of orchestrator.getCompactingThreadIds()) ids.add(tid);
     return Array.from(ids);
   };
+
+  // The device's side: a number to compare, then whether it was allowed. The rest of the page is server/device-page.ts.
+  app.post(REGISTRATION, (c) => {
+    const from = remotePeers.get(c.req.raw);
+    if (!from) return c.json({ error: "다른 기기에서만 쓸 수 있습니다." }, 400);
+    c.header("Cache-Control", "no-store");
+    if (from.deviceId) return c.json({ state: "registered" });
+    const res = db.devices.ask(from.peer, cookieValues(c.req.header("cookie"), TICKET_COOKIE)[0]);
+    const now = db.devices.now();
+    if (!res.ok) return c.json({ error: "지금은 번호를 받을 수 없습니다.", retryInMs: Math.max(0, res.retryAt - now) }, 429);
+    console.log(`[devices] ${from.peer.name} (${from.peer.os}) asks to be registered`);
+    c.header("Set-Cookie", cookieLine(TICKET_COOKIE, res.ticket, Boolean(socketOf(c)?.encrypted), 600), { append: true });
+    return c.json({ state: "waiting", code: res.code, expiresInMs: res.expiresAt - now });
+  });
+  app.get(REGISTRATION, (c) => {
+    const from = remotePeers.get(c.req.raw);
+    if (!from) return c.json({ error: "다른 기기에서만 쓸 수 있습니다." }, 400);
+    c.header("Cache-Control", "no-store");
+    if (from.deviceId) return c.json({ state: "registered" });
+    const res = db.devices.check(from.peer, cookieValues(c.req.header("cookie"), TICKET_COOKIE)[0]);
+    if (res.state !== "allowed") return c.json({ state: res.state });
+    const secure = Boolean(socketOf(c)?.encrypted);
+    c.header("Set-Cookie", cookieLine(DEVICE_COOKIE, res.secret, secure, COOKIE_MAX_AGE_S), { append: true });
+    c.header("Set-Cookie", cookieLine(TICKET_COOKIE, "", secure, 0), { append: true });
+    console.log(`[devices] ${from.peer.name} (${from.peer.os}) is registered`);
+    return c.json({ state: "registered" });
+  });
+
+  // The user's side. Looking is for every registered device, deciding for Bridge's window on this Mac alone.
+  const WINDOW_ONLY = "이 맥의 Bridge 앱 창에서만 할 수 있습니다. 앱 창에서도 이렇게 나오면 작업이 모두 끝난 뒤 앱을 종료했다가 다시 열어 주세요.";
+  const NOT_THE_WINDOW = "이 요청은 Bridge 앱 창에서만 할 수 있습니다. 맥의 다른 브라우저나 프로그램에서는 보기만 됩니다. 폰이나 등록한 기기에서는 됩니다.";
+  app.get("/api/devices", (c) => {
+    const here = windowCalls.has(c.req.raw);
+    c.header("Cache-Control", "no-store");
+    const now = db.devices.now();
+    return c.json({
+      devices: db.devices.list().map((d) => ({ ...d, current: d.id === remotePeers.get(c.req.raw)?.deviceId })),
+      canDecide: here,
+      onThisMac: !remotePeers.has(c.req.raw),
+      terminal: supervised,
+      requests: here ? db.devices.requests().map(({ expiresAt, ...r }) => ({ ...r, expiresInMs: expiresAt - now })) : [],
+    });
+  });
+  app.post("/api/devices/requests/:id/allow", async (c) => {
+    if (!windowCalls.has(c.req.raw)) return c.json({ error: WINDOW_ONLY }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { code?: unknown };
+    const res = db.devices.allow(c.req.param("id"), typeof body.code === "string" ? body.code : "");
+    if (res === "ok") return c.json({ ok: true });
+    if (res === "gone") return c.json({ error: "번호가 만료되었습니다. 기기에서 새 번호를 받아 주세요." }, 409);
+    return c.json({ error: res === "wrong" ? "번호가 다릅니다." : "번호가 여러 번 틀려 이 요청을 막았습니다." }, res === "wrong" ? 400 : 429);
+  });
+  app.post("/api/devices/requests/:id/refuse", (c) => {
+    if (!windowCalls.has(c.req.raw)) return c.json({ error: WINDOW_ONLY }, 403);
+    return db.devices.refuse(c.req.param("id")) ? c.json({ ok: true }) : c.json({ error: "이미 끝난 요청입니다." }, 409);
+  });
+  app.delete("/api/devices/:id", (c) => {
+    if (!windowCalls.has(c.req.raw)) return c.json({ error: WINDOW_ONLY }, 403);
+    const name = db.devices.list().find((d) => d.id === c.req.param("id"))?.name;
+    if (!db.devices.remove(c.req.param("id"))) return c.json({ error: "기기를 찾을 수 없습니다." }, 404);
+    console.log(`[devices] ${name} was removed`);
+    return c.json({ ok: true });
+  });
+
+  // Where the Mac app sends a request the user did not confirm by touch (electron/main.cjs): the page gets an answer.
+  app.all("/api/not-confirmed", (c) => c.json({ error: "지문으로 확인하지 않아 보내지 않았습니다.", code: "not_confirmed" }, 403));
 
   app.get("/api/health", (c) => {
     const mem = process.memoryUsage();
@@ -623,6 +930,13 @@ export function createApp(
       remoteHttpsUrl: remoteListenerState.httpsUrl,
       certValidTo: remoteListenerState.certValidTo,
       certError: lastCertError,
+      supervised: supervised !== null,
+      // The installer may ask running sessions to stop between two tools (SIGUSR2). Older servers would die of it.
+      canPause: getSettings().runs.autoResume,
+      pausing: orchestrator.pausing,
+      version: APP_VERSION,
+      commit: APP_COMMIT,
+      name: getSettings().macs.name,
     });
   });
 
@@ -647,11 +961,9 @@ export function createApp(
   });
 
   app.get("/api/usage", async (c) => {
-    const agyBin = path.join(os.homedir(), ".local/bin/agy");
     const agyQuota: Array<{ group: string; metric: string; remaining: string; resetAt: string }> = [];
     try {
-      const bin = fs.existsSync(agyBin) ? agyBin : "agy";
-      const { stdout } = await execFileAsync(bin, ["usage"], { timeout: 8000 });
+      const stdout = (await runAgyQuiet(resolveAgyBin(), ["usage"], 8000)).out;
       for (const line of stdout.split("\n")) {
         const parts = line.split("\t").map((s) => s.trim());
         if (parts.length >= 3 && parts[0] && parts[2]) {
@@ -681,14 +993,17 @@ export function createApp(
     agy: () => fetchAgyLimits({ runUsage: () => runAgyUsageCommand(resolveAgyBin()) }),
   });
   orchestrator.setUsageLimitsProvider(() => usageLimits.peek());
+  orchestrator.onProviderWorked = (provider) => usageLimits.worked(provider);
 
-  const decisionFlagsByThread = new Map<string, DecisionFlag[]>();
   const diagnosticsByThread = new Map<string, DiagnosticsReport>();
 
   // Remaining 5h / weekly plan usage for Claude and AGY (Gemini). Cached server-side; no tokens in the response.
   app.get("/api/usage/limits", async (c) => {
-    const report = await usageLimits.get(c.req.query("refresh") === "1");
-    return c.json(report);
+    const force = c.req.query("refresh") === "1";
+    const provider = c.req.query("provider");
+    // One at a time for the window: a slow one does not hold up the other.
+    if (provider === "claude" || provider === "agy") return c.json({ [provider]: await usageLimits.one(provider, force) });
+    return c.json(await usageLimits.get(force));
   });
 
   const CLI_VERSIONS_KEY = "cli_versions";
@@ -792,6 +1107,7 @@ export function createApp(
   const cleanupOldUploads = () => {
     try {
       const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      db.forgetUploadsBefore(new Date(cutoff).toISOString());
       for (const name of fs.readdirSync(uploadsDir)) {
         const full = path.join(uploadsDir, name);
         const st = fs.statSync(full);
@@ -833,8 +1149,10 @@ export function createApp(
       // Flush SSE headers immediately so mobile browsers transition EventSource to OPEN in 1 RTT
       await stream.writeSSE({ event: "ping", data: "{}" }).catch(cleanup);
       if (closed) return;
+      // Notices are for the user: they name sessions, bots and what came of their schedules.
+      const agent = agentOf(c) !== undefined;
       unsub = orchestrator.subscribeGlobal((ev) => {
-        if (closed) return;
+        if (closed || (agent && ev.type === "notify")) return;
         void stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) }).catch(cleanup);
       });
       timer = setInterval(() => {
@@ -851,6 +1169,24 @@ export function createApp(
         resolveDone = resolve;
       });
     });
+  });
+
+  // Speech from the message box. Programs of an agent are refused by refuseAgentCall: it costs money, and the text
+  // would pass for something the user said.
+  app.post("/api/voice/transcribe", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { threadId?: unknown; mime?: unknown; dataBase64?: unknown; lang?: unknown } | null;
+    const thread = typeof body?.threadId === "string" ? db.getThread(body.threadId) : undefined;
+    if (!thread) return c.json({ error: "세션을 찾을 수 없습니다." }, 404);
+    try {
+      const refused = voiceRefusal(db.isWorkThread(thread.id));
+      if (refused) throw voiceError(refused);
+      const audio = typeof body?.dataBase64 === "string" ? decodeUploadData(body.dataBase64) : null;
+      if (!audio) throw voiceError("bad_audio");
+      return c.json({ text: await transcribe(db, audio, String(body?.mime ?? ""), { lang: String(body?.lang ?? "") }) });
+    } catch (err) {
+      if (err instanceof VoiceError) return c.json({ error: err.message, code: err.code }, 422);
+      throw err;
+    }
   });
 
   app.post("/api/uploads", async (c) => {
@@ -888,6 +1224,7 @@ export function createApp(
         fs.writeFileSync(tmpIn, buf);
         await convertImageToJpegWithSips(tmpIn, outPath);
         const stat = fs.statSync(outPath);
+        db.nameUpload(filename, uploadShownName(body.name, ".jpg"));
         return c.json({
           filename,
           name: body.name,
@@ -914,6 +1251,7 @@ export function createApp(
     const fullPath = path.join(uploadsDir, filename);
     fs.writeFileSync(fullPath, buf);
     const storedSize = await downscaleUploadedImage(fullPath, ext, buf.length);
+    db.nameUpload(filename, uploadShownName(body.name, ext));
     return c.json({
       filename,
       name: body.name,
@@ -924,10 +1262,29 @@ export function createApp(
     });
   });
 
-  app.get("/api/uploads/:filename", (c) => {
+  /** `?w=600`: a smaller copy of a picture, when there is one worth sending. */
+  const smaller = async (c: Context, file: string): Promise<Response | null> => {
+    const wanted = Number(c.req.query("w") || 0);
+    const thumb = wanted > 0 ? await thumbnail(file, wanted).catch(() => null) : null;
+    if (!thumb) return null;
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = new Uint8Array(fs.readFileSync(thumb.file));
+    } catch {
+      // macOS empties the temporary folder when it likes. The original is still there.
+      return null;
+    }
+    const headers = { ETag: `"${thumb.tag}"`, "Cache-Control": "private, no-cache", "Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff" };
+    if (c.req.header("if-none-match") === headers.ETag) return new Response(null, { status: 304, headers });
+    return new Response(bytes, { headers: { ...headers, "Content-Type": "image/jpeg" } });
+  };
+
+  app.get("/api/uploads/:filename", async (c) => {
     const raw = path.basename(c.req.param("filename"));
     const full = path.join(uploadsDir, raw);
     if (!fs.existsSync(full)) return c.json({ error: "파일을 찾을 수 없습니다." }, 404);
+    const small = await smaller(c, full);
+    if (small) return small;
     const ext = path.extname(raw).toLowerCase();
     const mime =
       ext === ".png"
@@ -950,8 +1307,18 @@ export function createApp(
     });
   });
 
+  // Nothing new begins in a session while it is being deleted (merging, compacting, going on ...). Messages wait.
+  app.use("/api/threads/:id/*", async (c, next) => {
+    const id = c.req.param("id");
+    const what = c.req.path.split("/").slice(4).join("/");
+    if (c.req.method === "GET" || !what || what === "messages" || !deletingThreads.has(id)) return next();
+    return c.json({ error: ALREADY_DELETING }, 409);
+  });
+
   app.get("/api/projects", (c) => {
-    return c.json({ projects: db.listProjects() });
+    const botId = agentOf(c)?.botRoot?.bot_id;
+    const hideWork = botId && !db.isWorkBot(botId);
+    return c.json({ projects: db.listProjects().filter((p) => !hideWork || p.group_name !== "회사") });
   });
 
   app.post("/api/reorder", async (c) => {
@@ -1187,19 +1554,42 @@ export function createApp(
   app.delete("/api/projects/:id", async (c) => {
     const id = c.req.param("id");
     const project = db.getProject(id);
-    if (project) {
-      const threads = db.listThreads(id);
-      for (const t of threads) {
-        await orchestrator.abortAndWait(t.id);
-        orchestrator.cleanupThread(t.id);
-        lastRewindByThread.delete(t.id);
-        if (t.worktree_path) {
-          await removeThreadWorktree(project.cwd, t.worktree_path, t.worktree_branch);
-        }
+    if (!project) return c.json({ ok: true });
+    const refusal = async (stopped = false) => {
+      const users = db.listBots().filter((b) => b.project_id === id);
+      if (users.length > 0) {
+        return { error: `이 프로젝트를 쓰는 봇이 있습니다: ${users.map((b) => b.name).join(", ")}. 봇의 프로젝트를 바꾸거나 봇을 지운 뒤 제거해 주세요.` };
       }
+      return c.req.query("force") === "1" ? null : worktreeRefusal(project, db.listThreads(id), stopped);
+    };
+    const refused = await refusal();
+    if (refused) return c.json(refused, 409);
+    const stopped = new Set<string>();
+    const others = () => db.listThreads(id).filter((t) => !stopped.has(t.id));
+    try {
+      // Until they stand still they go on writing and may open further sessions: looked at again after that.
+      do {
+        for (let more = others(); more.length > 0; more = others()) {
+          if (more.some((t) => deletingThreads.has(t.id))) return c.json({ error: ALREADY_DELETING }, 409);
+          for (const t of more) stopped.add(t.id), deletingThreads.add(t.id);
+          await Promise.all(more.map((t) => stopForDeletion(t.id)));
+        }
+        const late = await refusal(true);
+        if (late) return c.json(late, 409);
+      } while (others().length > 0);
+      // The records first, at once: nothing can begin in a session that is gone, while its folder is taken away.
+      const threads = db.listThreads(id);
+      db.deleteProject(id);
+      for (const t of threads) forgetThread(t.id);
       orchestrator.cleanupProject(id);
+      for (const t of threads) {
+        if (t.worktree_path) await removeThreadWorktree(project.cwd, t.worktree_path, t.worktree_branch);
+      }
+    } finally {
+      for (const t of stopped) endDeletion(t);
     }
-    db.deleteProject(id);
+    orchestrator.emitGlobal({ type: "projects_changed", projectId: id });
+    orchestrator.emitGlobal({ type: "threads_changed" });
     return c.json({ ok: true });
   });
 
@@ -1232,14 +1622,23 @@ export function createApp(
   app.get("/api/projects/:id/claude-sessions", (c) => {
     const project = db.getProject(c.req.param("id"));
     if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
-    const sessions = listLocalClaudeSessions(project.cwd);
+    // A transcript is listed with its first message, which for a bot holds its role and memory.
+    const hidden = hiddenBots(db, agentOf(c));
+    const bots = db.listBots().filter((b) => hidden(b.id));
+    if (bots.length > 0 && (db.isWorkProject(project.id) || bots.some((b) => b.project_id === project.id))) return c.json({ sessions: [] });
+    const own = new Set(db.listThreads().filter((t) => hidden(t.bot_id)).map((t) => t.primary_sid));
+    const sessions = listLocalClaudeSessions(project.cwd).filter((s) => !own.has(s.sessionId));
     return c.json({ sessions });
   });
 
   app.get("/api/threads", (c) => {
     const projectId = c.req.query("projectId");
     const queues = messageQueue.byThread();
-    const threads = db.listThreads(projectId || undefined).map((t) => {
+    const botRoot = agentOf(c)?.botRoot;
+    const listed = db.listThreads(projectId || undefined).filter((t) => !botRoot || inBotTree(db, botRoot, t.id));
+    const hidden = hiddenBots(db, agentOf(c));
+    const threads = listed.map((t) => {
+      if (hidden(t.bot_id)) return { ...hiddenThread(t), running: orchestrator.isRunning(t.id), waitingApproval: orchestrator.hasPendingPermission(t.id), queued: [], subagents: [] };
       const running = orchestrator.isRunning(t.id);
       const liveMeta = running ? orchestrator.getLiveRunMeta(t.id) : { runStartedAt: null, liveTool: null };
       return {
@@ -1250,6 +1649,7 @@ export function createApp(
         liveTool: liveMeta.liveTool,
         queued: queues.get(t.id) ?? [],
         waitingApproval: orchestrator.hasPendingPermission(t.id),
+        nextScheduleAt: t.archived ? null : db.crons.nextAt(t.id),
         subagents: running ? orchestrator.getLiveSubagents(t.id) : [],
       };
     });
@@ -1285,6 +1685,24 @@ export function createApp(
       if (parent) parentThreadId = parent.id;
     }
 
+    // An agent does not choose more rights than the user's default for new sessions. Work handed on below a bot also
+    // never gets more than the session it comes from.
+    const agent = agentOf(c);
+    const above = agent && parentThreadId ? personalBotAbove(db, parentThreadId) : null;
+    if (above && !(agent?.threadId && inBotTree(db, above, agent.threadId)) && (db.isWorkProject(project.id) || (agent?.threadId && db.isWorkThread(agent.threadId)))) {
+      return c.json({ error: "회사 일을 개인 봇의 대화 아래에 둘 수 없습니다." }, 403);
+    }
+    const from = agent?.botRoot ? agent.thread : null;
+    if (from) {
+      const primary = isProvider(body.primary_provider) ? body.primary_provider : project.default_provider;
+      const refused = refuseHandOff(from, primary);
+      if (refused) return c.json({ error: refused }, 403);
+    }
+    const wantedMode = isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined;
+    const usual = getSettings().models.claudePermMode;
+    let permMode = agent ? narrowerMode(wantedMode ?? usual, usual) : wantedMode;
+    if (from) permMode = narrowerMode(permMode ?? usual, from.claude_perm_mode);
+
     let worktreePath: string | null = null;
     let worktreeBranch: string | null = null;
     if (body.use_worktree) {
@@ -1314,7 +1732,7 @@ export function createApp(
       auto_verify: body.auto_verify,
       allow_tests: body.allow_tests,
       verify_recipient: body.verify_recipient === "user" ? "user" : body.verify_recipient === "agent" ? "agent" : undefined,
-      claude_perm_mode: isClaudePermMode(body.claude_perm_mode) ? body.claude_perm_mode : undefined,
+      claude_perm_mode: permMode,
       pinned: body.pinned,
       parent_thread_id: parentThreadId,
       worktree_path: worktreePath,
@@ -1345,6 +1763,32 @@ export function createApp(
     }
   }
 
+  /**
+   * A turn for a client that asks for the rest when it is unfolded (`lean=1`, the iPhone app): counts in place of a
+   * finished turn's tools, no thinking. What a running turn does is shown as it goes, so its tools stay.
+   */
+  const leanTurn = (turn: TurnRecord) => {
+    const slim = { ...turn, thinking_text: "", has_thinking: turn.thinking_text.length > 0 };
+    if (turn.role === "user" || turn.role === "system" || turn.status === "running") return { ...slim, tool_events_json: stripToolDetails(turn.tool_events_json) };
+    let events: Array<{ status?: string }> = [];
+    try {
+      const parsed = JSON.parse(turn.tool_events_json || "[]");
+      if (Array.isArray(parsed)) events = parsed;
+    } catch {
+      // shown as a turn without tools
+    }
+    return { ...slim, tool_events_json: "[]", tool_count: events.length, tool_errors: events.filter((e) => e?.status === "error").length };
+  };
+
+  /** What `lean=1` left out of one turn. */
+  app.get("/api/threads/:id/turns/:turnId", (c) => {
+    const turn = db.getTurn(c.req.param("turnId"));
+    if (!turn || turn.thread_id !== c.req.param("id")) return c.json({ error: "이 메시지를 찾을 수 없습니다." }, 404);
+    const live = turn.status === "running" ? orchestrator.getLiveTurnOverlay(turn.id) : undefined;
+    const now = { ...turn, ...(live ?? {}) };
+    return c.json({ turn: { ...now, tool_events_json: stripToolDetails(now.tool_events_json) } });
+  });
+
   app.get("/api/threads/:id", (c) => {
     const id = c.req.param("id");
     const thread = db.getThread(id);
@@ -1353,6 +1797,20 @@ export function createApp(
     const rawLimit = Number(c.req.query("turnLimit"));
     const hasLimit = Number.isInteger(rawLimit) && rawLimit > 0;
     const boundedLimit = hasLimit ? Math.min(rawLimit, 5000) : 0;
+    const lean = c.req.query("lean") === "1";
+    // Older turns, a page at a time. Only the turns: everything else about the session is in the first answer.
+    const before = c.req.query("before");
+    if (before) {
+      const page = db.listTurnsBefore(id, before, boundedLimit || 60);
+      return c.json({
+        turns: page.turns.map((t) => {
+          // A message sent into a running turn leaves that turn above it.
+          const now = t.status === "running" ? { ...t, ...(orchestrator.getLiveTurnOverlay(t.id) ?? {}) } : t;
+          return lean ? leanTurn(now) : { ...now, tool_events_json: stripToolDetails(now.tool_events_json) };
+        }),
+        hasMoreTurns: page.hasMore,
+      });
+    }
     const turnPage = hasLimit
       ? db.listRecentTurns(id, boundedLimit)
       : (() => {
@@ -1361,6 +1819,7 @@ export function createApp(
         })();
     const turns = turnPage.turns.map((t) => {
       const base = t.status === "running" ? { ...t, ...(orchestrator.getLiveTurnOverlay(t.id) ?? {}) } : t;
+      if (lean) return leanTurn(base);
       return {
         ...base,
         tool_events_json: stripToolDetails(base.tool_events_json),
@@ -1383,7 +1842,9 @@ export function createApp(
       handoffs,
       links: db.listSessionLinks(id),
       pendingPermissions: orchestrator.getPendingPermissions(id),
-      decisionFlags: decisionFlagsByThread.get(id) ?? [],
+      interruption: db.resume.view(id),
+      // Read by windows from before 12/25. Always empty.
+      decisionFlags: [],
       surfaces: db.listSurfaces(id),
       watchdogAlert: orchestrator.getWatchdogAlert(id),
       diagnostics: diagnosticsByThread.get(id) ?? null,
@@ -1554,7 +2015,7 @@ export function createApp(
     const compacting = compactingThreads.has(id);
     const canSteer = wasRunning && orchestrator.canSteer(id, "primary");
 
-    if (compacting || (wasRunning && !canSteer)) {
+    if (compacting || (wasRunning && !canSteer) || (!wasRunning && orchestrator.pausing)) {
       const queued = messageQueue.enqueue(id, {
         prompt,
         target: "primary",
@@ -1587,22 +2048,10 @@ export function createApp(
     return c.json({ ok: true, surface: updated, dispatched: true, queued: false, steered: canSteer }, 202);
   });
 
-  app.post("/api/threads/:id/decision-flags/dismiss", async (c) => {
-    const id = c.req.param("id");
-    const thread = db.getThread(id);
-    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
-    const body = (await c.req.json().catch(() => ({}))) as { flagId?: string };
-    const flagId = typeof body.flagId === "string" && body.flagId.trim() ? body.flagId.trim() : null;
-    if (!flagId) {
-      decisionFlagsByThread.delete(id);
-    } else {
-      const remaining = (decisionFlagsByThread.get(id) ?? []).filter((f) => f.id !== flagId);
-      if (remaining.length === 0) decisionFlagsByThread.delete(id);
-      else decisionFlagsByThread.set(id, remaining);
-    }
-    const nextFlags = decisionFlagsByThread.get(id) ?? [];
-    orchestrator.emitDecisionFlags(id, nextFlags);
-    return c.json({ ok: true, decisionFlags: nextFlags });
+  /** Asked by phone apps and windows from before 12/25; there is nothing left to dismiss. */
+  app.post("/api/threads/:id/decision-flags/dismiss", (c) => {
+    if (!db.getThread(c.req.param("id"))) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    return c.json({ ok: true, decisionFlags: [] });
   });
 
   // Called by the bridge MCP server after a spawn/send/close succeeded: :id is the calling session. The line is
@@ -1782,8 +2231,10 @@ export function createApp(
       archived: typeof body.archived === "boolean" ? (body.archived ? 1 : 0) : undefined,
     });
     if (!updated) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (updated.primary_provider !== existing.primary_provider) forgetCut(id);
     orchestrator.emitThreadUpdated(updated);
-    return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) } });
+    const shown = updated && hiddenBots(db, agentOf(c))(updated.bot_id) ? hiddenThread(updated) : updated;
+    return c.json({ thread: { ...shown, running: orchestrator.isRunning(id) } });
   });
 
   app.post("/api/threads/:id/auto-title", async (c) => {
@@ -1854,46 +2305,70 @@ export function createApp(
     return c.json(result);
   });
 
+  /** The answer to a deletion that would lose work kept nowhere else. Null when there is none. */
+  const worktreeRefusal = async (project: ProjectRecord, threads: ThreadRecord[], stopped: boolean) => {
+    const trees = threads.flatMap((t) => (t.worktree_path ? [{ path: t.worktree_path, branch: t.worktree_branch }] : []));
+    if (trees.length === 0) return null;
+    const loss = await getWorktreeLoss(project.cwd, trees);
+    // One that would not stop in time may still write.
+    if (stopped && threads.some((t) => t.worktree_path && (orchestrator.isRunning(t.id) || compactingThreads.has(t.id)))) loss.unchecked = true;
+    if (!loss.unchecked && loss.changedFiles === 0 && loss.unmergedCommits === 0) return null;
+    const known = `워크트리에 커밋하지 않은 파일 ${loss.changedFiles}개, 병합하지 않은 커밋 ${loss.unmergedCommits}개가 있습니다.`;
+    return { error: loss.unchecked ? "워크트리에 남은 변경을 다 확인하지 못했습니다." : known, code: "worktree_dirty", ...loss };
+  };
+
+  const stopForDeletion = async (id: string) => {
+    await orchestrator.abortAndWait(id, 15_000);
+    const compaction = compactPromises.get(id);
+    if (compaction) {
+      compactAborts.get(id)?.abort();
+      await Promise.race([compaction, new Promise((r) => setTimeout(r, 15_000))]);
+    }
+  };
+  /** What was sent meanwhile goes on, should the session have been kept. */
+  const endDeletion = (id: string) => {
+    if (deletingThreads.delete(id) && db.getThread(id)) messageQueue.drain(id);
+  };
+  const forgetThread = (id: string) => {
+    orchestrator.cleanupThread(id);
+    lastRewindByThread.delete(id);
+  };
+
   app.delete("/api/threads/:id", async (c) => {
     const id = c.req.param("id");
     const thread = db.getThread(id);
     const project = thread?.worktree_path ? db.getProject(thread.project_id) : undefined;
-    if (thread?.worktree_path && project && c.req.query("force") !== "1") {
-      const loss = await getWorktreeLoss(project.cwd, thread.worktree_path, thread.worktree_branch);
-      if (loss.changedFiles > 0 || loss.unmergedCommits > 0) {
-        return c.json(
-          {
-            error: `워크트리에 커밋하지 않은 파일 ${loss.changedFiles}개, 병합하지 않은 커밋 ${loss.unmergedCommits}개가 있습니다.`,
-            code: "worktree_dirty",
-            ...loss,
-          },
-          409
-        );
-      }
-    }
+    const refusal = async (stopped: boolean) => (thread && project && c.req.query("force") !== "1" ? worktreeRefusal(project, [thread], stopped) : null);
+    const refused = await refusal(false);
+    if (refused) return c.json(refused, 409);
+    if (deletingThreads.has(id)) return c.json({ error: ALREADY_DELETING }, 409);
     // Queued messages must not start a turn while the run or the compaction below is winding down.
     deletingThreads.add(id);
     try {
-      await orchestrator.abortAndWait(id, 15_000);
-      const compaction = compactPromises.get(id);
-      if (compaction) {
-        compactAborts.get(id)?.abort();
-        await Promise.race([compaction, new Promise((r) => setTimeout(r, 15_000))]);
-      }
-      orchestrator.cleanupThread(id);
-      lastRewindByThread.delete(id);
+      await stopForDeletion(id);
+      // It may have written until it stood still.
+      const late = await refusal(true);
+      if (late) return c.json(late, 409);
+      db.deleteThread(id);
+      forgetThread(id);
       if (thread?.worktree_path && project) {
         await removeThreadWorktree(project.cwd, thread.worktree_path, thread.worktree_branch);
       }
-      db.deleteThread(id);
     } finally {
-      deletingThreads.delete(id);
+      endDeletion(id);
     }
     orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
     return c.json({ ok: true });
   });
 
   const deletingThreads = new Set<string>();
+  const ALREADY_DELETING = "이미 지우는 중입니다.";
+
+  /** The conversation it belonged to is gone: a new or shorter one must not be told to go on. */
+  const forgetCut = (threadId: string) => {
+    if (!orchestrator.isRunning(threadId) && orchestrator.giveUpCut(threadId)) messageQueue.drain(threadId);
+  };
+  const REPLACING = "앱을 바꾸는 중입니다. 새 앱이 켜진 뒤 다시 시도해 주세요.";
 
   /** Sends now. If the message is refused before it becomes a turn, it goes to the front of the queue, never lost. */
   const sendOrRequeue = (msg: QueuedMessage, opts: { steer: boolean; interrupt: boolean; maxRounds?: number }) => {
@@ -1907,17 +2382,100 @@ export function createApp(
         steer: opts.steer,
         interrupt: opts.interrupt,
         sourceThreadId: msg.sourceThreadId,
+        sourceKind: isConnectorId(msg.source) ? msg.source : undefined,
         onAccepted: () => {
           accepted = true;
         },
       })
       .catch((err) => {
         console.error("[orchestrator] sendUserMessage error:", err);
-        if (accepted || deletingThreads.has(msg.threadId) || !db.getThread(msg.threadId)) return;
+        // Also while it is being deleted: it may yet be kept.
+        if (accepted || !db.getThread(msg.threadId)) return;
         messageQueue.restoreFront(msg);
         messageQueue.clearHold(msg.threadId);
         messageQueue.drain(msg.threadId);
       });
+  };
+
+  /**
+   * Another session asked for its message to go into the running turn, but the turn could not take it yet (starting,
+   * an approval is open). Keep trying; if the turn ends first, the queue sends it as usual.
+   */
+  const joinWhenPossible = (threadId: string, queueId: string, canJoin: () => boolean) => {
+    const timer = setInterval(() => {
+      try {
+        if (!messageQueue.list(threadId).some((m) => m.id === queueId)) return clearInterval(timer);
+        if (!canJoin()) return;
+        clearInterval(timer);
+        const msg = messageQueue.take(threadId, queueId);
+        if (!msg) return;
+        messageQueue.notifyDelivered(msg);
+        sendOrRequeue(msg, { steer: true, interrupt: false });
+      } catch (err) {
+        clearInterval(timer);
+        console.warn(`[messages] delayed steer stopped for ${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }, 1000);
+    timer.unref?.();
+  };
+
+  /** Every message to a session goes through here: from the app, another session, a schedule's caller or a connector. */
+  const submitMessage = (
+    id: string,
+    input: {
+      prompt: string;
+      target?: "primary" | "verifier";
+      attachments?: string[];
+      autoVerify?: boolean | null;
+      source: QueuedMessage["source"];
+      sourceThreadId?: string | null;
+      steer?: boolean;
+      interrupt?: boolean;
+      maxRounds?: number;
+    }
+  ) => {
+    const { prompt, source, target = "primary", attachments, autoVerify = null, sourceThreadId = null } = input;
+    const wasRunning = orchestrator.isRunning(id);
+    const willInterrupt = Boolean(wasRunning && input.interrupt);
+    // Another session's message waits while the user is being asked something; the user's own does not.
+    const canJoin = () => !deletingThreads.has(id) && orchestrator.canSteer(id, target) && !(sourceThreadId && orchestrator.hasPendingPermission(id));
+    const canSteer = Boolean(!willInterrupt && input.steer && canJoin());
+    lastRewindByThread.delete(id);
+
+    // Busy (a turn that cannot take a steer, or a compaction): hold the message on the server and send it when the
+    // session goes idle. Replaces the old 409 and the single "after compaction" slot.
+    const compacting = compactingThreads.has(id);
+    // Work that was cut off lies there: only the user's own words come before it.
+    const behindCut = Boolean(sourceThreadId) && db.resume.isOpen(id);
+    // A session that is being deleted may yet be kept: nothing goes into its last run.
+    if (deletingThreads.has(id) || (wasRunning && !canSteer && !willInterrupt) || (!wasRunning && (compacting || orchestrator.pausing || behindCut))) {
+      const queued = messageQueue.enqueue(id, { prompt, target, attachments, autoVerify, source, sourceThreadId });
+      if (sourceThreadId && input.steer && !queued.dispatched) joinWhenPossible(id, queued.message.id, canJoin);
+      return {
+        accepted: true,
+        queued: !queued.dispatched,
+        position: queued.dispatched ? 0 : queued.position,
+        queueId: queued.message.id,
+        steered: false,
+        interrupted: false,
+        afterCompact: compacting,
+      };
+    }
+    sendOrRequeue(
+      {
+        id: crypto.randomUUID(),
+        threadId: id,
+        prompt,
+        target,
+        attachments: attachments ?? [],
+        autoVerify,
+        source,
+        sourceThreadId,
+        createdAt: new Date().toISOString(),
+      },
+      { steer: canSteer, interrupt: willInterrupt, maxRounds: input.maxRounds }
+    );
+    return { accepted: true, queued: false, steered: wasRunning && canSteer, interrupted: willInterrupt, afterCompact: false };
   };
 
   // A phone on a slow link can time out after the server already took its message; the retry carries the same
@@ -1962,59 +2520,30 @@ export function createApp(
     }
     const targetRole = body.target ?? "primary";
     const attachments = Array.isArray(body.attachments)
-      ? body.attachments.filter((x): x is string => typeof x === "string")
+      ? // Paths go into the prompt one per line: a line break in one would start text that looks like the user's.
+        body.attachments.filter((x): x is string => typeof x === "string" && !/[\r\n\u2028\u2029]/.test(x))
       : undefined;
-    const sourceThreadId =
-      typeof body.sourceThreadId === "string" && body.sourceThreadId !== id && db.getThread(body.sourceThreadId)
-        ? body.sourceThreadId
-        : null;
-    const wasRunning = orchestrator.isRunning(id);
-    const willInterrupt = Boolean(wasRunning && body.interrupt);
-    const canSteer = Boolean(!willInterrupt && body.steer && orchestrator.canSteer(id, targetRole));
-    lastRewindByThread.delete(id);
-
-    // Busy (a turn that cannot take a steer, or a compaction): hold the message on the server and send it when the
-    // session goes idle. Replaces the old 409 and the single "after compaction" slot.
-    const compacting = compactingThreads.has(id);
-    if ((wasRunning && !canSteer && !willInterrupt) || (!wasRunning && compacting)) {
-      const queued = messageQueue.enqueue(id, {
-        prompt,
-        target: targetRole,
-        attachments,
-        autoVerify: typeof body.autoVerify === "boolean" ? body.autoVerify : null,
-        source: sourceThreadId ? "session" : "user",
-        sourceThreadId,
-      });
-      const queuedReply = {
-        accepted: true,
-        queued: !queued.dispatched,
-        position: queued.dispatched ? 0 : queued.position,
-        queueId: queued.message.id,
-        steered: false,
-        interrupted: false,
-        afterCompact: compacting,
-      };
-      rememberSend(dedupeKey, queuedReply);
-      return c.json(queuedReply, 202);
+    // An agent's message carries its own session, whatever the request says: it cannot pass for the user's.
+    const claimed = agentOf(c)?.threadId ?? body.sourceThreadId;
+    const sourceThreadId = typeof claimed === "string" && claimed !== id && db.getThread(claimed) ? claimed : null;
+    if (sourceThreadId && db.isWorkThread(sourceThreadId)) {
+      if (personalBotAbove(db, id)) {
+        return c.json({ error: "회사 일이 들어온 세션에서는 이 봇의 대화와 그 하위 세션에 직접 보낼 수 없습니다. bridge_ask_bot으로 따로 맡겨 주세요." }, 403);
+      }
+      db.markWork(id);
     }
-
-    const reply = { accepted: true, queued: false, steered: wasRunning && canSteer, interrupted: willInterrupt, afterCompact: false };
+    const reply = submitMessage(id, {
+      prompt,
+      target: targetRole,
+      attachments,
+      autoVerify: typeof body.autoVerify === "boolean" ? body.autoVerify : null,
+      source: sourceThreadId ? "session" : "user",
+      sourceThreadId,
+      steer: Boolean(body.steer),
+      interrupt: Boolean(body.interrupt),
+      maxRounds: body.maxRounds,
+    });
     rememberSend(dedupeKey, reply);
-    sendOrRequeue(
-      {
-        id: crypto.randomUUID(),
-        threadId: id,
-        prompt,
-        target: targetRole,
-        attachments: attachments ?? [],
-        autoVerify: typeof body.autoVerify === "boolean" ? body.autoVerify : null,
-        source: sourceThreadId ? "session" : "user",
-        sourceThreadId,
-        createdAt: new Date().toISOString(),
-      },
-      { steer: canSteer, interrupt: willInterrupt, maxRounds: body.maxRounds }
-    );
-
     return c.json(reply, 202);
   });
 
@@ -2040,6 +2569,10 @@ export function createApp(
     if (!running && compactingThreads.has(id)) {
       messageQueue.restoreFront(msg);
       return c.json({ error: "압축이 끝나면 대기 메시지가 순서대로 전송됩니다." }, 409);
+    }
+    if (!running && orchestrator.pausing) {
+      messageQueue.restoreFront(msg);
+      return c.json({ error: "앱을 바꾸는 중입니다. 새 앱이 켜지면 보냅니다." }, 409);
     }
     const canSteer = running && body.mode !== "interrupt" && orchestrator.canSteer(id, msg.target);
     messageQueue.clearHold(id);
@@ -2073,6 +2606,7 @@ export function createApp(
       prevVerifierSid: rewound.prevVerifierSid,
     });
     pruneRewindSnapshots();
+    forgetCut(id);
     orchestrator.emitThreadUpdated(rewound.thread);
     orchestrator.emitGlobal({ type: "threads_changed", threadId: id });
     return c.json({
@@ -2130,6 +2664,7 @@ export function createApp(
       return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
     }
     if (compactingThreads.has(id)) return c.json({ error: "압축이 끝난 뒤 다시 시도해 주세요." }, 409);
+    if (orchestrator.pausing) return c.json({ error: REPLACING }, 409);
     void orchestrator.handoffTurn(id, body.fromTurnId, body.target, body.note).catch((err) => {
       console.error("[orchestrator] handoff error:", err);
     });
@@ -2149,10 +2684,55 @@ export function createApp(
       return c.json({ error: "이미 실행 중인 작업이 있습니다." }, 409);
     }
     if (compactingThreads.has(id)) return c.json({ error: "압축이 끝난 뒤 다시 시도해 주세요." }, 409);
+    if (orchestrator.pausing) return c.json({ error: REPLACING }, 409);
     void orchestrator.retryTurn(id, body.turnId).catch((err) => {
       console.error("[orchestrator] retry error:", err);
     });
     return c.json({ accepted: true }, 202);
+  });
+
+  /** One at a time for a session: each reads the whole conversation. One whose asker has left no longer counts. */
+  const asking = new Map<string, AbortSignal>();
+  app.post("/api/threads/:id/aside", async (c) => {
+    const id = c.req.param("id");
+    const thread = db.getThread(id);
+    if (!thread) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const { question } = (await c.req.json().catch(() => ({}))) as { question?: unknown };
+    const text = typeof question === "string" ? question.trim() : "";
+    if (!text) return c.json({ error: "/btw 뒤에 물어볼 말을 적어 주세요." }, 400);
+    if (text.length > ASIDE_MAX_CHARS) return c.json({ error: `곁가지 질문은 ${ASIDE_MAX_CHARS}자까지 물을 수 있습니다.` }, 400);
+    if (thread.primary_provider === "codex") return c.json({ error: "Codex 세션에는 옆에서 물을 수 없습니다." }, 409);
+    // Ends when the connection does: closed on the phone or in the window.
+    const left = c.req.raw.signal;
+    const taken = () => asking.get(id)?.aborted === false;
+    // A question put in the place of another can come before the news that the other was left.
+    for (let i = 0; i < 20 && taken(); i++) await new Promise((r) => setTimeout(r, 50));
+    if (taken()) return c.json({ error: "앞의 곁가지 질문에 답하는 중입니다." }, 409);
+    asking.set(id, left);
+    try {
+      const cwd = thread.worktree_path || db.getProject(thread.project_id)?.cwd || os.homedir();
+      const answer = await (thread.primary_provider === "agy"
+        ? askAgyAside(thread.primary_sid, cwd, thread.primary_model, text, left)
+        : askClaudeAside(id, thread.primary_sid, text, left));
+      return c.json({ answer });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, err instanceof AsideError ? 409 : 500);
+    } finally {
+      if (asking.get(id) === left) asking.delete(id);
+    }
+  });
+
+  app.get("/api/threads/:id/resume", (c) => c.json({ interruption: db.resume.view(c.req.param("id")) }));
+  app.post("/api/threads/:id/resume", (c) => {
+    const res = db.resume.resumeNow(c.req.param("id"));
+    if (res === "ok") return c.json({ ok: true });
+    return c.json({ error: res === "gone" ? "이어서 할 작업이 없습니다." : "지금은 이 세션이 바빠 이어 갈 수 없습니다." }, 409);
+  });
+  app.delete("/api/threads/:id/resume", (c) => {
+    const id = c.req.param("id");
+    const dropped = orchestrator.giveUpCut(id);
+    if (dropped) messageQueue.drain(id);
+    return c.json({ ok: dropped });
   });
 
   app.post("/api/threads/:id/abort", (c) => {
@@ -2201,6 +2781,7 @@ export function createApp(
       status: "done",
       round: 0,
     });
+    if (role !== "verifier") forgetCut(id);
     orchestrator.emitThreadUpdated(updated);
     orchestrator.emitTurnCreated(id, clearTurn);
     return c.json({ thread: { ...updated, running: orchestrator.isRunning(id) }, clearTurn });
@@ -2209,7 +2790,7 @@ export function createApp(
   // A stuck /compact must not hold the session (and messages queued behind it) for the 180-minute turn timeout.
   const COMPACT_TIMEOUT_MS = 10 * 60_000;
   const idleCompactAttempted = new Map<string, string>();
-  orchestrator.setExtraBusyCheck((tid) => compactingThreads.has(tid));
+  orchestrator.setExtraBusyCheck((tid) => compactingThreads.has(tid) || deletingThreads.has(tid));
 
   async function performThreadCompact(
     id: string,
@@ -2234,6 +2815,7 @@ export function createApp(
     const sid = role === "verifier" ? thread.verifier_sid : thread.primary_sid;
     const focus = typeof opts?.focus === "string" ? opts.focus.trim() : "";
 
+    if (deletingThreads.has(id)) return { ok: false, status: 409, error: ALREADY_DELETING };
     if (!sid) {
       return {
         ok: false,
@@ -2346,6 +2928,8 @@ export function createApp(
           claudePermMode: thread.claude_perm_mode,
           extraDirs,
           projectInstructions: (project.instructions || "").trim() || undefined,
+          // The process stays open afterwards, and the session's schedules run in it.
+          ...(role === "primary" ? orchestrator.scheduleHooks(id) : {}),
           signal,
         });
         if (!db.getThread(id)) return deletedMeanwhile;
@@ -2434,7 +3018,8 @@ export function createApp(
       remove: (qid) => db.deleteQueuedMessage(qid),
       minSeq: () => db.minQueuedSeq(),
     },
-    isBusy: (tid) => orchestrator.isRunning(tid) || compactingThreads.has(tid),
+    // What was cut off comes first: a queued message would take its place.
+    isBusy: (tid) => orchestrator.isRunning(tid) || compactingThreads.has(tid) || orchestrator.pausing || db.resume.isOpen(tid),
     canReceive: (tid) => {
       const t = db.getThread(tid);
       return Boolean(t && !t.archived && !deletingThreads.has(tid));
@@ -2447,6 +3032,7 @@ export function createApp(
           autoVerify: msg.autoVerify ?? undefined,
           attachments: msg.attachments,
           sourceThreadId: msg.sourceThreadId,
+          sourceKind: isConnectorId(msg.source) ? msg.source : undefined,
         })
         .catch((err) => {
           console.error("[message-queue] queued run error:", err);
@@ -2460,25 +3046,80 @@ export function createApp(
     },
     log: (msg) => console.warn(msg),
   });
+  db.resume.hold = () => orchestrator.pausing;
+  db.resume.start({
+    enabled: () => getSettings().runs.autoResume,
+    thread: (id) => {
+      const t = db.getThread(id);
+      return t && !t.archived && !deletingThreads.has(id) ? { hasSession: Boolean(t.primary_sid), provider: t.primary_provider } : null;
+    },
+    isBusy: (id) => orchestrator.isRunning(id) || compactingThreads.has(id),
+    limits: () => usageLimits.peek(),
+    freshLimits: (provider) => usageLimits.fresh(provider),
+    start: (id, prompt, i) => orchestrator.resumeRun(id, prompt, i),
+    onChange: (id) => orchestrator.emitInterruption(id, db.resume.view(id)),
+    onOffered: (i) => orchestrator.onResumeOffered(i),
+  });
+  db.crons.start({
+    thread: (id) => {
+      const t = db.getThread(id);
+      return t && !t.archived && !deletingThreads.has(id) && t.primary_provider === "claude" ? { sessionId: t.primary_sid } : null;
+    },
+    isLive: hasLiveClaudeWorker,
+    isBusy: (id) => orchestrator.isRunning(id) || compactingThreads.has(id) || orchestrator.hasPendingPermission(id),
+    isCut: (id) => db.resume.get(id) !== null,
+    hold: () => orchestrator.pausing,
+    open: (id) => orchestrator.openForSchedule(id),
+    onMissed: (id, text) => orchestrator.onCronsMissed(id, text),
+    onChange: (id) => orchestrator.emitGlobal({ type: "threads_changed", threadId: id }),
+  });
+  // The rest of what the last server left undone: reports nobody had read, and messages sent while it was ending.
+  const LEFT = "left_for_next_start";
+  try {
+    const left = JSON.parse(db.getSetting(LEFT) ?? "{}") as { reports?: ChildReport[]; pausedAt?: string };
+    if (left.reports?.length || left.pausedAt) db.setSetting(LEFT, "{}");
+    for (const r of left.reports ?? []) orchestrator.parentReports.enqueue(r);
+    if (left.pausedAt) {
+      for (const [tid, list] of messageQueue.byThread()) {
+        const late = list.filter((m) => m.createdAt >= left.pausedAt!);
+        if (late.length === 0) continue;
+        if (late.length === list.length) {
+          messageQueue.clearHold(tid);
+          messageQueue.drain(tid);
+        } else if (!db.resume.isOpen(tid)) {
+          // Older ones were left lying by the user. This one would have started a run at once.
+          const msg = messageQueue.take(tid, late[0].id);
+          if (msg) sendOrRequeue(msg, { steer: false, interrupt: false });
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[resume] nothing taken over from the last start: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  orchestrator.pauseEndListeners.add(() => {
+    for (const tid of messageQueue.byThread().keys()) messageQueue.drain(tid);
+  });
+  // Also for a server that dies: a report nobody has read is written down as soon as it waits.
+  orchestrator.parentReports.onChange = () => {
+    if (db.resume.closing) return;
+    try {
+      db.setSetting(LEFT, JSON.stringify({ reports: orchestrator.parentReports.all() }));
+    } catch (err) {
+      console.warn(`[resume] reports not written down: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  /** Before the runs are ended: what is written down from here on is what the next start reads. */
+  const leaveForNextStart = () => {
+    const pausedAt = orchestrator.pausedSince;
+    db.setSetting(LEFT, JSON.stringify({ reports: orchestrator.parentReports.all(), ...(pausedAt ? { pausedAt } : {}) }));
+    db.resume.closing = true;
+    db.resume.stop();
+    db.crons.stop();
+    orchestrator.endPauseTimer();
+  };
   // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the
   // queue then drains when that compaction ends (performThreadCompact's finally).
   orchestrator.addRunFinishedListener((threadId, _turn, aborted) => messageQueue.onRunFinished(threadId, aborted));
-  // Lightweight turn-end decision flagging: surfaces silent scope reductions, workarounds, and unverified claims.
-  orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
-    if (aborted || !lastTurn || lastTurn.status !== "done" || lastTurn.role !== "primary") return;
-    const flags = detectDecisionFlags({
-      turnId: lastTurn.id,
-      response: lastTurn.response,
-      toolEventsJson: lastTurn.tool_events_json,
-    });
-    if (flags.length > 0) {
-      decisionFlagsByThread.set(threadId, flags);
-    } else {
-      decisionFlagsByThread.delete(threadId);
-    }
-    orchestrator.emitDecisionFlags(threadId, flags);
-  });
-
   // Post-turn lightweight static diagnostics (tsc / go vet / ruff) when working tree files changed.
   orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
     if (process.env.NODE_TEST_CONTEXT) return;
@@ -2502,7 +3143,7 @@ export function createApp(
   orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
     if (aborted || !lastTurn || lastTurn.status !== "done") return;
     const thread = db.getThread(threadId);
-    if (!thread) return;
+    if (!thread || !orchestrator.noticeFilter(threadId, "done", lastTurn)) return;
     emitLocalNotification({
       event: "done",
       threadId,
@@ -2523,14 +3164,80 @@ export function createApp(
   });
 
   app.get("/api/push/status", (c) => {
-    const subs = listSubscriptions().map((s) => ({ endpoint: s.endpoint, label: s.label ?? "", createdAt: s.createdAt }));
-    return c.json({ publicKey: vapidPublicKey(), subscriptions: subs });
+    const subs = listSubscriptions().map((s) => ({ endpoint: s.endpoint, label: s.label ?? "", createdAt: s.createdAt, deviceKnown: Boolean(s.deviceId) }));
+    const devices = new Map(db.devices.list().map((d) => [d.id, d.name]));
+    return c.json({
+      publicKey: vapidPublicKey(),
+      subscriptions: subs,
+      apps: phones().map((p) => ({ name: devices.get(p.deviceId) ?? "", createdAt: p.createdAt })),
+      // The app on the phone this browser runs on gets the pushes, its browsers rest.
+      appOnThisDevice: hasPhone(remotePeers.get(c.req.raw)?.deviceId),
+    });
+  });
+
+  // The iPhone app. Only from a registered phone itself, and only for that phone: not from this Mac, where agents run.
+  const phoneOf = (c: Context): string | null => {
+    const from = remotePeers.get(c.req.raw);
+    return from?.peer.os === "iOS" ? from.deviceId : null;
+  };
+  const NOT_A_PHONE = { error: "등록한 폰의 앱에서만 쓸 수 있습니다." };
+  const NO_RELAY = { error: "맥의 Bridge에 알림을 보낼 서버가 아직 연결되지 않았습니다.", code: "push_unavailable" };
+  app.get("/api/push/app", (c) => c.json({ available: phonePushAvailable(), registered: hasPhone(phoneOf(c)) }));
+
+  app.post("/api/push/app", async (c) => {
+    const deviceId = phoneOf(c);
+    if (!deviceId) return c.json(NOT_A_PHONE, 400);
+    if (!phonePushAvailable()) return c.json(NO_RELAY, 503);
+    const body = (await c.req.json().catch(() => null)) as { token?: unknown; env?: unknown } | null;
+    if (!addPhone(deviceId, body?.token, body?.env)) return c.json({ error: "토큰이나 env가 올바르지 않습니다." }, 400);
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/push/app", (c) => {
+    const deviceId = phoneOf(c);
+    if (!deviceId) return c.json(NOT_A_PHONE, 400);
+    // The lock screen is a switch of its own and stays as it is.
+    removePhone(deviceId);
+    return c.json({ ok: true });
+  });
+
+  // The lock screen of the phone. The app puts it up and takes it down; while it is closed, this Mac goes on (phone-live.ts).
+  app.get("/api/push/app/live", async (c) => {
+    const available = await liveAvailable();
+    // Not "no": the app would take down what is there.
+    if (available === null) return c.json({ error: "알림을 보낼 서버가 지금 답하지 않습니다.", code: "push_unreachable" }, 503);
+    return c.json({ available });
+  });
+
+  app.post("/api/push/app/live", async (c) => {
+    const deviceId = phoneOf(c);
+    if (!deviceId) return c.json(NOT_A_PHONE, 400);
+    if (!phonePushAvailable()) return c.json(NO_RELAY, 503);
+    const body = (await c.req.json().catch(() => null)) as { token?: unknown; env?: unknown } | null;
+    if (!phoneLive.add(deviceId, body?.token, body?.env)) return c.json({ error: "토큰이나 env가 올바르지 않습니다." }, 400);
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/push/app/live", (c) => {
+    const deviceId = phoneOf(c);
+    if (!deviceId) return c.json(NOT_A_PHONE, 400);
+    phoneLive.remove(deviceId);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/push/app/test", async (c) => {
+    const deviceId = phoneOf(c);
+    if (!deviceId) return c.json(NOT_A_PHONE, 400);
+    if (!phonePushAvailable()) return c.json(NO_RELAY, 503);
+    const phone = phones().find((p) => p.deviceId === deviceId);
+    if (!phone) return c.json({ error: "이 폰은 알림을 켜지 않았습니다." }, 409);
+    return c.json({ ok: true, result: await sendToPhone(phone, "test") });
   });
 
   app.post("/api/push/subscribe", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { subscription?: unknown; label?: string };
     if (!isValidSubscription(body.subscription)) return c.json({ error: "구독 정보가 올바르지 않습니다." }, 400);
-    addSubscription(body.subscription, typeof body.label === "string" ? body.label : undefined);
+    addSubscription(body.subscription, typeof body.label === "string" ? body.label : undefined, remotePeers.get(c.req.raw)?.deviceId ?? ON_THIS_MAC);
     return c.json({ ok: true, count: listSubscriptions().length });
   });
 
@@ -2560,6 +3267,7 @@ export function createApp(
     const results = await deliverPush({
       event: "done",
       dedupeKey: `test:${Date.now()}`,
+      phoneKind: "test",
       title: "Bridge 알림 시험",
       body: "이 알림이 보이면 휴대폰 알림이 연결된 것입니다.",
       level: "ok",
@@ -2633,6 +3341,7 @@ export function createApp(
 
   app.get("/api/threads/:id/stream", (c) => {
     const id = c.req.param("id");
+    const lean = c.req.query("lean") === "1";
     c.header("X-Accel-Buffering", "no");
     c.header("Cache-Control", "no-cache, no-transform");
     return streamSSE(c, async (stream) => {
@@ -2658,8 +3367,9 @@ export function createApp(
 
       stream.onAbort(cleanup);
 
-      unsubscribe = orchestrator.subscribe(id, (ev) => {
-        if (closed) return;
+      unsubscribe = orchestrator.subscribe(id, (full) => {
+        if (closed || (lean && full.type === "thinking_delta")) return;
+        const ev = lean && (full.type === "turn_start" || full.type === "turn_done") ? { ...full, turn: leanTurn(full.turn) } : full;
         void stream
           .writeSSE({
             event: ev.type,
@@ -2958,7 +3668,7 @@ export function createApp(
     }
   });
 
-  app.get("/api/files/raw", (c) => {
+  app.get("/api/files/raw", async (c) => {
     const rawPath = String(c.req.query("path") || "");
     const res = resolveHomeConfinedFile(rawPath);
     if (!res.ok) return c.text(res.error, res.status);
@@ -2970,6 +3680,8 @@ export function createApp(
       if (st.size > previewMaxMB * 1024 * 1024) {
         return c.text(`${previewMaxMB}MB를 초과하는 파일은 미리볼 수 없습니다.`, 413);
       }
+      const small = await smaller(c, res.realPath);
+      if (small) return small;
       const isHtml = ext === ".html" || ext === ".htm";
       const isSvg = ext === ".svg";
       let body: BodyInit;
@@ -2977,6 +3689,7 @@ export function createApp(
         "Content-Type": mime,
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-cache",
+        "Permissions-Policy": "microphone=(), camera=()",
         // Null-origin sandbox isolates HTML/SVG from Bridge APIs while allowing full CSS/fonts/CDN visualization libs
         "Content-Security-Policy": isHtml
           ? "sandbox allow-scripts allow-forms; connect-src 'none'"
@@ -3274,19 +3987,29 @@ export function createApp(
   app.get("/api/board", (c) => {
     const projects = db.listProjects();
     const projMap = new Map(projects.map((p) => [p.id, p]));
-    const threads = db.listThreads().filter((t) => !t.archived);
+    const hidden = hiddenBots(db, agentOf(c));
+    const threads = db.listThreads().filter((t) => !t.archived && !hidden(t.bot_id));
     const items = threads.map((t) => {
       const latest = db.getLatestTurnPreview(t.id);
       const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
       const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
+      const asked = orchestrator.hasPendingPermission(t.id) ? db.lastPrompt(t.id, 300) : null;
+      const running = orchestrator.isRunning(t.id);
       return {
         thread: {
           ...t,
-          running: orchestrator.isRunning(t.id),
+          running,
+          ...(running ? orchestrator.getLiveRunMeta(t.id) : { runStartedAt: null, liveTool: null }),
           waitingApproval: orchestrator.hasPendingPermission(t.id),
         },
         project: projMap.get(t.project_id) ?? null,
         pendingPermissions: orchestrator.getPendingPermissions(t.id),
+        // What led to the question, to answer it without opening the session.
+        lastPrompt: asked?.text ?? null,
+        // "user", "session" or the messenger it came through; the session, when one sent it.
+        lastPromptSource: asked?.source ?? null,
+        lastPromptThreadId: asked?.threadId ?? null,
+        branch: orchestrator.hasPendingPermission(t.id) ? branchNow(t.worktree_path || projMap.get(t.project_id)?.cwd || "") : null,
         lastTurn: latest
           ? {
               role: latest.role,
@@ -3298,113 +4021,200 @@ export function createApp(
           : null,
       };
     });
-    return c.json({ items, schedules: db.listSchedules() });
+    return c.json({ items, schedules: db.listSchedules().filter((s) => !hidden(s.bot_id)) });
   });
 
+  const reviewSource = (t: ThreadRecord): ReviewQueueSourceItem => {
+    const latest = db.getLatestTurnPreview(t.id);
+    const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
+    const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
+    const handoffs = db.listHandoffs(t.id);
+    return {
+      thread: {
+        ...t,
+        running: orchestrator.isRunning(t.id),
+        waitingApproval: orchestrator.hasPendingPermission(t.id),
+      },
+      project: db.getProject(t.project_id) ?? null,
+      pendingPermissions: orchestrator.getPendingPermissions(t.id),
+      latestHandoff: handoffs.length > 0 ? handoffs[handoffs.length - 1] : null,
+      lastSnippet: rawText.replace(/\s+/g, " ").trim().slice(0, 180),
+    };
+  };
+
   app.get("/api/review-queue", async (c) => {
-    const projects = db.listProjects();
-    const projMap = new Map(projects.map((p) => [p.id, p]));
-    const threads = db.listThreads().filter((t) => !t.archived);
-    const sources = threads.map((t) => {
-      const latest = db.getLatestTurnPreview(t.id);
-      const live = latest && latest.status === "running" ? orchestrator.getLiveTurnOverlay(latest.id) : undefined;
-      const rawText = latest ? (live?.response || (latest.role === "user" ? latest.prompt : latest.response)) : "";
-      const handoffs = db.listHandoffs(t.id);
-      return {
-        thread: {
-          ...t,
-          running: orchestrator.isRunning(t.id),
-          waitingApproval: orchestrator.hasPendingPermission(t.id),
-        },
-        project: projMap.get(t.project_id) ?? null,
-        decisionFlags: decisionFlagsByThread.get(t.id) ?? [],
-        pendingPermissions: orchestrator.getPendingPermissions(t.id),
-        latestHandoff: handoffs.length > 0 ? handoffs[handoffs.length - 1] : null,
-        lastSnippet: rawText.replace(/\s+/g, " ").trim().slice(0, 180),
-      };
-    });
+    const hidden = hiddenBots(db, agentOf(c));
+    const sources = db.listThreads().filter((t) => !t.archived && !hidden(t.bot_id)).map(reviewSource);
     const items = await buildReviewQueue(sources);
     return c.json({ items });
   });
 
-  const runScheduleNow = async (schedId: string, late?: { scheduledHhmm: string; nowHhmm: string }) => {
-    const sched = db.getSchedule(schedId);
-    if (!sched) throw new Error("예약 작업을 찾을 수 없습니다.");
-    const proj = db.getProject(sched.project_id);
-    if (!proj) throw new Error("대상 프로젝트를 찾을 수 없습니다.");
-    let targetThread = sched.thread_id ? db.getThread(sched.thread_id) : undefined;
-    if (!targetThread || targetThread.archived) {
-      const existing = db.listThreads(proj.id).find((t) => !t.archived);
-      targetThread =
-        existing ??
-        db.createThread({
-          project_id: proj.id,
-          title: sched.name,
-          mode: proj.default_mode,
-          primary_provider: proj.default_provider,
-        });
-    }
-    if (orchestrator.isRunning(targetThread.id)) {
-      return { skipped: true, reason: "already_running", threadId: targetThread.id };
-    }
-    db.updateSchedule(sched.id, { last_run_at: new Date().toISOString(), thread_id: targetThread.id });
-    if (compactingThreads.has(targetThread.id)) {
-      // Sent when the compaction ends
-      messageQueue.enqueue(targetThread.id, { prompt: scheduleMessage(sched, late), autoVerify: false });
-      return { ok: true, threadId: targetThread.id };
-    }
-    void orchestrator
-      .sendUserMessage(targetThread.id, scheduleMessage(sched, late), {
-        target: "primary",
-        autoVerify: false,
-      })
-      .catch((err) => console.error(`[schedule] ${sched.name} failed to start:`, err));
-    return { ok: true, threadId: targetThread.id };
+  const botFiles = new BotFiles(dataDir);
+  orchestrator.setBotContextProvider((botId, provider) => {
+    const bot = db.getBot(botId);
+    return bot ? botFiles.contextBlock(bot, provider, db.isWorkBot(bot.id)) : "";
+  });
+  const { homeThread: botHomeThread } = registerBotRoutes({
+    app,
+    db,
+    orchestrator,
+    files: botFiles,
+    reviewSource,
+    callerThread: (c) => agentOf(c)?.thread ?? null,
+    agentScope: agentOf,
+    messenger: { pause: (id) => telegram.pause(id), resume: (id) => telegram.resume(id), disconnect: (id) => telegram.disconnect(id) },
+    send: (threadId, prompt, sourceThreadId) => void submitMessage(threadId, { prompt, source: "session", sourceThreadId }),
+    askForDraft: opts.askForDraft ?? askClaude,
+  });
+
+  const schedules: ScheduleRunner = new ScheduleRunner({
+    db,
+    orchestrator,
+    homeThread: botHomeThread,
+    submit: (threadId, prompt, connector, onTurn) =>
+      orchestrator.sendUserMessage(threadId, prompt, { target: "primary", autoVerify: false, sourceKind: connector, onAccepted: onTurn }),
+    isBusy: (threadId) => orchestrator.isRunning(threadId) || compactingThreads.has(threadId) || orchestrator.pausing || db.resume.isOpen(threadId),
+    conversations: (connector, botId) => (connector === "slack" ? db.connectors.conversations("slack") : telegram.conversations(botId)),
+    unreachable: (connector, threadId) => (connector === "slack" ? slack : telegram).unreachable(threadId),
+    notify,
+    look: (s, seen) => look(s, seen, db, orchestrator, opts.watch),
+    asks: (botId, threadId, since) => botFiles.proposals(botId).some((p) => p.threadId === threadId && p.at >= since),
+  });
+  schedules.recover();
+  orchestrator.noticeFilter = (threadId, event, turn) => schedules.wantsNotice(threadId, event, turn);
+  orchestrator.addRunFinishedListener((threadId, turn, aborted) => schedules.onAnswered(threadId, turn, aborted));
+  orchestrator.addAnsweredListener((threadId, turn) => schedules.onAnswered(threadId, turn));
+  orchestrator.cutEndListeners.add((threadId, how) => schedules.onCutEnd(threadId, how));
+
+  // Outside services. Nothing connects until the user turns one on.
+  const connectorDeps = (id: ConnectorId) => ({
+    db,
+    orchestrator,
+    submit: (threadId: string, prompt: string) => {
+      const mode = getSettings().general.busySendMode;
+      return submitMessage(threadId, { prompt, source: id, steer: mode === "steer", interrupt: mode === "interrupt" });
+    },
+    isQuiet: (threadId: string, turn: TurnRecord) => schedules.isQuiet(threadId, turn),
+    isQueued: (threadId: string) => messageQueue.list(threadId).length > 0,
+    resumeQueue: (threadId: string) => {
+      messageQueue.clearHold(threadId);
+      messageQueue.drain(threadId);
+    },
+    log: (msg: string) => console.log(msg),
+  });
+  const slack = new SlackConnector({ ...connectorDeps("slack"), settings: () => getSettings().slack });
+  const telegram = new TelegramConnectors(connectorDeps("telegram"));
+  slack.sync();
+  telegram.start();
+  const offConnectorSettings = onSettingsChange((next, prev) => {
+    if (JSON.stringify(next.slack) !== JSON.stringify(prev.slack)) slack.sync(prev.slack);
+    if (prev.voice.geminiKey && next.voice.geminiKey !== prev.voice.geminiKey) db.scrub();
+  });
+  const stopConnectors = () => {
+    offConnectorSettings();
+    phoneLive.stop();
+    ownerNotes?.stop();
+    slack.stop();
+    telegram.stop();
   };
 
-  app.get("/api/schedules", (c) => c.json({ schedules: db.listSchedules() }));
+  app.get("/api/connectors", (c) => c.json({ connectors: [slack.status()], telegram: telegram.views().filter((v) => !hiddenBots(db, agentOf(c))(v.botId)) }));
+  // A bot's own Telegram bot. The user's windows only: refuseAgentCall lets no program of an agent write here.
+  const telegramCall = async (c: Context, job: () => unknown) => {
+    try {
+      return c.json(((await job()) ?? { ok: true }) as Record<string, unknown>);
+    } catch (err) {
+      if (!(err instanceof TelegramSetupError)) console.warn(`[telegram] setup failed: ${err instanceof Error ? err.message : String(err)}`);
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+  app.put("/api/bots/:id/telegram", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { token?: unknown };
+    return telegramCall(c, () => telegram.connect(c.req.param("id"), typeof body.token === "string" ? body.token.trim() : ""));
+  });
+  app.patch("/api/bots/:id/telegram", async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as { removeUser?: unknown; allowCompany?: unknown; claudePermMode?: unknown };
+    return telegramCall(c, () =>
+      telegram.update(id, {
+        // People come in only by opening a link of this bot (createLink), never by number.
+        ...(typeof body.removeUser === "string" ? { allowedUsers: (db.telegramLinks.get(id)?.allowedUsers ?? []).filter((u) => u !== body.removeUser) } : {}),
+        ...(typeof body.allowCompany === "boolean" ? { allowCompany: body.allowCompany } : {}),
+        ...(PERM_MODES.some((m) => m === body.claudePermMode) ? { claudePermMode: body.claudePermMode as ClaudePermMode } : {}),
+      })
+    );
+  });
+  app.delete("/api/bots/:id/telegram", (c) => telegramCall(c, () => telegram.disconnect(c.req.param("id"))));
+  app.post("/api/bots/:id/telegram/link", (c) => telegramCall(c, () => telegram.createLink(c.req.param("id"))));
+  app.post("/api/bots/:id/telegram/test", (c) => telegramCall(c, () => telegram.test(c.req.param("id"))));
+  app.get("/api/connectors/slack/manifest", (c) => c.json(SLACK_MANIFEST));
+  app.post("/api/connectors/slack/test", async (c) => c.json(await slack.test()));
 
+  app.get("/api/schedules", (c) => {
+    const hidden = hiddenBots(db, agentOf(c));
+    return c.json({ schedules: db.listSchedules().filter((s) => !hidden(s.bot_id)) });
+  });
+
+  const WRONG_TIME = "예약 시각은 00:00에서 23:59 사이로 적어 주세요.";
   app.post("/api/schedules", async (c) => {
-    const body = (await c.req.json()) as {
+    const body = (await c.req.json()) as Record<string, unknown> & {
       name?: string;
       project_id?: string;
       thread_id?: string | null;
+      bot_id?: string | null;
       prompt?: string;
       interval_minutes?: number;
       daily_time?: string | null;
       enabled?: boolean;
     };
+    const bot = typeof body.bot_id === "string" ? db.getBot(body.bot_id) : undefined;
+    if (body.bot_id && !bot) return c.json({ error: "봇을 찾을 수 없습니다." }, 404);
+    if (bot) body.project_id = bot.project_id;
     if (!body.project_id || !body.prompt?.trim()) {
       return c.json({ error: "project_id와 prompt가 필요합니다." }, 400);
     }
     if (!db.getProject(body.project_id)) {
       return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
     }
+    if (body.daily_time && !asTime(body.daily_time)) return c.json({ error: WRONG_TIME }, 400);
+    const problem = watchProblem(readScheduleOptions(body), bot);
+    if (problem) return c.json({ error: problem }, 400);
     const schedule = db.createSchedule({
       name: body.name || body.prompt.slice(0, 32),
       project_id: body.project_id,
       thread_id: body.thread_id ?? null,
+      bot_id: bot?.id ?? null,
       prompt: body.prompt,
       interval_minutes: body.interval_minutes,
-      daily_time: body.daily_time ?? null,
+      daily_time: asTime(body.daily_time),
+      ...readScheduleOptions(body),
       enabled: body.enabled,
     });
+    // Conversations that began before bots were told how to answer a scheduled run read it now.
+    if (bot) orchestrator.markBotContextStale(db.listThreads().filter((t) => t.bot_id === bot.id).map((t) => t.id));
     return c.json({ schedule }, 201);
   });
 
   app.patch("/api/schedules/:id", async (c) => {
-    const body = (await c.req.json()) as {
+    const body = (await c.req.json()) as Record<string, unknown> & {
       name?: string;
       prompt?: string;
       interval_minutes?: number;
       daily_time?: string | null;
       enabled?: boolean;
     };
+    if (body.daily_time && !asTime(body.daily_time)) return c.json({ error: WRONG_TIME }, 400);
+    const cur = db.getSchedule(c.req.param("id"));
+    if (cur && (body.enabled === true || "watch" in body || "watch_url" in body)) {
+      const problem = watchProblem({ ...cur, ...readScheduleOptions(body) }, cur.bot_id ? db.getBot(cur.bot_id) : undefined);
+      if (problem) return c.json({ error: problem }, 400);
+    }
     const updated = db.updateSchedule(c.req.param("id"), {
       name: typeof body.name === "string" ? body.name : undefined,
       prompt: typeof body.prompt === "string" ? body.prompt : undefined,
       interval_minutes: typeof body.interval_minutes === "number" ? body.interval_minutes : undefined,
-      daily_time: body.daily_time !== undefined ? body.daily_time : undefined,
+      daily_time: body.daily_time !== undefined ? asTime(body.daily_time) : undefined,
+      ...readScheduleOptions(body),
       enabled: typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : undefined,
     });
     if (!updated) return c.json({ error: "예약 작업을 찾을 수 없습니다." }, 404);
@@ -3418,7 +4228,7 @@ export function createApp(
 
   app.post("/api/schedules/:id/run", async (c) => {
     try {
-      const out = await runScheduleNow(c.req.param("id"));
+      const out = await schedules.run(c.req.param("id"));
       return c.json(out);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "실행 실패" }, 400);
@@ -3427,37 +4237,20 @@ export function createApp(
 
   // Lightweight local scheduler ticker (checks every 30s; disabled in unit tests)
   if (!process.env.NODE_TEST_CONTEXT) {
-    const schedTimer = setInterval(() => {
-      const now = new Date();
-      for (const s of db.listSchedules()) {
-        if (!s.enabled) continue;
-        if (s.daily_time) {
-          // Local-day check; a job missed while the server was down runs late the same day (see schedule-due.ts)
-          const due = dailyScheduleDue(s, now);
-          if (due.due) {
-            void runScheduleNow(s.id, due.late ? due : undefined).catch(() => {});
-          }
-        } else {
-          const lastMs = s.last_run_at ? Date.parse(s.last_run_at) : 0;
-          if (Date.now() - lastMs >= s.interval_minutes * 60_000) {
-            void runScheduleNow(s.id).catch(() => {});
-          }
-        }
-      }
-    }, 30_000);
+    const schedTimer = setInterval(() => void schedules.tick(), 30_000);
     schedTimer.unref?.();
 
     // Idle session auto-compaction ticker (Claude Code parity: compacts large idle sessions before 1h prompt-cache expiry)
     let idleCompactRunning = false;
     const idleCompactTimer = setInterval(() => {
-      if (idleCompactRunning) return;
+      if (idleCompactRunning || orchestrator.pausing) return;
       const settings = db.getIdleCompactSettings();
       if (!settings.enabled) return;
       const candidate = findIdleCompactCandidate({
         db,
         settings,
         isThreadBusy: (tid) =>
-          orchestrator.isRunning(tid) || orchestrator.hasPendingPermission(tid) || compactingThreads.has(tid),
+          orchestrator.isRunning(tid) || orchestrator.hasPendingPermission(tid) || compactingThreads.has(tid) || db.resume.isOpen(tid),
         attemptedTurnByThread: idleCompactAttempted,
         inspectClaudeContext: (cwd, model, sessionId, latestUsage) =>
           inspectThreadContext({ cwd, provider: "claude", model, sessionId, latestUsage }),
@@ -3556,6 +4349,18 @@ export function createApp(
         }
       });
     }
+    // On a phone each Mac is an icon of its own, and only the name tells them apart.
+    app.get("/manifest.json", async (c, next) => {
+      const { name } = getSettings().macs;
+      if (!name) return next();
+      const manifest = JSON.parse(fs.readFileSync(path.join(distDir, "manifest.json"), "utf8")) as Record<string, unknown>;
+      return c.json({ ...manifest, name: `Bridge ${name}`, short_name: name });
+    });
+    app.get("/", async (c, next) => {
+      const { name } = getSettings().macs;
+      if (!name) return next();
+      return c.html(namedPage(fs.readFileSync(path.join(distDir, "index.html"), "utf8"), name));
+    });
     app.use("/*", serveStatic({ root: "./dist" }));
     app.get("*", (c) => {
       c.header("Cache-Control", "no-cache");
@@ -3564,7 +4369,7 @@ export function createApp(
     });
   }
 
-  return { app, db, orchestrator, terminals, setRemoteInfo };
+  return { app, db, orchestrator, schedules, terminals, setRemoteInfo, stopConnectors, leaveForNextStart };
 }
 
 const isMain =
@@ -3589,10 +4394,14 @@ if (isMain) {
     const host = "127.0.0.1";
     // Host info is read even when remote access is off, so the setting can turn the listener on without a restart.
     let remoteInfo = await getTailscaleHostInfo();
-    const { app, db, orchestrator, terminals, setRemoteInfo } = createApp(undefined, remoteInfo, port);
+    // Only the Bridge window counts as the user when the app started this server; a source/hand-launched server has no window.
+    const appManaged = await parentIsApp(process.ppid).catch(() => false);
+    const { app, db, orchestrator, terminals, setRemoteInfo, stopConnectors, leaveForNextStart } = createApp(undefined, remoteInfo, port, { appManaged });
     const servers: Array<ReturnType<typeof serve>> = [];
 
-    const localServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+    // Who calls is looked up once per connection: keep the window's connections open between its requests.
+    const KEEP_ALIVE = { keepAliveTimeout: 65_000 };
+    const localServer = serve({ fetch: app.fetch, port, hostname: host, serverOptions: KEEP_ALIVE }, (info) => {
       console.log(`[bridge-server] listening on http://${host}:${info.port}`);
       // Load the codex catalog early so threads created before the first /api/providers get the catalog default.
       void getProvidersCatalog().catch(() => {});
@@ -3740,6 +4549,7 @@ if (isMain) {
         setRemoteInfo(info);
       }
       const { remoteAccess, phoneHttps } = getSettings().advanced;
+      if (db.devices.lookingForPhones) db.devices.keepPhones(info.peers, remoteAccess);
       let reason = moved ? "address changed" : "";
       // A listener that errored out was cleared by its slot; it is wanted but absent, so this check re-opens it
       if ((remoteAccess && !tsSlot.server) || (remoteAccess && phoneHttps && info.dnsName && !httpsSlot.server)) {
@@ -3779,6 +4589,8 @@ if (isMain) {
     });
 
     const shutdown = () => {
+      stopConnectors();
+      leaveForNextStart();
       orchestrator.persistLiveTurns();
       orchestrator.abortAll();
       terminals.disposeAll();
@@ -3791,6 +4603,7 @@ if (isMain) {
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
+    process.on("SIGUSR2", () => orchestrator.startPause());
     // One missed catch must not end every running session: Node exits on an unhandled rejection by default.
     process.on("unhandledRejection", (reason) => {
       console.error("[bridge-server] unhandled rejection:", reason);

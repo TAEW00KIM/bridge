@@ -90,13 +90,20 @@ export const CODE_FONT_STACK: Record<CodeFont, string> = {
   menlo: 'Menlo, Monaco, ui-monospace, monospace',
 };
 
+/** The text sizes as CSS variables. A zoomed document sets them again on itself, larger. */
+export function textSizeVars(d: DeviceSettings, scale = 1): Record<string, string> {
+  return {
+    "--chat-font-size": `${d.chatSize * scale}px`,
+    "--chat-line-height": `${Math.round(d.chatSize * d.chatLineHeight * scale)}px`,
+    "--code-font-size": `${d.codeSize * scale}px`,
+  };
+}
+
 /** CSS variables read by .md-body, code blocks and tool rows. */
 export function applyDeviceSettings(d: DeviceSettings, root: HTMLElement = document.documentElement) {
-  root.style.setProperty("--chat-font-size", `${d.chatSize}px`);
-  root.style.setProperty("--chat-line-height", `${Math.round(d.chatSize * d.chatLineHeight)}px`);
+  for (const [name, value] of Object.entries(textSizeVars(d))) root.style.setProperty(name, value);
   root.style.setProperty("--chat-font-family", CHAT_FONT_STACK[d.chatFont]);
   root.style.setProperty("--code-font-family", CODE_FONT_STACK[d.codeFont]);
-  root.style.setProperty("--code-font-size", `${d.codeSize}px`);
 }
 
 export type DevicePatch = Partial<Omit<DeviceSettings, "terminal">> & { terminal?: Partial<TerminalLook> };

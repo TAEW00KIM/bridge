@@ -176,6 +176,7 @@ describe("settings store", () => {
         const d = settingsDefaults();
         assert.equal(d.general.concurrentRunLimit, 5);
         assert.equal(d.runs.turnTimeoutMinutes, 180);
+        assert.equal(d.runs.askWaitMinutes, 30);
         assert.equal(d.runs.warmClaudeWorkers, 4);
         assert.equal(d.terminal.maxSessions, 8);
         assert.equal(d.advanced.uploadMaxMB, 25);

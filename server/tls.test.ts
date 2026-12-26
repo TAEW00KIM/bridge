@@ -169,15 +169,15 @@ describe("remote performance and reliability helpers", () => {
     const count = seedWhoisFromStatus({
       User: { "1": { LoginName: "owner@example.com" }, "2": { LoginName: "other@example.com" } },
       Peer: {
-        a: { TailscaleIPs: ["100.101.248.16"], DNSName: "iphone.tail.ts.net.", UserID: 1 },
-        b: { TailscaleIPs: ["100.101.248.17"], HostName: "guest", UserID: 2 },
+        a: { TailscaleIPs: ["100.64.0.21"], DNSName: "iphone.tail.ts.net.", UserID: 1 },
+        b: { TailscaleIPs: ["100.64.0.22"], HostName: "guest", UserID: 2 },
       },
     });
     assert.equal(count, 2);
-    const okRes = await verifyTailscalePeer("100.101.248.16", "owner@example.com");
+    const okRes = await verifyTailscalePeer("100.64.0.21", "owner@example.com");
     assert.equal(okRes.ok, true);
     assert.equal(okRes.loginName, "owner@example.com");
-    const deniedRes = await verifyTailscalePeer("100.101.248.17", "owner@example.com");
+    const deniedRes = await verifyTailscalePeer("100.64.0.22", "owner@example.com");
     assert.equal(deniedRes.ok, false);
     assert.equal(deniedRes.loginName, "other@example.com");
     clearWhoisCacheForTests();

@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { DecisionFlag } from "./decision-flags.js";
 import type {
   HandoffRecord,
   PermissionRequestItem,
@@ -27,7 +26,8 @@ export interface ReviewQueueItem {
   cwd: string;
   isWorktree: boolean;
   git: GitReviewSummary;
-  decisionFlags: DecisionFlag[];
+  /** Read by windows from before 12/25. Always empty. */
+  decisionFlags: [];
   pendingPermissions: PermissionRequestItem[];
   latestVerdict: "pass" | "revise" | "error" | null;
   lastSnippet: string;
@@ -119,7 +119,6 @@ export async function inspectGitReviewSummary(cwd: string, isWorktree: boolean):
 export interface ReviewQueueSourceItem {
   thread: ThreadRecord & { running: boolean; waitingApproval: boolean };
   project: ProjectRecord | null;
-  decisionFlags: DecisionFlag[];
   pendingPermissions: PermissionRequestItem[];
   latestHandoff: HandoffRecord | null;
   lastSnippet: string;
@@ -156,7 +155,7 @@ export async function buildReviewQueue(
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uniqueCwds.length) }, () => worker()));
 
   // For threads sharing the same non-worktree cwd, only attach cwd git changes to the newest thread
-  // (unless another thread has its own decision flags, pending permissions, or revise verdict).
+  // (unless another thread has its own pending permissions or revise verdict).
   const newestBySharedCwd = new Map<string, string>();
   const sortedByUpdated = [...sources].sort((a, b) => b.thread.updated_at.localeCompare(a.thread.updated_at));
   for (const s of sortedByUpdated) {
@@ -172,10 +171,7 @@ export async function buildReviewQueue(
     const isWorktree = Boolean(s.thread.worktree_path);
     const cwd = s.thread.worktree_path || s.project?.cwd || "";
     const git = cwd ? ((await cwdTasks.get(cwd)) ?? EMPTY_GIT) : EMPTY_GIT;
-    const hasOwnSignals =
-      s.decisionFlags.length > 0 ||
-      s.pendingPermissions.length > 0 ||
-      s.latestHandoff?.verdict === "revise";
+    const hasOwnSignals = s.pendingPermissions.length > 0 || s.latestHandoff?.verdict === "revise";
     const ownsSharedGit = isWorktree || (cwd && newestBySharedCwd.get(cwd) === s.thread.id);
     const hasGitChanges = git.isGit && (git.changedCount > 0 || git.aheadCount > 0);
 
@@ -189,7 +185,7 @@ export async function buildReviewQueue(
       cwd,
       isWorktree,
       git: ownsSharedGit ? git : { ...git, changedCount: 0, changedFiles: [], stagedCount: 0, unstagedCount: 0, untrackedCount: 0, aheadCount: 0 },
-      decisionFlags: s.decisionFlags,
+      decisionFlags: [],
       pendingPermissions: s.pendingPermissions,
       latestVerdict: s.latestHandoff?.verdict ?? null,
       lastSnippet: s.lastSnippet,
@@ -200,7 +196,6 @@ export async function buildReviewQueue(
     const wa = Number(a.pendingPermissions.length > 0);
     const wb = Number(b.pendingPermissions.length > 0);
     if (wa !== wb) return wb - wa;
-    if (a.decisionFlags.length !== b.decisionFlags.length) return b.decisionFlags.length - a.decisionFlags.length;
     const ra = Number(a.latestVerdict === "revise");
     const rb = Number(b.latestVerdict === "revise");
     if (ra !== rb) return rb - ra;

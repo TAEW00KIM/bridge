@@ -9,11 +9,30 @@ export interface TailscaleHostInfo {
   dnsName: string | null;
   shortHost: string | null;
   ownerLogin: string;
+  /** The other devices of the tailnet at that moment (server/devices.ts). */
+  peers?: TailnetPeer[];
+}
+
+export interface TailnetPeer {
+  /** Tailscale's own id of the device. It stays when the address, the name or the key changes. */
+  nodeId: string;
+  name: string;
+  /** What the device says it runs. */
+  os: string;
+  /** Belongs to the owner of this Bridge. */
+  own: boolean;
+  expired: boolean;
+  tagged: boolean;
+  online: boolean;
+  createdAt: number;
+  lastSeen: number;
 }
 
 interface WhoisCacheEntry {
   loginName: string;
   nodeName: string;
+  nodeId: string;
+  os: string;
   verifiedAt: number;
 }
 
@@ -34,7 +53,22 @@ function putWhoisEntry(ip: string, entry: WhoisCacheEntry): void {
 interface TailscaleStatusJson {
   BackendState?: string;
   Self?: { TailscaleIPs?: string[]; DNSName?: string; UserID?: number | string };
-  Peer?: Record<string, { TailscaleIPs?: string[]; DNSName?: string; HostName?: string; UserID?: number | string }>;
+  Peer?: Record<
+    string,
+    {
+      ID?: string;
+      OS?: string;
+      TailscaleIPs?: string[];
+      DNSName?: string;
+      HostName?: string;
+      UserID?: number | string;
+      Created?: string;
+      LastSeen?: string;
+      Online?: boolean;
+      Expired?: boolean;
+      Tags?: string[] | null;
+    }
+  >;
   User?: Record<string, { LoginName?: string }>;
 }
 
@@ -54,12 +88,29 @@ export function seedWhoisFromStatus(parsed: TailscaleStatusJson, now = Date.now(
     for (const rawIp of peer.TailscaleIPs ?? []) {
       const ip = normalizeRemoteIp(rawIp);
       if (!isTailscaleIpv4(ip)) continue;
-      putWhoisEntry(ip, { loginName, nodeName, verifiedAt: now });
+      putWhoisEntry(ip, { loginName, nodeName, nodeId: peer.ID ?? "", os: peer.OS ?? "", verifiedAt: now });
       seeded += 1;
     }
   }
   return seeded;
 }
+
+export function peersFromStatus(parsed: TailscaleStatusJson, ownerLogin: string): TailnetPeer[] {
+  return Object.values(parsed.Peer ?? {}).map((p) => ({
+    nodeId: p.ID ?? "",
+    name: shortName(p.DNSName || p.HostName || ""),
+    os: p.OS ?? "",
+    own: Boolean(ownerLogin) && (parsed.User?.[String(p.UserID)]?.LoginName ?? "").trim().toLowerCase() === ownerLogin.toLowerCase(),
+    expired: Boolean(p.Expired),
+    tagged: Boolean(p.Tags?.length),
+    online: Boolean(p.Online),
+    createdAt: Date.parse(p.Created ?? "") || 0,
+    lastSeen: Date.parse(p.LastSeen ?? "") || 0,
+  }));
+}
+
+/** "phone" of "phone.tail00000.ts.net." An iPhone calls itself "localhost", so the tailnet name is the one to show. */
+export const shortName = (nodeName: string) => nodeName.split(".")[0];
 
 export function clearWhoisCacheForTests(): void {
   whoisCache.clear();
@@ -113,12 +164,13 @@ export async function getTailscaleHostInfo(): Promise<TailscaleHostInfo | null> 
     const ipv4 = ips.find((ip) => isTailscaleIpv4(ip));
     if (!ipv4) return null;
     const uid = parsed.Self?.UserID !== undefined ? String(parsed.Self.UserID) : "";
-    const ownerLogin = (parsed.User?.[uid]?.LoginName || process.env.BRIDGE_TAILSCALE_OWNER || "").trim();
+    // The setting first: a Mac that joined with a tag belongs to "tagged-devices", not to its user.
+    const ownerLogin = (process.env.BRIDGE_TAILSCALE_OWNER || parsed.User?.[uid]?.LoginName || "").trim();
     if (!ownerLogin) return null;
     seedWhoisFromStatus(parsed);
     const dnsName = parsed.Self?.DNSName ? parsed.Self.DNSName.replace(/\.$/, "").toLowerCase() : null;
     const shortHost = dnsName ? dnsName.split(".")[0] : null;
-    return { ip: ipv4, dnsName, shortHost, ownerLogin };
+    return { ip: ipv4, dnsName, shortHost, ownerLogin, peers: peersFromStatus(parsed, ownerLogin) };
   } catch {
     return null;
   }
@@ -134,7 +186,7 @@ function startWhoisRefresh(ip: string): Promise<WhoisCacheEntry | null> {
   })
     .then(({ stdout }) => {
       const parsed = JSON.parse(stdout) as {
-        Node?: { Name?: string };
+        Node?: { Name?: string; StableID?: string; Hostinfo?: { OS?: string } };
         UserProfile?: { LoginName?: string };
       };
       const loginName = (parsed.UserProfile?.LoginName || "").trim();
@@ -143,7 +195,7 @@ function startWhoisRefresh(ip: string): Promise<WhoisCacheEntry | null> {
         whoisCache.delete(ip);
         return null;
       }
-      const entry: WhoisCacheEntry = { loginName, nodeName, verifiedAt: Date.now() };
+      const entry: WhoisCacheEntry = { loginName, nodeName, nodeId: parsed.Node?.StableID ?? "", os: parsed.Node?.Hostinfo?.OS ?? "", verifiedAt: Date.now() };
       putWhoisEntry(ip, entry);
       return entry;
     })
@@ -171,7 +223,7 @@ function startWhoisRefresh(ip: string): Promise<WhoisCacheEntry | null> {
 export async function verifyTailscalePeer(
   rawIp: string | undefined | null,
   expectedOwner: string
-): Promise<{ ok: boolean; loginName?: string; nodeName?: string }> {
+): Promise<{ ok: boolean; loginName?: string; nodeName?: string; nodeId?: string; os?: string }> {
   const ip = normalizeRemoteIp(rawIp);
   if (!isTailscaleIpv4(ip) || !expectedOwner) return { ok: false };
 
@@ -182,6 +234,8 @@ export async function verifyTailscalePeer(
       ok: cached.loginName.toLowerCase() === expectedOwner.toLowerCase(),
       loginName: cached.loginName,
       nodeName: cached.nodeName,
+      nodeId: cached.nodeId,
+      os: cached.os,
     };
   }
 
@@ -192,6 +246,8 @@ export async function verifyTailscalePeer(
       ok: cached.loginName.toLowerCase() === expectedOwner.toLowerCase(),
       loginName: cached.loginName,
       nodeName: cached.nodeName,
+      nodeId: cached.nodeId,
+      os: cached.os,
     };
   }
 
@@ -201,5 +257,7 @@ export async function verifyTailscalePeer(
     ok: entry.loginName.toLowerCase() === expectedOwner.toLowerCase(),
     loginName: entry.loginName,
     nodeName: entry.nodeName,
+    nodeId: entry.nodeId,
+    os: entry.os,
   };
 }

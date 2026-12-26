@@ -334,7 +334,11 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     assert.equal(scoreGoMatch("zzz", "브릿지 리팩터링"), null);
 
     // 5. Usage endpoint & compact validation when session not started
+    const agyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = "/usr/bin/false";
     const usageRes = await app.request("/api/usage");
+    if (agyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = agyBin;
     assert.equal(usageRes.status, 200);
     const usageJson = (await usageRes.json()) as { server: { rssMB: number; activeRuns: number } };
     assert.ok(usageJson.server.rssMB > 0);
@@ -1332,7 +1336,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
     assert.equal(shouldAutoAllowAgyToolCall({ name: "ask_question" }), false);
   });
 
-  it("includes pendingPermissions & decisionFlags in thread detail and reads worktree files via threadId", async () => {
+  it("includes pendingPermissions and, for older windows, an empty decisionFlags in thread detail and reads worktree files via threadId", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-wt-test-"));
     const mainDir = path.join(tmpDir, "main");
     const wtDir = path.join(tmpDir, "wt");
@@ -1355,7 +1359,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
       assert.equal(detailRes.status, 200);
       const detail = (await detailRes.json()) as { pendingPermissions?: unknown[]; decisionFlags?: unknown[] };
       assert.ok(Array.isArray(detail.pendingPermissions));
-      assert.ok(Array.isArray(detail.decisionFlags));
+      assert.deepEqual(detail.decisionFlags, []);
 
       const mainFileRes = await app.request(`/api/projects/${proj.id}/file?path=sample.txt`);
       assert.equal(mainFileRes.status, 200);
@@ -1373,6 +1377,7 @@ describe("Bridge server security, API, and orchestration regressions", () => {
         body: JSON.stringify({}),
       });
       assert.equal(dismissRes.status, 200);
+      assert.deepEqual(await dismissRes.json(), { ok: true, decisionFlags: [] });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

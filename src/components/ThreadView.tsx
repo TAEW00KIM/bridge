@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CutLine } from "./CutLine";
+import { pictureFailed } from "../api";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/core";
 import typescript from "highlight.js/lib/languages/typescript";
 import javascript from "highlight.js/lib/languages/javascript";
@@ -13,11 +14,12 @@ import xml from "highlight.js/lib/languages/xml";
 import sql from "highlight.js/lib/languages/sql";
 import diff from "highlight.js/lib/languages/diff";
 import markdown from "highlight.js/lib/languages/markdown";
-import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowRight, Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, FileText, Globe, Paperclip, RotateCcw, X } from "lucide-react";
+import { loadsByItself } from "../utils/markdownImage";
 import { compactNote } from "../utils/compactNote";
+import { connectorName, isConnector } from "../utils/connectors";
 import type {
   CompactingInfo,
-  DecisionFlag,
   HandoffRecord,
   Provider,
   SessionLink,
@@ -33,10 +35,13 @@ import { SurfaceBlock } from "./SurfaceBlock";
 import type { InlineArtifactPayload } from "./DocumentPreview";
 import { openFileContextMenu } from "./FileContextMenu";
 import { ImageLightbox } from "./ImageLightbox";
-import { parseInlineCodeUrl } from "../utils/inlineLink";
+import { parseInlineCodePath, parseInlineCodeUrl } from "../utils/inlineLink";
+import { MARKDOWN_PLUGINS } from "../utils/markdownPlugins";
 import { tr, useI18n, type Lang } from "../i18n";
+import { askAgainText, lastExpired } from "../utils/askAgain";
 import { parseChildReport, type ChildReportDisplayStatus, type ParsedChildReport } from "../utils/childReport";
 import { mapInboxHosts } from "../utils/inboxHosts";
+import { evaluateScrollEvent, type ScrollMetrics } from "../utils/scrollPin";
 
 hljs.registerLanguage("ts", typescript);
 hljs.registerLanguage("tsx", typescript);
@@ -78,11 +83,10 @@ interface ThreadViewProps {
   onPreviewUrl?: (url: string) => void;
   onPreviewArtifact?: (artifact: Omit<InlineArtifactPayload, "nonce">) => void;
   sessionLinks?: SessionLink[];
-  decisionFlags?: DecisionFlag[];
-  onDismissDecisionFlag?: (flagId?: string) => void;
-  onRequestDecisionFix?: (flag: DecisionFlag) => void;
   watchdogAlert?: WatchdogAlert | null;
   onSteerWatchdog?: (prompt: string) => void;
+  /** Has the agent ask again for what was closed without an answer. */
+  onAskAgain?: (prompt: string) => Promise<boolean>;
   onAbortWatchdog?: () => void;
   onDismissWatchdog?: () => void;
   surfaces?: SurfaceBlockRecord[];
@@ -131,18 +135,17 @@ function SessionLinkLines({ turnId }: { turnId: string }) {
                 )
             : "";
         return (
-          <button
-            key={link.id}
-            type="button"
-            className={`session-link-line ${link.action}`}
-            disabled={!exists || !onSelectThread}
-            title={exists ? t("이 세션으로 이동", "Go to this session") : undefined}
-            onClick={() => onSelectThread?.(link.target_thread_id)}
-          >
-            <ArrowRight size={13} className="session-link-icon" />
-            <span className="session-link-text">{text}</span>
-            {queuedText && <span className="session-link-queued">{queuedText}</span>}
-          </button>
+          <div key={link.id} className="clear-divider is-link">
+            <button
+              type="button"
+              className="session-line"
+              disabled={!exists || !onSelectThread}
+              title={exists ? t("이 세션으로 이동", "Go to this session") : undefined}
+              onClick={() => onSelectThread?.(link.target_thread_id)}
+            >
+              {queuedText ? `${text}, ${queuedText}` : text}
+            </button>
+          </div>
         );
       })}
     </div>
@@ -158,15 +161,21 @@ function useReportStatusLabel() {
         ? t("실패", "Failed")
         : status === "waiting"
           ? t("확인 대기", "Needs your input")
-          : "";
+          : status === "expired"
+            ? t("답이 없어 만료됨", "Expired without an answer")
+            : "";
 }
 
-/** "Main - Claude에서 보냄" / "하위 세션 X 보고" line on a user turn that another session sent. */
-function MessageSourceLine({ turn, report }: { turn: TurnRecord; report: ParsedChildReport | null }) {
-  const { t } = useI18n();
+/** "Main - Claude에서 보냄" / "하위 세션 X 보고, 완료" line on a user turn that another session sent. */
+function MessageSourceLine({ turn, report, toggle }: { turn: TurnRecord; report: ParsedChildReport | null; toggle?: React.ReactNode }) {
+  const { t, lang } = useI18n();
   const statusLabel = useReportStatusLabel();
   const { titleOf, onSelectThread } = React.useContext(SessionNavContext);
   if (!turn.source_kind) return null;
+  if (isConnector(turn.source_kind)) {
+    const name = connectorName(turn.source_kind, lang);
+    return <div className="msg-source-plain">{t(`${name}에서 옴`, `From ${name}`)}</div>;
+  }
   let targetId = turn.source_thread_id ?? null;
   let label: string;
   // One child: its status goes on this line. Several: each item in the body carries its own.
@@ -184,23 +193,20 @@ function MessageSourceLine({ turn, report }: { turn: TurnRecord; report: ParsedC
     label = name ? t(`${name}에서 보냄`, `Sent from ${name}`) : t("다른 세션에서 보냄", "Sent from another session");
   }
   const canGo = Boolean(targetId && titleOf(targetId) !== null && onSelectThread);
+  const notes = [status ? statusLabel(status) : "", turn.delivered_via === "inbox" ? t("작업 중 확인", "read mid-turn") : ""].filter(Boolean);
   return (
-    <button
-      type="button"
-      className="msg-source"
-      disabled={!canGo}
-      title={canGo ? t("보낸 세션으로 이동", "Go to the sending session") : undefined}
-      onClick={() => targetId && onSelectThread?.(targetId)}
-    >
-      <CornerDownRight size={12} className="msg-source-icon" />
-      <span className="msg-source-label">{label}</span>
-      {status && <span className={`msg-source-status ${status}`}>{statusLabel(status)}</span>}
-      {turn.delivered_via === "inbox" && (
-        <span className="msg-source-status" title={t("실행 중인 턴에서 받은 메시지를 확인함", "Pulled with bridge_check_inbox during a running turn")}>
-          {t("작업 중 확인", "read mid-turn")}
-        </span>
-      )}
-    </button>
+    <div className="clear-divider is-link">
+      <button
+        type="button"
+        className="session-line"
+        disabled={!canGo}
+        title={canGo ? t("보낸 세션으로 이동", "Go to the sending session") : undefined}
+        onClick={() => targetId && onSelectThread?.(targetId)}
+      >
+        {[label, ...notes].join(", ")}
+      </button>
+      {toggle}
+    </div>
   );
 }
 
@@ -222,7 +228,7 @@ function ChildReportBody({ report }: { report: ParsedChildReport }) {
               onClick={() => onSelectThread?.(item.threadId)}
             >
               <span className="report-item-title">{titleOf(item.threadId) ?? item.title}</span>
-              {item.status && <span className={`msg-source-status ${item.status}`}>{statusLabel(item.status)}</span>}
+              {item.status && <span className="report-item-status">{statusLabel(item.status)}</span>}
             </button>
           )}
           {item.body ? (
@@ -432,10 +438,57 @@ function customUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-const MARKDOWN_PLUGINS = [remarkGfm];
 const TurnStreamingContext = React.createContext<boolean>(false);
 const InsidePreContext = React.createContext<boolean>(false);
 const InsideAnchorContext = React.createContext<boolean>(false);
+
+function LocalFileAnchor({
+  file,
+  href,
+  className,
+  children,
+}: {
+  file: { path: string; lineHint?: string };
+  href?: string;
+  className?: string;
+  children?: React.ReactNode;
+}) {
+  const { t } = useI18n();
+  const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
+  const resolved = resolveLocalFilePath(file.path, projectCwd);
+  return (
+    <InsideAnchorContext.Provider value={true}>
+      <a
+        href={href}
+        className={className}
+        title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
+        onContextMenu={(e) =>
+          openFileContextMenu(e, {
+            absPath: resolved,
+            relPath: file.path !== resolved ? file.path : undefined,
+            onPreview: onPreviewFile ? () => onPreviewFile(resolved, file.lineHint) : undefined,
+          })
+        }
+        onClick={(e) => {
+          e.preventDefault();
+          if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
+            void window.bridgeDesktop.openPath(resolved);
+            return;
+          }
+          if (onPreviewFile) {
+            onPreviewFile(resolved, file.lineHint);
+          } else if (window.bridgeDesktop?.openPath) {
+            void window.bridgeDesktop.openPath(resolved);
+          } else {
+            void navigator.clipboard.writeText(resolved).catch(() => {});
+          }
+        }}
+      >
+        {children}
+      </a>
+    </InsideAnchorContext.Provider>
+  );
+}
 
 function MarkdownAnchor({
   href,
@@ -447,41 +500,13 @@ function MarkdownAnchor({
   children?: React.ReactNode;
 }) {
   const { t } = useI18n();
-  const { projectCwd, onPreviewFile, onPreviewUrl } = React.useContext(PreviewLinkContext);
+  const { onPreviewUrl } = React.useContext(PreviewLinkContext);
   const local = parseLocalFileHref(href);
   if (local) {
-    const resolved = resolveLocalFilePath(local.path, projectCwd);
     return (
-      <InsideAnchorContext.Provider value={true}>
-        <a
-          href={href}
-          className={className}
-          title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
-          onContextMenu={(e) =>
-            openFileContextMenu(e, {
-              absPath: resolved,
-              relPath: local.path !== resolved ? local.path : undefined,
-              onPreview: onPreviewFile ? () => onPreviewFile(resolved, local.lineHint) : undefined,
-            })
-          }
-          onClick={(e) => {
-            e.preventDefault();
-            if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
-              void window.bridgeDesktop.openPath(resolved);
-              return;
-            }
-            if (onPreviewFile) {
-              onPreviewFile(resolved, local.lineHint);
-            } else if (window.bridgeDesktop?.openPath) {
-              void window.bridgeDesktop.openPath(resolved);
-            } else {
-              void navigator.clipboard.writeText(resolved).catch(() => {});
-            }
-          }}
-        >
-          {children}
-        </a>
-      </InsideAnchorContext.Provider>
+      <LocalFileAnchor file={local} href={href} className={className}>
+        {children}
+      </LocalFileAnchor>
     );
   }
   if (href && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(href) && onPreviewUrl) {
@@ -531,6 +556,14 @@ function MarkdownCode({ className, children, ...props }: React.HTMLAttributes<HT
         </MarkdownAnchor>
       );
     }
+    const file = parseInlineCodePath(raw);
+    if (file) {
+      return (
+        <LocalFileAnchor file={file} href={encodeURI(file.path)} className="md-code-link">
+          {raw}
+        </LocalFileAnchor>
+      );
+    }
   }
   return (
     <code className={className} {...props}>
@@ -546,6 +579,9 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   if (!src || failed) return null;
   const local = parseLocalFileHref(src);
   const resolved = local ? resolveLocalFilePath(local.path, projectCwd) : null;
+  if (!resolved && !loadsByItself(src)) {
+    return <MarkdownAnchor href={src}>{t(`웹 이미지: ${alt || src}`, `Web image: ${alt || src}`)}</MarkdownAnchor>;
+  }
   const imgSrc = resolved ? `/api/files/raw?path=${encodeURIComponent(resolved)}` : src;
   return (
     <img
@@ -553,7 +589,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
       alt={alt || ""}
       className="chat-inline-img"
       loading="lazy"
-      onError={() => setFailed(true)}
+      onError={(e) => void pictureFailed(e.currentTarget, () => setFailed(true))}
       onClick={() => {
         if (resolved && onPreviewFile) onPreviewFile(resolved);
       }}
@@ -604,7 +640,7 @@ function InlineImageGallery({ response }: { response: string }) {
             alt={img.label}
             className="chat-inline-card-img"
             loading="lazy"
-            onError={() => setHiddenPaths((prev) => ({ ...prev, [img.absPath]: true }))}
+            onError={(e) => void pictureFailed(e.currentTarget, () => setHiddenPaths((prev) => ({ ...prev, [img.absPath]: true })))}
           />
           <figcaption className="chat-inline-card-cap">{img.label}</figcaption>
         </figure>
@@ -766,16 +802,15 @@ function ThinkingBlock({ text, isRunning }: { text: string; isRunning: boolean }
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   if (!text.trim()) return null;
-  const charCount = text.trim().length;
   return (
     <div className="thinking-block">
       <button type="button" className="tool-group-toggle" onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         <span>
           {isRunning
-            ? t(`생각 중 (${charCount}자)`, `Thinking (${charCount} chars)`)
-            : t(`생각 과정 (${charCount}자)`, `Thought process (${charCount} chars)`)}
+            ? t("생각하는 중", "Thinking")
+            : t("생각 과정", "Thought process")}
         </span>
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
       </button>
       {open && <pre className="thinking-body">{text.trim()}</pre>}
     </div>
@@ -814,11 +849,11 @@ function ToolGroup({
           <span>
             {tools.length > 0
               ? t(
-                  `작업 진행 중 (${formatDuration(elapsedSec, lang)}, 도구 ${tools.length}개)`,
+                  `일하는 중 ${formatDuration(elapsedSec, lang)}, 도구 ${tools.length}번`,
                   `Working (${formatDuration(elapsedSec, lang)}, ${tools.length} ${tools.length === 1 ? "tool" : "tools"})`
                 )
               : t(
-                  `에이전트 준비 중 (${formatDuration(elapsedSec, lang)})`,
+                  `준비하는 중 ${formatDuration(elapsedSec, lang)}`,
                   `Preparing agent (${formatDuration(elapsedSec, lang)})`
                 )}
           </span>
@@ -865,22 +900,22 @@ function ToolGroup({
     .map((tool) => tool.summary)
     .join(", ");
   const more = tools.length > 2 ? t(` 외 ${tools.length - 2}개`, ` +${tools.length - 2} more`) : "";
-  const heading = t(
-    `도구 ${tools.length}개 실행됨: ${preview}${more}`,
-    `${tools.length} ${tools.length === 1 ? "tool" : "tools"} ran: ${preview}${more}`
-  );
+  const errors = tools.filter((tool) => tool.status === "error").length;
+  const heading = t(`도구 ${tools.length}번 사용`, `${tools.length} ${tools.length === 1 ? "tool" : "tools"} used`);
 
   return (
     <div className="tool-group">
       <button type="button" className="tool-group-toggle" onClick={() => setOpen((v) => !v)}>
+        <span title={`${preview}${more}`}>{heading}</span>
+        {errors > 0 && <span className="tool-errors">{t(`오류 ${errors}번`, `${errors} failed`)}</span>}
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <span>{heading}</span>
       </button>
       {open && (
         <div className="tool-list">
           {tools.map((tool) => (
             <div key={tool.id} className={`tool-row ${tool.status === "error" ? "error" : ""}`}>
-              [{tool.status}] {tool.summary}
+              {tool.summary}
+              {tool.status === "error" && t(" (오류)", " (failed)")}
             </div>
           ))}
         </div>
@@ -895,6 +930,16 @@ function sameTurnList(a?: TurnRecord[], b?: TurnRecord[]): boolean {
   return a.every((turn, i) => turn === b[i]);
 }
 
+function isEmptyPart(turn: TurnRecord): boolean {
+  return (
+    turn.role === "primary" &&
+    turn.status === "done" &&
+    !turn.response &&
+    !turn.thinking_text &&
+    parseTools(turn.tool_events_json).length === 0
+  );
+}
+
 const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   turn,
   thread,
@@ -904,6 +949,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   onHandoff,
   onRetry,
   inboxTurns,
+  unread = false,
   onOpenFile,
 }: {
   turn: TurnRecord;
@@ -915,6 +961,8 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   onRetry: (turnId: string) => void;
   /** Messages this turn pulled with bridge_check_inbox, drawn inside the turn above its answer. */
   inboxTurns?: TurnRecord[];
+  /** An earlier turn is still running: the message above this one was sent but not read yet. */
+  unread?: boolean;
   onOpenFile?: (filePath: string) => void;
 }) {
   const { t, lang } = useI18n();
@@ -930,7 +978,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     inTok > 0 || outTok > 0
       ? [
           inTok > 0 ? `${ctxUsed ? t("문맥", "ctx") : "in"} ${formatTokenShort(inTok)}` : "",
-          outTok > 0 ? `out ${formatTokenShort(outTok)}` : "",
+          outTok > 0 ? `${t("출력", "out")} ${formatTokenShort(outTok)}` : "",
         ]
           .filter(Boolean)
           .join(", ")
@@ -964,7 +1012,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   return (
     <div className={`assistant-block ${highlighted ? "search-hit" : ""}`}>
       <div className="assistant-head">
-        <span className={`speaker-label ${speaker.cls}`}>{speaker.label}</span>
+        {thread.mode === "pair" && <span className={`speaker-label ${speaker.cls}`}>{speaker.label}</span>}
         {turn.round > 0 && <span>{t(`라운드 ${turn.round}`, `Round ${turn.round}`)}</span>}
         {handoff && (
           <span className={`verdict-text ${handoff.verdict}`}>
@@ -975,15 +1023,14 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
                 : t("오류", "Error")}
           </span>
         )}
-        {durationSec && <span>{durationSec}</span>}
-        {tokSummary && <span className="token-meta">{tokSummary}</span>}
         {turn.status === "aborted" && <span style={{ color: "var(--warning)" }}>{t("중단됨", "Aborted")}</span>}
         {turn.status === "error" && <span style={{ color: "var(--danger)" }}>{t("실행 오류", "Error")}</span>}
       </div>
 
-      {turn.thinking_text && <ThinkingBlock text={turn.thinking_text} isRunning={isThisTurnRunning && !turn.response} />}
-
-      <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} />
+      <div className="turn-work">
+        {!unread && <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} />}
+        {turn.thinking_text && <ThinkingBlock text={turn.thinking_text} isRunning={isThisTurnRunning && !turn.response} />}
+      </div>
 
       <SessionLinkLines turnId={turn.id} />
 
@@ -1010,8 +1057,12 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
           </TurnStreamingContext.Provider>
         ) : isThisTurnRunning && !hasRunningTool ? (
           <span className="streaming-status">
-            <span className="streaming-spinner" aria-hidden="true" />
-            <span>{t("응답 정리 중", "Composing response")}</span>
+            {!unread && <span className="streaming-spinner" aria-hidden="true" />}
+            <span>
+              {unread
+                ? t("지금 단계가 끝나면 읽습니다", "Reads this when the current step ends")
+                : t("응답 정리 중", "Composing response")}
+            </span>
           </span>
         ) : null}
         {isThisTurnRunning && turn.response && (
@@ -1040,7 +1091,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
           {(turn.status === "error" || turn.status === "aborted") && (
             <button
               type="button"
-              className="action-link"
+              className="action-link turn-retry"
               disabled={running}
               onClick={() => onRetry(turn.id)}
             >
@@ -1054,6 +1105,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
               <span>{copied ? t("복사됨", "Copied") : t("복사", "Copy")}</span>
             </button>
           )}
+          <span className="turn-meta">{[thread.mode === "pair" ? "" : speaker.label, durationSec, tokSummary].filter(Boolean).join(", ")}</span>
         </div>
       )}
     </div>
@@ -1064,6 +1116,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     prev.running === next.running &&
     prev.highlighted === next.highlighted &&
     prev.handoff === next.handoff &&
+    prev.unread === next.unread &&
     sameTurnList(prev.inboxTurns, next.inboxTurns) &&
     prev.onOpenFile === next.onOpenFile &&
     prev.thread.mode === next.thread.mode &&
@@ -1159,9 +1212,25 @@ const UserMessageBubble = React.memo(function UserMessageBubble({
   const files = attachments.filter((a) => !a.isImage);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
 
+  const { t } = useI18n();
+  const [reportOpen, setReportOpen] = useState(false);
+  const fromSession = Boolean(turn.source_kind) && !isConnector(turn.source_kind);
+  // The answer below a report already says what came of it: the report itself stays folded.
+  const folded = Boolean(report) && !reportOpen;
+
   return (
-    <div className={`user-bubble${turn.source_kind ? " from-session" : ""}`}>
-      <MessageSourceLine turn={turn} report={report} />
+    <div className={fromSession ? "session-note" : "user-bubble"}>
+      <MessageSourceLine
+        turn={turn}
+        report={report}
+        toggle={
+          report && (
+            <button type="button" className="session-line" aria-expanded={reportOpen} onClick={() => setReportOpen((v) => !v)}>
+              {reportOpen ? t("접기", "Hide") : t("내용 보기", "Show")}
+            </button>
+          )
+        }
+      />
       {viewerIndex !== null && (
         <ImageLightbox
           images={images}
@@ -1187,7 +1256,7 @@ const UserMessageBubble = React.memo(function UserMessageBubble({
                 })
               }
             >
-              <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" decoding="async" />
+              <img src={img.url} alt={img.name} className="user-attach-img" loading="lazy" decoding="async" onError={(e) => void pictureFailed(e.currentTarget, () => {})} />
             </button>
           ))}
         </div>
@@ -1215,7 +1284,7 @@ const UserMessageBubble = React.memo(function UserMessageBubble({
           ))}
         </div>
       )}
-      {report ? <ChildReportBody report={report} /> : text && <div className="user-bubble-text">{text}</div>}
+      {report ? !folded && <ChildReportBody report={report} /> : text && <div className="user-bubble-text">{text}</div>}
     </div>
   );
 });
@@ -1265,11 +1334,9 @@ export const ThreadView = React.memo(function ThreadView({
   onPreviewUrl,
   onPreviewArtifact,
   sessionLinks,
-  decisionFlags = [],
-  onDismissDecisionFlag,
-  onRequestDecisionFix,
   watchdogAlert = null,
   onSteerWatchdog,
+  onAskAgain,
   onAbortWatchdog,
   onDismissWatchdog,
   surfaces = [],
@@ -1311,14 +1378,18 @@ export const ThreadView = React.memo(function ThreadView({
   }, [threads, assistantTurnIdsKey, sessionLinks, thread.id, onSelectThread]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const splitPrimaryRef = useRef<HTMLDivElement | null>(null);
+  const splitVerifierRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const touchDismissRef = useRef<{ y: number; dismissed: boolean } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
-  const lastScrollMetricsRef = useRef<{ top: number; height: number }>({ top: 0, height: 0 });
+  const pinGuardUntilRef = useRef(0);
+  const lastScrollMetricsRef = useRef<ScrollMetrics>({ top: 0, height: 0, clientHeight: 0 });
   const scrollRafRef = useRef<number | null>(null);
   const hadSearchRef = useRef(false);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
+  const [askedAgain, setAskedAgain] = useState<string | null>(null);
 
   // Zero-DOM-mutation search highlighting via CSS Custom Highlight API + smooth scroll to active match
   useEffect(() => {
@@ -1437,70 +1508,89 @@ export const ThreadView = React.memo(function ThreadView({
     limit: INITIAL_RENDER_TURNS,
   });
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
-  const prevRenderedCountRef = useRef(0);
+  // A session opens at its end, so older turns unfolded on an earlier visit are folded again: drawing them all
+  // would hold up the first keys typed after the switch.
+  if (windowState.threadId !== thread.id) setWindowState({ threadId: thread.id, limit: INITIAL_RENDER_TURNS });
   const activeLimit = windowState.threadId === thread.id ? windowState.limit : INITIAL_RENDER_TURNS;
+  const lastTurn = turns[turns.length - 1];
+  const lastTurnId = lastTurn?.id ?? "";
 
   useEffect(() => {
     setShowClearedHistory(false);
   }, [thread.id, lastClearTurnId]);
 
-  const pinToBottom = () => {
+  const pinToBottom = (withGuard = false) => {
+    if (withGuard) pinGuardUntilRef.current = performance.now() + 250;
     const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollMetricsRef.current = {
+        top: el.scrollTop,
+        height: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
+    }
+    if (splitPrimaryRef.current) {
+      splitPrimaryRef.current.scrollTop = splitPrimaryRef.current.scrollHeight;
+    }
+    if (splitVerifierRef.current) {
+      splitVerifierRef.current.scrollTop = splitVerifierRef.current.scrollHeight;
+    }
   };
 
   useLayoutEffect(() => {
     stickRef.current = true;
     setShowJumpBtn(false);
     prependAnchorRef.current = null;
-    prevRenderedCountRef.current = turns.length;
-    pinToBottom();
-    const raf = requestAnimationFrame(() => {
-      if (stickRef.current) pinToBottom();
+    pinToBottom(true);
+    let raf2: number | null = null;
+    const raf1 = requestAnimationFrame(() => {
+      if (stickRef.current) pinToBottom(true);
+      raf2 = requestAnimationFrame(() => {
+        if (stickRef.current) pinToBottom();
+      });
     });
-    return () => cancelAnimationFrame(raf);
-  }, [thread.id, viewMode]);
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2 !== null) cancelAnimationFrame(raf2);
+    };
+  }, [thread.id, viewMode, pinRequest]);
 
-  // A message the user just sent: re-stick to the bottom so the new turn and its reply stay in view.
+  // Keep viewport pinned to bottom before first paint when turns load/update (0 -> N or cached -> fresh snapshot),
+  // while preserving scroll anchor when expanding earlier turns upward.
   useLayoutEffect(() => {
-    if (!pinRequest) return;
-    stickRef.current = true;
-    setShowJumpBtn(false);
-    pinToBottom();
-  }, [pinRequest]);
-
-  // Keep viewport pinned to bottom before first paint when an uncached thread finishes loading (0 -> N turns)
-  useLayoutEffect(() => {
-    const prevCount = prevRenderedCountRef.current;
-    prevRenderedCountRef.current = turns.length;
     const el = scrollRef.current;
     if (prependAnchorRef.current && el) {
       const anchor = prependAnchorRef.current;
       prependAnchorRef.current = null;
       el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
-      lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
+      lastScrollMetricsRef.current = {
+        top: el.scrollTop,
+        height: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
       return;
     }
-    if (prevCount === 0 && turns.length > 0 && el && stickRef.current) {
+    if (stickRef.current) {
       pinToBottom();
     }
-  }, [turns.length, activeLimit]);
+  }, [turns.length, lastTurnId, activeLimit, loading]);
 
-  // Keep pinned to bottom as images / syntax blocks finish laying out after thread switch
+  // Keep pinned to bottom as images / syntax blocks / composer / banners change layout after thread switch
   useEffect(() => {
     const inner = innerRef.current;
-    if (!inner || typeof ResizeObserver === "undefined") return;
+    const scroller = scrollRef.current;
+    if ((!inner && !scroller) || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       if (prependAnchorRef.current) return;
       if (stickRef.current) {
         pinToBottom();
       }
     });
-    ro.observe(inner);
+    if (inner) ro.observe(inner);
+    if (scroller) ro.observe(scroller);
     return () => ro.disconnect();
-  }, [thread.id, viewMode, turns.length > 0]);
+  }, [thread.id, viewMode, loading, turns.length > 0, lastClearTurnId, showClearedHistory]);
 
   useEffect(() => {
     if (!stickRef.current) return;
@@ -1511,9 +1601,13 @@ export const ThreadView = React.memo(function ThreadView({
     });
   }, [
     turns.length,
-    turns[turns.length - 1]?.response.length,
-    turns[turns.length - 1]?.tool_events_json.length,
-    turns[turns.length - 1]?.thinking_text?.length,
+    lastTurnId,
+    lastTurn?.response.length,
+    lastTurn?.tool_events_json.length,
+    lastTurn?.thinking_text?.length,
+    Boolean(thread.compacting),
+    Boolean(watchdogAlert),
+    surfaces.length,
   ]);
 
   useEffect(() => {
@@ -1547,25 +1641,30 @@ export const ThreadView = React.memo(function ThreadView({
     if (!el) return;
     // The transcript never scrolls sideways; undo any horizontal offset iOS applies (focus, selection, scrollIntoView).
     if (el.scrollLeft !== 0) el.scrollLeft = 0;
-    const prev = lastScrollMetricsRef.current;
-    const heightGrew = el.scrollHeight > prev.height + 2;
-    const userScrolledUp = el.scrollTop < prev.top - 2;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = dist < 90;
+    const curr: ScrollMetrics = {
+      top: el.scrollTop,
+      height: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+    const res = evaluateScrollEvent({
+      prev: lastScrollMetricsRef.current,
+      curr,
+      wasSticky: stickRef.current,
+      hasPrependAnchor: Boolean(prependAnchorRef.current),
+      inPinGuard: performance.now() < pinGuardUntilRef.current,
+    });
 
-    // If content grew (e.g. image finished loading) while stuck to bottom and user did not scroll up, stay pinned
-    if (stickRef.current && heightGrew && !userScrolledUp && !prependAnchorRef.current) {
+    if (res.action === "repin") {
       pinToBottom();
       return;
     }
 
-    lastScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight };
-    stickRef.current = nearBottom;
-    setShowJumpBtn((prevShow) => (prevShow === !nearBottom ? prevShow : !nearBottom));
+    lastScrollMetricsRef.current = curr;
+    stickRef.current = res.nextSticky;
+    setShowJumpBtn((prevShow) => (prevShow === res.showJumpBtn ? prevShow : res.showJumpBtn));
     if (
-      el.scrollTop < 220 &&
+      res.shouldExpandOlder &&
       !searchQuery.trim() &&
-      !prependAnchorRef.current &&
       (turns.length > activeLimit || (hasMoreTurns && !loadingMoreTurns))
     ) {
       expandOlderTurns(el);
@@ -1583,10 +1682,10 @@ export const ThreadView = React.memo(function ThreadView({
     lastClearIdx >= 0
       ? turns.slice(0, lastClearIdx).filter((t) => t.role !== "system").length
       : 0;
-  const scopedTurns =
-    lastClearIdx >= 0 && !showClearedHistory && !q
-      ? turns.slice(lastClearIdx + 1)
-      : turns;
+  // Messages read at the same moment get one answer, on the last of them: the parts in between have nothing to show.
+  const scopeStart = lastClearIdx >= 0 && !showClearedHistory && !q ? lastClearIdx + 1 : 0;
+  const scopedTurns = useMemo(() => turns.slice(scopeStart).filter((t) => !isEmptyPart(t)), [turns, scopeStart]);
+  const runningPrimaryIds = scopedTurns.filter((t) => t.role === "primary" && t.status === "running").map((t) => t.id);
 
   const { surfacesByTurn, orphanSurfaces } = useMemo(() => {
     const byTurn = new Map<string, SurfaceBlockRecord[]>();
@@ -1637,7 +1736,7 @@ export const ThreadView = React.memo(function ThreadView({
             </span>
             <span className="topbar-meta">{thread.primary_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
           </div>
-          <div className="messages-scroll">
+          <div key={`${thread.id}:primary`} className="messages-scroll" ref={splitPrimaryRef}>
             {primaryTurns.length === 0 ? (
               <div className="empty-state">{t("주 에이전트 대화가 아직 없습니다.", "No primary agent messages yet.")}</div>
             ) : (
@@ -1668,6 +1767,7 @@ export const ThreadView = React.memo(function ThreadView({
                     onHandoff={onHandoff}
                     onRetry={onRetry}
                     inboxTurns={primaryHoist.byHost.get(turn.id)}
+                    unread={runningPrimaryIds.indexOf(turn.id) > 0}
                     onOpenFile={onPreviewFile}
                   />
                 )
@@ -1683,7 +1783,7 @@ export const ThreadView = React.memo(function ThreadView({
             </span>
             <span className="topbar-meta">{thread.verifier_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
           </div>
-          <div className="messages-scroll">
+          <div key={`${thread.id}:verifier`} className="messages-scroll" ref={splitVerifierRef}>
             {verifierTurns.length === 0 ? (
               <div className="empty-state">
                 {t(
@@ -1723,6 +1823,9 @@ export const ThreadView = React.memo(function ThreadView({
   const serverHiddenCount = !q && hasMoreTurns ? Math.max(1, (totalTurns ?? turns.length) - turns.length) : 0;
   const totalHiddenCount = hiddenWindowCount + serverHiddenCount;
   const renderedTurns = hiddenWindowCount > 0 ? visibleTurns.slice(hiddenWindowCount) : visibleTurns;
+  const expiredTurn = lastExpired(turns);
+  // Once: a second click would ask twice, before the message is in the conversation.
+  const expiredLast = expiredTurn === askedAgain ? null : expiredTurn;
   const visibleHoist = hoistInbox(renderedTurns);
 
   if (visibleTurns.length === 0) {
@@ -1735,8 +1838,10 @@ export const ThreadView = React.memo(function ThreadView({
           <h2>
             {lastClearIdx >= 0
               ? t("세션 문맥을 초기화했습니다", "Session context cleared")
-              : thread.mode === "pair"
-                ? t(
+              : thread.bot_id
+                ? thread.title
+                : thread.mode === "pair"
+                  ? t(
                     `${providerName(thread.primary_provider)} 구현, ${providerName(thread.verifier_provider)} 검증 페어 세션`,
                     `Pair session: ${providerName(thread.primary_provider)} primary, ${providerName(thread.verifier_provider)} verifier`
                   )
@@ -1748,7 +1853,9 @@ export const ThreadView = React.memo(function ThreadView({
           <div>
             {lastClearIdx >= 0
               ? t("다음 메시지부터 깨끗한 새 대화로 시작합니다.", "The next message will start a fresh conversation.")
-              : thread.mode === "pair"
+              : thread.bot_id
+                ? t("맡길 일을 적어 주세요.", "Write what you want done.")
+                : thread.mode === "pair"
                 ? t(
                     "코드 변경 시에만 자동 교차 검증이 돌며, 단순 질문도 응답 하단 버튼으로 1클릭 검증을 보낼 수 있습니다.",
                     "Auto cross-verification runs only on code changes, and you can also send any response to verify in one click."
@@ -1808,6 +1915,7 @@ export const ThreadView = React.memo(function ThreadView({
       <SessionNavContext.Provider value={sessionNav}>
       <div className="messages-wrap" ref={rootRef}>
       <div
+        key={thread.id}
         className="messages-scroll"
         ref={scrollRef}
         onScroll={handleScroll}
@@ -1863,14 +1971,31 @@ export const ThreadView = React.memo(function ThreadView({
             return (
               <div
                 key={turn.id}
-                className={`clear-divider${turn.prompt === "/cwd" ? " is-note" : ""}`}
+                className={`clear-divider${["/cwd", "/expired", "/schedule"].includes(turn.prompt) ? " is-note" : ""}`}
                 role="separator"
               >
                 <span title={isCompactDone ? turn.response : undefined}>
                   {isCompactDone
                     ? compactNote(turn.response, lang)
                     : turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
+                  {onAskAgain && turn.id === expiredLast && (
+                    <button type="button" className="ask-again" onClick={() => {
+                      setAskedAgain(turn.id);
+                      void onAskAgain(askAgainText(turn.response)).then((sent) => { if (!sent) setAskedAgain(null); });
+                    }}>
+                      {t("다시 묻게 하기", "Have it ask again")}
+                    </button>
+                  )}
                 </span>
+              </div>
+            );
+          }
+
+          if (turn.role === "user" && turn.source_kind === "resume") {
+            prevAgentProvider = null;
+            return (
+              <div key={turn.id} className="clear-divider" role="separator">
+                <span>{t("끊긴 작업을 이어 합니다", "Going on with the work that was cut off")}</span>
               </div>
             );
           }
@@ -1925,6 +2050,7 @@ export const ThreadView = React.memo(function ThreadView({
                 onHandoff={onHandoff}
                 onRetry={onRetry}
                 inboxTurns={visibleHoist.byHost.get(turn.id)}
+                unread={runningPrimaryIds.indexOf(turn.id) > 0}
                 onOpenFile={onPreviewFile}
               />
               {onSurfaceAction &&
@@ -1940,6 +2066,7 @@ export const ThreadView = React.memo(function ThreadView({
           );
         })}
         {thread.compacting && <CompactingLine info={thread.compacting} />}
+        <CutLine threadId={thread.id} running={running} />
         {running && watchdogAlert && (
           <div className="watchdog-alert-card" role="alert">
             <div className="watchdog-alert-head">
@@ -1950,7 +2077,7 @@ export const ThreadView = React.memo(function ThreadView({
               {onDismissWatchdog && (
                 <button
                   type="button"
-                  className="decision-flag-close"
+                  className="watchdog-alert-close"
                   title={t("무시", "Dismiss")}
                   aria-label={t("무시", "Dismiss")}
                   onClick={onDismissWatchdog}
@@ -1987,54 +2114,6 @@ export const ThreadView = React.memo(function ThreadView({
               onOpenFile={onPreviewFile}
             />
           ))}
-        {!running && decisionFlags.length > 0 && (
-          <div className="decision-flags-card" role="region" aria-label={t("턴 종료 결정 검토", "Turn decision review")}>
-            <div className="decision-flags-head">
-              <span className="decision-flags-title">
-                <AlertTriangle size={14} />
-                <span>{t(`결정/주의 사항 ${decisionFlags.length}건 감지`, `${decisionFlags.length} decision flag(s) detected`)}</span>
-              </span>
-              {onDismissDecisionFlag && (
-                <button
-                  type="button"
-                  className="decision-flags-dismiss-all"
-                  onClick={() => onDismissDecisionFlag()}
-                >
-                  {t("모두 확인", "Dismiss all")}
-                </button>
-              )}
-            </div>
-            <ul className="decision-flags-list">
-              {decisionFlags.map((flag) => (
-                <li key={flag.id} className={`decision-flag-row is-${flag.severity}`}>
-                  <span className="decision-flag-label">{flag.label}</span>
-                  <span className="decision-flag-excerpt">{flag.excerpt}</span>
-                  {onRequestDecisionFix && (
-                    <button
-                      type="button"
-                      className="decision-flag-fix"
-                      title={t("이 항목을 원래 요구사항대로 수정 지시", "Ask the agent to address this flag")}
-                      onClick={() => onRequestDecisionFix(flag)}
-                    >
-                      {t("수정 지시", "Fix")}
-                    </button>
-                  )}
-                  {onDismissDecisionFlag && (
-                    <button
-                      type="button"
-                      className="decision-flag-close"
-                      title={t("확인", "Dismiss")}
-                      aria-label={t("확인", "Dismiss")}
-                      onClick={() => onDismissDecisionFlag(flag.id)}
-                    >
-                      <X size={12} />
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
         <div ref={endRef} />
         </div>
       </div>

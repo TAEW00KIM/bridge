@@ -8,6 +8,7 @@ import {
   REPORT_PROMPT_PREFIX,
   REPORT_TOTAL_CHARS,
   buildParentReportPrompt,
+  pickReportText,
   summarizeReportText,
   type ChildReport,
 } from "./parent-report.js";
@@ -39,9 +40,20 @@ describe("parent report formatting", () => {
     assert.ok(long.endsWith("(이하 생략)"));
   });
 
+  it("reports the closing answer, with the text before it only when the answer is very short", () => {
+    const notes = Array.from({ length: 30 }, (_, i) => `진행 메모 ${i} ${"가".repeat(80)}`).join("\n\n");
+    const answer = `결론입니다. ${"나".repeat(400)}`;
+    assert.equal(pickReportText(`${notes}\n\n${answer}`, answer), answer);
+    const short = pickReportText(`${notes}\n\n표로 정리한 결과\n\n끝났습니다.`, "끝났습니다.");
+    assert.ok(short.endsWith("표로 정리한 결과\n\n끝났습니다."));
+    assert.ok(short.length <= 1500 && !short.includes("진행 메모 0 "));
+    assert.equal(pickReportText("전체 응답"), "전체 응답", "adapters that only return the whole text");
+    assert.equal(pickReportText("", "끝"), "끝");
+  });
+
   it("includes title, threadId, status, and stays within the total budget", () => {
     const reports = Array.from({ length: 12 }, (_, i) =>
-      report({ key: `k${i}`, childThreadId: `child-${i}`, childTitle: `세션 ${i}`, text: "x".repeat(2000) })
+      report({ key: `k${i}`, childThreadId: `child-${i}`, childTitle: `세션 ${i}`, text: "x".repeat(5000) })
     );
     const prompt = buildParentReportPrompt(reports);
     assert.ok(prompt.startsWith(REPORT_PROMPT_PREFIX));
@@ -107,6 +119,35 @@ describe("ParentReportQueue", () => {
     q.enqueue(report({ key: "r2", parentThreadId: "archived" }));
     await new Promise((r) => setImmediate(r));
     assert.equal(q.pending("archived").length, 0);
+  });
+
+  it("goes into the parent's running turn when that turn can take it, and retries until it can", async () => {
+    const sent: Array<{ prompt: string; join: boolean; count: number }> = [];
+    let joinable = false;
+    const q = new ParentReportQueue({
+      isBusy: () => true,
+      canReceive: () => true,
+      canJoin: () => joinable,
+      send: async (_p, prompt, batch, join) => {
+        sent.push({ prompt, join, count: batch.length });
+      },
+      joinDelayMs: 10,
+      retryMs: 10,
+    });
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    q.enqueue(report({ key: "j1", childThreadId: "a", childTitle: "A" }));
+    q.enqueue(report({ key: "j2", childThreadId: "b", childTitle: "B" }));
+    await wait(60);
+    assert.equal(sent.length, 0, "an open approval or a compaction holds the report");
+    assert.equal(q.pending("parent").length, 2);
+    joinable = true;
+    await wait(60);
+    assert.deepEqual(sent.map((s) => [s.join, s.count]), [[true, 2]], "children finishing together arrive as one message");
+    assert.match(sent[0].prompt, /하던 작업은 멈추지 말고/);
+    q.enqueue(report({ key: "j3" }));
+    assert.equal(q.take("parent").length, 1, "bridge_check_inbox still gets it first");
+    await wait(40);
+    assert.equal(sent.length, 1);
   });
 
   it("replaces an undelivered waiting notice with the child's later result and ignores self-parenting", async () => {
@@ -258,5 +299,34 @@ rl.on("line", (line) => {
       db.close();
       delete process.env.CLAUDE_BIN;
     }
+  });
+});
+
+describe("a report left when the store is already closed", () => {
+  it("is logged, not thrown where nobody catches it", async () => {
+    const thrown: unknown[] = [];
+    const note = (err: unknown) => thrown.push(err);
+    process.on("unhandledRejection", note);
+    let closed = false;
+    const logs: string[] = [];
+    const q = new ParentReportQueue({
+      isBusy: () => !closed,
+      canReceive: () => {
+        throw new Error("database is not open");
+      },
+      send: async () => {},
+      log: (msg) => logs.push(msg),
+    });
+    try {
+      q.enqueue(report({ key: "a" })); // waits for the busy parent
+      closed = true;
+      q.flushSafely("parent"); // the parent's run ends during shutdown
+      q.enqueue(report({ key: "b" }));
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      process.off("unhandledRejection", note);
+    }
+    assert.deepEqual(thrown, []);
+    assert.equal(logs.filter((l) => l.includes("database is not open")).length, 2);
   });
 });
