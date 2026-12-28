@@ -35,7 +35,9 @@
 //   직접 부르기: <METHOD> <path> <json>   calls Bridge's API with curl from its shell; {나} in the path or body is this session
 //   답하기: <text>              answers with exactly that line, after 도구 and 천천히 if they are there too
 //   봇에게 맡겨: <bot> | <task>  hands the task to a bot with bridge_ask_bot
-//   브리지 도구: <name> <json>   uses one of Bridge's MCP tools and answers with what it got
+//   브리지 도구: <name> <json>   uses one of Bridge's MCP tools and answers with what it got (several lines: one after another)
+//   먼저 말해: <text>           says that before the tools
+//   차례로: <json>               does these in order: ["말", text, ms] writes, ["도구", command, ms] runs, ["브리지", name, args]; the last one written is the answer
 //   떼어 부르기: ...             the same, from a process cut loose from the CLI
 //   (both take "(<id>인 척) " before the method: the request then names that session as its own)
 // FAKE_CLAUDE_SCENE=<file>: JSON of ordinary messages and the words above they stand for, for pictures.
@@ -264,7 +266,7 @@ async function obey(turn, prompt) {
   // Only the user's own words choose the action, not the text Bridge puts in front of them.
   const words = prompt.split(" 끝]\n\n").pop().replace(/^[\s\S]*\[현재 사용자 요청\]\n\n/, "").replace(/^\[(?:상위|다른) 세션 "[^\n]*\]\n\n/, "");
   const scene = process.env.FAKE_CLAUDE_SCENE ? JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_SCENE, "utf8")) : {};
-  const said = scene[words.trim()] ?? words;
+  const said = scene[words.trim()] ?? scene[words.split("\n\n").pop().trim()] ?? words;
   let m;
   const given = (text) => {
     try {
@@ -278,7 +280,37 @@ async function obey(turn, prompt) {
     const body = said.split("최종 응답 앞부분:\n")[1]?.trim() ?? "";
     return `맡긴 일이 끝났습니다. ${body.split("\n")[0]}`;
   }
-  if ((m = /브리지 도구: *(\w+) (\{.*\})/.exec(said))) return callBridge(turn, m[1], JSON.parse(m[2]));
+  if ((m = /^차례로: *(\[[\s\S]*)/.exec(said))) {
+    const steps = JSON.parse(m[1]);
+    const [, answer, ms] = steps.pop();
+    for (const [what, a, b] of steps) {
+      if (what === "도구") await useTool(turn, "Bash", { command: a }, () => sleep(b));
+      else if (what === "브리지") await callBridge(turn, a, b);
+      else {
+        stream({ type: "message_start" });
+        stream({ type: "content_block_start", content_block: { type: "text" } });
+        const parts = a.match(/[\s\S]{1,8}/g);
+        for (const text of parts) {
+          stream({ type: "content_block_delta", delta: { type: "text_delta", text } });
+          await sleep((b ?? 0) / parts.length);
+        }
+        note(a);
+      }
+    }
+    turn.answerMs = ms ?? 0;
+    return answer;
+  }
+  if ((m = /먼저 말해: *(.+)/.exec(said))) {
+    stream({ type: "message_start" });
+    stream({ type: "content_block_start", content_block: { type: "text" } });
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: m[1] } });
+    note(m[1]);
+  }
+  if (/브리지 도구: *\w+ \{/.test(said)) {
+    const got = [];
+    for (const [, tool, args] of said.matchAll(/브리지 도구: *(\w+) (\{.*\})/g)) got.push(await callBridge(turn, tool, JSON.parse(args)));
+    return got.join("\n---\n");
+  }
   if ((m = /도구 쓰기: *(\S+) (\{.*\})/.exec(said))) {
     await useTool(turn, m[1], JSON.parse(m[2]), () => {});
     return `${m[1]}을 썼습니다.`;

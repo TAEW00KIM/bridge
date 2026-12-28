@@ -251,7 +251,6 @@ interface SidebarProps {
   defaultProvider: Provider;
   onChangeDefaultProvider: (next: Provider) => void;
   selectedThreadId: string | null;
-  activeView: "all" | "split" | "primary" | "verifier";
   health: HealthInfo | null;
   concurrentRuns: number;
   theme: "light" | "dark";
@@ -260,7 +259,7 @@ interface SidebarProps {
   runLimit: number;
   worktreeByDefault: boolean;
   onOpenGoPalette: () => void;
-  onSelectThread: (id: string, view?: "all" | "split" | "primary" | "verifier") => void;
+  onSelectThread: (id: string) => void;
   onInspectSubagent?: (threadId: string, subagentId: string) => void;
   onCreateThread: (projectId: string, preset: ThreadPreset, useWorktree: boolean) => Promise<void>;
   onRenameThread: (id: string, title: string) => Promise<void>;
@@ -277,7 +276,7 @@ interface SidebarProps {
   onReorderThreads?: (orderedThreadIds: string[]) => Promise<void>;
 }
 
-export function Sidebar({
+export const Sidebar = React.memo(function Sidebar({
   asideRef,
   collapsed,
   width,
@@ -291,7 +290,6 @@ export function Sidebar({
   defaultProvider,
   onChangeDefaultProvider,
   selectedThreadId,
-  activeView,
   health,
   concurrentRuns,
   theme,
@@ -467,25 +465,24 @@ export function Sidebar({
   const selectedBotId = threads.find((t) => t.id === selectedThreadId)?.bot_id ?? null;
   const shownBots = q ? bots.filter((b) => scoreGoMatch(q, b.name) !== null) : bots;
 
-  /** What runs inside a session (its verifier, its subagents), under its row wherever the row stands. */
+  /** The subagents of a session, under its row wherever the row stands. */
   const subSessions = (t: ThreadRecord, depth: number) =>
-    ((t.mode === "pair" && selectedThreadId === t.id) || (t.subagents && t.subagents.length > 0)) && (
+    t.subagents && t.subagents.length > 0 && (
       <div className="sub-session-list" style={{ "--depth": depth } as React.CSSProperties}>
-        {t.subagents &&
-          t.subagents.map((sa) => (
+        {t.subagents.map((sa) => (
             <div
               key={sa.id}
               className="sub-session-item subagent-tree-item"
               title={`${sa.role}: ${sa.task}`}
               onClick={() => {
-                onSelectThread(t.id, "all");
+                onSelectThread(t.id);
                 onInspectSubagent?.(t.id, sa.id);
               }}
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
-                  onSelectThread(t.id, "all");
+                  onSelectThread(t.id);
                   onInspectSubagent?.(t.id, sa.id);
                 }
               }}
@@ -509,42 +506,6 @@ export function Sidebar({
               </span>
             </div>
           ))}
-        {t.mode === "pair" && selectedThreadId === t.id && (
-          <>
-            <div
-              className={`sub-session-item ${selectedThreadId === t.id && activeView === "verifier" ? "selected" : ""}`}
-              onClick={() => onSelectThread(t.id, "verifier")}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") onSelectThread(t.id, "verifier");
-              }}
-            >
-              <span className="thread-item-title">
-                {trText(`${shortProvider(t.verifier_provider)} 검증 세션`, `${shortProvider(t.verifier_provider)} verifier`)}
-              </span>
-              <span className="thread-item-sub">
-                {t.verifier_sid ? trText("연결됨", "Connected") : trText("대기", "Idle")}
-              </span>
-            </div>
-            <div
-              className={`sub-session-item ${selectedThreadId === t.id && activeView === "split" ? "selected" : ""}`}
-              onClick={() => onSelectThread(t.id, "split")}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") onSelectThread(t.id, "split");
-              }}
-            >
-              <span className="thread-item-title">
-                {trText(
-                  `${shortProvider(t.primary_provider)} <-> ${shortProvider(t.verifier_provider)} 분할 보기`,
-                  `${shortProvider(t.primary_provider)} <-> ${shortProvider(t.verifier_provider)} split view`
-                )}
-              </span>
-            </div>
-          </>
-        )}
       </div>
     );
 
@@ -870,7 +831,7 @@ export function Sidebar({
 
       const item = (
         <div
-          className={`thread-item ${t.running ? "two-lines" : ""} ${isSelected && activeView !== "verifier" ? "selected" : ""}`}
+          className={`thread-item ${t.running ? "two-lines" : ""} ${isSelected ? "selected" : ""}`}
           style={{ "--depth": depth } as React.CSSProperties}
           draggable={shape === "line" ? canDragProj && editingId !== t.id : canDragThread}
           onDragStart={(e) => {
@@ -882,7 +843,7 @@ export function Sidebar({
             setDragState({ kind: "thread", id: t.id, scope: dragScope });
           }}
           onDragEnd={clearDrag}
-          onClick={() => onSelectThread(t.id, "all")}
+          onClick={() => onSelectThread(t.id)}
           role="button"
           tabIndex={0}
           title={
@@ -894,7 +855,7 @@ export function Sidebar({
             // Not the keys of a button or of the name field inside.
             if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
             e.preventDefault();
-            onSelectThread(t.id, "all");
+            onSelectThread(t.id);
           }}
         >
           {(t.waitingApproval || t.compacting || t.running) && (
@@ -1359,15 +1320,15 @@ export function Sidebar({
             {waitingThreads.map((t) => (
               <React.Fragment key={t.id}>
               <div
-                className={`thread-item two-lines ${selectedThreadId === t.id && activeView !== "verifier" ? "selected" : ""}`}
+                className={`thread-item two-lines ${selectedThreadId === t.id ? "selected" : ""}`}
                 role="button"
                 tabIndex={0}
                 title={t.title}
-                onClick={() => onSelectThread(t.id, "all")}
+                onClick={() => onSelectThread(t.id)}
                 onKeyDown={(e) => {
                   if (e.key !== "Enter" && e.key !== " ") return;
                   e.preventDefault();
-                  onSelectThread(t.id, "all");
+                  onSelectThread(t.id);
                 }}
               >
                 <span className="thread-item-words">
@@ -1440,11 +1401,11 @@ export function Sidebar({
                 <div
                   key={t.id}
                   className={`thread-item archived ${selectedThreadId === t.id ? "selected" : ""}`}
-                  onClick={() => onSelectThread(t.id, "all")}
+                  onClick={() => onSelectThread(t.id)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") onSelectThread(t.id, "all");
+                    if (e.key === "Enter" || e.key === " ") onSelectThread(t.id);
                   }}
                 >
                   <span className={`dot ${t.primary_provider}`} />
@@ -1465,6 +1426,7 @@ export function Sidebar({
           </div>
         )}
       </div>
+      <div className="sidebar-fade" aria-hidden="true" />
 
       <UsageLimits />
 
@@ -1489,4 +1451,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

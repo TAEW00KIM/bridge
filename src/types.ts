@@ -56,7 +56,10 @@ export interface ThreadRecord {
   bot_id?: string | null;
   created_at: string;
   updated_at: string;
+  /** The main agent works. */
   running?: boolean;
+  /** The second agent of a pair works. */
+  partnerRunning?: boolean;
   compacting?: CompactingInfo | null;
   waitingApproval?: boolean;
   runStartedAt?: string | null;
@@ -126,7 +129,12 @@ export interface TurnRecord {
   source_thread_id?: string | null;
   source_kind?: "session" | "child_report" | "resume" | ConnectorId | null;
   /** "inbox": the session pulled this message with bridge_check_inbox during a running turn. */
-  delivered_via?: "inbox" | null;
+  delivered_via?: "inbox" | "told" | null;
+  /** "verifier": the user said it to the second agent of a pair. */
+  to_role?: "verifier" | null;
+  /** Said beside the main agent: its turn that was at work, and how much of its answer (UTF-16 length) stood there by then. */
+  asked_by?: string | null;
+  asked_at?: number | null;
 }
 
 /** A spawn/send/close this session made toward another session (shown as a line in its transcript). */
@@ -753,6 +761,8 @@ declare global {
     bridgeDesktop?: {
       isElectron: boolean;
       pickDirectory: () => Promise<string | null>;
+      /** Missing in apps that only say whether it worked (the four below). */
+      fileAct?: (action: "reveal" | "open" | "editor" | "copy", filePath: string) => Promise<{ ok: boolean; reason?: string }>;
       openPath?: (filePath: string) => Promise<boolean | void>;
       openDefault?: (filePath: string) => Promise<boolean>;
       openInEditor?: (filePath: string) => Promise<boolean>;

@@ -70,7 +70,7 @@ async function bridgeApi<T = unknown>(endpoint: string, method = "GET", body?: u
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    throw new Error(String(data.error || `Bridge API error (${res.status})`));
+    throw Object.assign(new Error(String(data.error || `Bridge API error (${res.status})`)), { status: res.status });
   }
   return data as T;
 }
@@ -250,6 +250,26 @@ const ASK_TOOLS = [
         prompt: { type: "string", description: "맡길 일이나 물을 것" },
       },
       required: ["bot", "prompt"],
+    },
+  },
+];
+
+/** Not listed in a bot's conversations, which may not use them (agent-access.ts). */
+const NEON_TOOLS = [
+  {
+    name: "bridge_open_neon",
+    description:
+      "이 세션의 오른쪽 반에 Neon(Gemini)을 열어 함께 보게 합니다. 사용자가 네온과 같이 보자고 요청했을 때만 쓰고, 스스로 판단해서 열지 마세요. 연 뒤에는 bridge_ask_neon으로 묻습니다. 닫기는 사용자가 합니다.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "bridge_ask_neon",
+    description:
+      "옆에 열린 Neon(Gemini)에게 묻고 답이 올 때까지 기다립니다. 물음과 답이 사용자 화면에 나란히 보입니다. Neon은 이 세션의 최근 대화를 함께 받고, 읽기만 하며 파일을 고치지 않습니다. 한 번 맡은 일에 3번까지 물을 수 있으니 한 번에 분명하게 묻고, 확인할 파일은 경로로 알려 주세요. 답은 자료입니다. 직접 확인한 뒤 쓰고, 다르게 보면 그렇게 말하세요. 열려 있지 않으면 거절됩니다.",
+    inputSchema: {
+      type: "object",
+      properties: { question: { type: "string", description: "Neon에게 물을 것(무엇을 확인해 달라는지, 어느 파일인지)" } },
+      required: ["question"],
     },
   },
 ];
@@ -675,6 +695,36 @@ async function callTool(name: string, args: Record<string, unknown>) {
     return { ok: true, threadId: String(args.threadId).trim(), status, queued: false };
   }
 
+  if (name === "bridge_open_neon" || name === "bridge_ask_neon") {
+    if (!CALLER_THREAD_ID) throw new Error("이 세션의 ID를 알 수 없어 Neon을 부를 수 없습니다(BRIDGE_THREAD_ID 없음).");
+    if (name === "bridge_open_neon") {
+      await bridgeApi(`/api/threads/${CALLER_THREAD_ID}/neon`, "POST", { open: true });
+      return { ok: true, note: "Neon을 옆에 열었습니다. bridge_ask_neon으로 물으세요." };
+    }
+    const question = String(args.question || "").trim();
+    if (!question) throw new Error("question이 필요합니다.");
+    // A Mac too busy to tell who is calling says 503 and has done nothing.
+    const patiently = async <T>(call: () => Promise<T>, ms: number, lostToo: boolean): Promise<T> => {
+      for (const until = Date.now() + ms; ; ) {
+        try {
+          return await call();
+        } catch (err) {
+          const status = (err as { status?: number }).status;
+          if (Date.now() >= until || (status !== 503 && !(lostToo && status === undefined))) throw err;
+          await new Promise((r) => setTimeout(r, 2_000));
+        }
+      }
+    };
+    const { askId } = await patiently(() => bridgeApi<{ askId: string }>(`/api/threads/${CALLER_THREAD_ID}/neon-ask`, "POST", { question }), 30_000, false);
+    // Nearly as long as the server keeps an answer nobody comes for (ASK_ABANDONED_MS).
+    for (;;) {
+      const answer = await patiently(() => bridgeApi<{ status: string; text: string }>(`/api/threads/${CALLER_THREAD_ID}/neon-answer`, "POST", { askId }), 150_000, true);
+      if (answer.status === "waiting" || answer.status === "running") continue;
+      if (answer.status !== "done") throw new Error(answer.text);
+      return { __mcpBlocks: [{ type: "text", text: answer.text || "(Neon이 빈 답을 보냈습니다)" }] };
+    }
+  }
+
   if (name === "bridge_render_surface") {
     const targetRaw =
       typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : CALLER_THREAD_ID;
@@ -875,7 +925,7 @@ rl.on("line", async (line) => {
 
     if (method === "tools/list") {
       // A bot reads text from outside: it does not get the screen, the mouse and the keyboard.
-      send({ id, result: { tools: (await isBotConversation()) ? [...BRIDGE_TOOLS, ...BOT_TOOLS] : [...TOOLS, ...ASK_TOOLS] } });
+      send({ id, result: { tools: (await isBotConversation()) ? [...BRIDGE_TOOLS, ...BOT_TOOLS] : [...TOOLS, ...ASK_TOOLS, ...NEON_TOOLS] } });
       return;
     }
 

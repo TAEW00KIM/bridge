@@ -13,6 +13,7 @@ import { BridgeDB } from "../server/db.js";
 import { buildParentReportPrompt } from "../server/parent-report.js";
 import { BotFiles } from "../server/bots.js";
 import { createBotThread } from "../server/bot-routes.js";
+import { OPEN_MARK } from "../server/partner.js";
 import type { Provider, TurnRole } from "../server/types.js";
 
 const dbPath = process.env.BRIDGE_DB_PATH;
@@ -51,6 +52,9 @@ function turn(input: {
   minutesAgo: number;
   source_thread_id?: string | null;
   source_kind?: "session" | "child_report" | null;
+  to_role?: "verifier";
+  asked_by?: string;
+  asked_at?: number;
 }) {
   const rec = db.createTurn({
     thread_id: input.thread,
@@ -63,6 +67,9 @@ function turn(input: {
     round: input.round ?? 0,
     source_thread_id: input.source_thread_id ?? null,
     source_kind: input.source_kind ?? null,
+    to_role: input.to_role,
+    asked_by: input.asked_by,
+    asked_at: input.asked_at,
   });
   db.updateTurn(rec.id, {
     tool_events_json: JSON.stringify(
@@ -406,6 +413,84 @@ const handoff = db.createHandoff({
 });
 stamp("handoffs", handoff.id, 93);
 
+// ---------------------------------------------------------------- bridge-core: Neon beside Claude (two columns)
+const beside = db.createThread({
+  project_id: core.id,
+  title: "Messages lost when a run stops",
+  mode: "pair",
+  primary_provider: "claude",
+  primary_model: "opus",
+  primary_effort: "high",
+  verifier_provider: "agy",
+  verifier_model: "gemini-4-neon-high",
+  auto_verify: false,
+});
+turn({
+  thread: beside.id,
+  role: "user",
+  prompt: "Messages sent while a run is being stopped sometimes disappear. Find out why, and check it with Neon before you change anything.",
+  minutesAgo: 64,
+});
+const said = [
+  "`drain()` in `server/message-queue.ts` deletes the row first and sends the message after that. If the run stops in between, the message is gone. I will ask Neon to look for other ways to lose one.\n\n",
+  "That fits the reports where the message came back later. My fix would be to delete the row only after the send is confirmed.\n\n",
+  [
+    "Neon and I agree on the cause. What I would change:",
+    "",
+    "1. Delete the row after the send is confirmed.",
+    "2. Give each message an id, so that a second delivery is ignored.",
+    "3. Look at the queue again after a stop.",
+    "",
+    "I have not changed anything yet. Shall I go ahead?",
+  ].join("\n"),
+];
+const besideTurn = turn({
+  thread: beside.id,
+  role: "primary",
+  provider: "claude",
+  model: "opus",
+  prompt: "",
+  response: said.join(""),
+  tools: [
+    { name: "Read", summary: "server/message-queue.ts" },
+    { name: "Grep", summary: "drain( in server/" },
+  ],
+  usage: { input_tokens: 31200, output_tokens: 420, duration_ms: 96000, context_used: 31200, context_size: 200000 },
+  minutesAgo: 63,
+});
+const mark = db.createTurn({ thread_id: beside.id, role: "system", provider: null, model: null, prompt: OPEN_MARK, response: "여기부터 Neon과 함께", status: "done", asked_by: besideTurn });
+stamp("turns", mark.id, 62.9);
+const neon = (prompt: string, response: string, tools: Tool[], minutesAgo: number, asked?: number) =>
+  turn({
+    thread: beside.id,
+    role: "verifier",
+    provider: "agy",
+    model: "gemini-4-neon-high",
+    prompt,
+    response,
+    tools,
+    usage: { input_tokens: 14200, output_tokens: 130, duration_ms: 21000 },
+    asked_by: asked === undefined ? undefined : besideTurn,
+    asked_at: asked,
+    minutesAgo,
+  });
+neon(
+  "Is there another way a queued message can get lost in `server/message-queue.ts` when a run is stopped?",
+  "One that only looks like it: `onRunFinished()` returns early after a stop, so what waits is not sent until the next run ends.\n\nThe delete in `drain()` is the only place where a message is really lost.",
+  [{ name: "read_file", summary: "server/message-queue.ts" }],
+  62.5,
+  said[0].length
+);
+neon(
+  "If the row is deleted only after the send is confirmed, can a message be sent twice?",
+  "Yes, when the app quits between the two steps. Give each message an id and ignore one that has already been taken.",
+  [{ name: "read_file", summary: "server/orchestrator.ts" }],
+  62,
+  said[0].length + said[1].length
+);
+turn({ thread: beside.id, role: "user", prompt: "Which of the three would you do first?", to_role: "verifier", minutesAgo: 60 });
+neon("Which of the three would you do first?", "The delete, together with the id. That one loses messages, the other only delays them.", [], 59.5);
+
 // ---------------------------------------------------------------- other projects (sidebar filler)
 const mobileThread = db.createThread({
   project_id: mobile.id,
@@ -511,6 +596,7 @@ touchThread(lead.id, 5);
 touchThread(botThread.id, 3);
 touchThread(audit.id, 18);
 touchThread(changelog.id, 6);
+touchThread(beside.id, 59);
 touchThread(pair.id, 93);
 touchThread(mobileThread.id, 178);
 touchThread(swipeThread.id, 300);
@@ -520,5 +606,5 @@ raw.close();
 db.close();
 
 console.log(
-  JSON.stringify({ lead: lead.id, audit: audit.id, changelog: changelog.id, pair: pair.id, mobile: mobileThread.id, bot: botThread.id })
+  JSON.stringify({ lead: lead.id, audit: audit.id, changelog: changelog.id, pair: pair.id, neon: beside.id, mobile: mobileThread.id, bot: botThread.id })
 );

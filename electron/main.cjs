@@ -16,6 +16,7 @@ const {
 const { guardMedia } = require("./permissions.cjs");
 const { isLeftover, mayEnd } = require("./leftover.cjs");
 const macRules = require("./macs.cjs");
+const openFile = require("./open-file.cjs");
 const { execFile, execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -1551,84 +1552,44 @@ handleTrusted("dialog:pickDirectory", async () => {
   return result.filePaths[0];
 });
 
-function resolveHomeDesktopPath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
-  const stripped = rawPath.replace(/^file:\/\//, "").split("#")[0].trim();
-  let cleaned = stripped;
-  try {
-    cleaned = decodeURIComponent(stripped);
-  } catch {
-    cleaned = stripped;
-  }
-  const homeReal = fs.realpathSync.native(os.homedir());
-  const expanded = cleaned.startsWith("~/") ? path.join(homeReal, cleaned.slice(2)) : cleaned;
-  const resolved = path.resolve(expanded);
-  if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) return null;
-  try {
-    const realPath = fs.realpathSync.native(resolved);
-    if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) return null;
-    return realPath;
-  } catch {
-    return null;
-  }
+const EDITORS = [
+  "/Applications/Cursor.app",
+  "/Applications/Visual Studio Code.app",
+  "/Applications/Zed.app",
+  "/Applications/Antigravity.app",
+];
+
+const FILE_ACTIONS = {
+  reveal: (target) => {
+    shell.showItemInFolder(target);
+    return { ok: true };
+  },
+  open: (target) => openFile.openDefault(target),
+  editor: (target) => openFile.openInEditor(target, EDITORS.find((p) => fs.existsSync(p))),
+  copy: (target) =>
+    new Promise((resolve) => {
+      execFile(
+        "osascript",
+        ["-e", "on run argv", "-e", "set the clipboard to (POSIX file (item 1 of argv))", "-e", "end run", "--", target],
+        { timeout: 5000 },
+        (err) => resolve(err ? { ok: false, reason: "failed" } : { ok: true })
+      );
+    }),
+};
+
+/** { ok: true } or { ok: false, reason }. */
+async function actOnFile(action, rawPath) {
+  const act = Object.hasOwn(FILE_ACTIONS, action) ? FILE_ACTIONS[action] : null;
+  if (!act || process.platform !== "darwin") return { ok: false, reason: "failed" };
+  const target = openFile.homeFile(rawPath, os.homedir());
+  return target.path ? act(target.path) : { ok: false, reason: target.reason };
 }
 
-handleTrusted("shell:openPath", async (_ev, rawPath) => {
-  const target = resolveHomeDesktopPath(rawPath);
-  if (target) {
-    shell.showItemInFolder(target);
-    return true;
-  }
-  return false;
-});
-
-handleTrusted("shell:openDefault", async (_ev, rawPath) => {
-  const target = resolveHomeDesktopPath(rawPath);
-  if (!target) return false;
-  const errMsg = await shell.openPath(target);
-  return errMsg === "";
-});
-
-handleTrusted("shell:openInEditor", async (_ev, rawPath) => {
-  const target = resolveHomeDesktopPath(rawPath);
-  if (!target || process.platform !== "darwin") return false;
-  const editors = [
-    "/Applications/Cursor.app",
-    "/Applications/Visual Studio Code.app",
-    "/Applications/Zed.app",
-    "/Applications/Antigravity.app",
-  ];
-  const appPath = editors.find((p) => fs.existsSync(p));
-  if (!appPath) {
-    const errMsg = await shell.openPath(target);
-    return errMsg === "";
-  }
-  return await new Promise((resolve) => {
-    execFile("open", ["-a", appPath, target], { timeout: 5000 }, (err) => resolve(!err));
-  });
-});
-
-handleTrusted("clipboard:copyFile", async (_ev, rawPath) => {
-  const target = resolveHomeDesktopPath(rawPath);
-  if (!target || process.platform !== "darwin") return false;
-  return await new Promise((resolve) => {
-    execFile(
-      "osascript",
-      [
-        "-e",
-        "on run argv",
-        "-e",
-        "set the clipboard to (POSIX file (item 1 of argv))",
-        "-e",
-        "end run",
-        "--",
-        target,
-      ],
-      { timeout: 5000 },
-      (err) => resolve(!err)
-    );
-  });
-});
+handleTrusted("file:act", (_ev, action, rawPath) => actOnFile(action, rawPath));
+// For a page from before file:act: it takes anything but false for done.
+for (const [channel, action] of [["shell:openPath", "reveal"], ["shell:openDefault", "open"], ["shell:openInEditor", "editor"], ["clipboard:copyFile", "copy"]]) {
+  handleTrusted(channel, async (_ev, rawPath) => (await actOnFile(action, rawPath)).ok);
+}
 
 handleTrusted("clipboard:readImage", async () => {
   try {

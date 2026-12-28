@@ -63,7 +63,7 @@ export type SlashAction =
   | { type: "verify" }
   | { type: "stop" }
   | { type: "drawer"; tab: "files" | "browser" | "terminal" | "diff" | "env" | "session" }
-  | { type: "split" }
+  | { type: "neon" }
   | { type: "new"; title: string }
   | { type: "spawn"; projectQuery: string; prompt: string }
   | { type: "archive" }
@@ -78,7 +78,10 @@ interface ComposerProps {
   projectId: string;
   projectName?: string;
   providers: ProviderInfo[];
+  /** The main agent works. */
   running: boolean;
+  /** The second agent of a pair works. */
+  partnerRunning: boolean;
   runStage: string;
   agentBandItems: AgentBandItem[];
   pendingPermissions: PermissionRequestItem[];
@@ -274,9 +277,9 @@ function getSlashCommands(lang: Lang): Array<{ cmd: string; desc: string; insert
       insert: "/fork",
     },
     {
-      cmd: "/split",
-      desc: tr("통합 보기와 분할 보기 전환", "Toggle unified and split views", lang),
-      insert: "/split",
+      cmd: "/neon",
+      desc: tr("Neon을 옆에 열고 닫기", "Open or close Neon beside this session", lang),
+      insert: "/neon",
     },
     {
       cmd: "/new",
@@ -655,6 +658,7 @@ export const Composer = React.memo(function Composer({
   projectName,
   providers,
   running,
+  partnerRunning,
   runStage,
   agentBandItems,
   pendingPermissions,
@@ -682,7 +686,11 @@ export const Composer = React.memo(function Composer({
   // Saved in the server settings (Settings, General) so every device starts with the same choice
   const { server: appSettings, updateServer } = useAppSettings();
   const busySendMode = appSettings?.general.busySendMode ?? "steer";
-  const [target, setTarget] = useState<"primary" | "verifier">("primary");
+  // Whom the words are for, in a pair. Another session, or one column again: the main agent.
+  const [toPartnerIn, setToPartnerIn] = useState("");
+  const isPair = thread.mode === "pair";
+  const toPartner = isPair && toPartnerIn === thread.id;
+  useEffect(() => setToPartnerIn(""), [isPair, thread.id]);
   const [openPop, setOpenPop] = useState<"model" | "verify" | "runs" | null>(null);
   const [browseProvider, setBrowseProvider] = useState<Provider>(thread.primary_provider);
   const [showAllModels, setShowAllModels] = useState(false);
@@ -907,11 +915,12 @@ export const Composer = React.memo(function Composer({
   const browseInfo = providers.find((p) => p.id === browseProvider) ?? primaryInfo;
   const verifierInfo = providers.find((p) => p.id === thread.verifier_provider);
   const currentModelObj = primaryInfo?.models.find((m) => m.id === thread.primary_model);
-  const { main: curMain, tier: curTier } = splitModelLabel(
-    currentModelObj?.label || `${shortProvider(thread.primary_provider)} (${thread.primary_model})`
-  );
-  const displayTier =
-    curTier || (supportsEffort(thread.primary_provider) ? formatEffortShort(thread.primary_effort) : "");
+  const shown = (() => {
+    const [provider, model, effort, known] = toPartner
+      ? [thread.verifier_provider, thread.verifier_model, thread.verifier_effort, verifierInfo?.models.find((m) => m.id === thread.verifier_model)]
+      : [thread.primary_provider, thread.primary_model, thread.primary_effort, currentModelObj];
+    return { ...splitModelLabel(known?.label || `${shortProvider(provider)} (${model})`), effort: supportsEffort(provider) ? formatEffortShort(effort) : "" };
+  })();
 
   const detectMention = (val: string, caret: number) => {
     const before = val.slice(0, caret);
@@ -1037,8 +1046,9 @@ export const Composer = React.memo(function Composer({
       onSlashAction({ type: "drawer", tab: "session" });
       return true;
     }
-    if (cmd === "/split") {
-      onSlashAction({ type: "split" });
+    // The old name of what stood in its place.
+    if (cmd === "/neon" || cmd === "/split") {
+      onSlashAction({ type: "neon" });
       return true;
     }
     if (cmd === "/new") {
@@ -1374,7 +1384,7 @@ export const Composer = React.memo(function Composer({
     // Hold the send until every photo is on the server, so the message never goes out without it
     if (uploading) return;
 
-    // Immediate slash commands work even during an active turn (/go, /diff, /env, /split, /stop, etc.)
+    // Immediate slash commands work even during an active turn (/go, /diff, /env, /neon, /stop, etc.)
     if (trimmed && executeSlashCommand(trimmed)) {
       setText("");
       saveDraft(thread.id, "");
@@ -1385,16 +1395,15 @@ export const Composer = React.memo(function Composer({
     }
 
     const originThreadId = thread.id;
-    const sendTarget = thread.mode === "pair" ? target : "primary";
+    const sendTarget = toPartner ? "verifier" : "primary";
     const paths = attachments.map((a) => a.path);
     const clientMessageId = retrySendIdRef.current ?? newClientMessageId();
     retrySendIdRef.current = null;
 
-    // While a turn is running, dispatch according to user's chosen busySendMode (steer / queue / interrupt)
-    if (running) {
-      const canLiveSteer =
-        (thread.primary_provider === "agy" || thread.primary_provider === "claude") &&
-        sendTarget === "primary";
+    // While a turn is running, dispatch according to user's chosen busySendMode (steer / queue / interrupt).
+    // Words to the second agent wait for its answer by themselves, and the main agent's work is not theirs to end.
+    if (running && !toPartner) {
+      const canLiveSteer = thread.primary_provider === "agy" || thread.primary_provider === "claude";
       const effectiveMode = busySendMode === "steer" && !canLiveSteer ? "queue" : busySendMode;
 
       setText("");
@@ -1508,7 +1517,7 @@ export const Composer = React.memo(function Composer({
         setOpenPop(null);
         return;
       }
-      if (running) {
+      if (running || partnerRunning) {
         e.preventDefault();
         onAbort();
         return;
@@ -1803,19 +1812,24 @@ export const Composer = React.memo(function Composer({
                   {qItem.source !== "user" && <span className="queue-source">{isConnector(qItem.source) ? connectorName(qItem.source, lang) : t("세션", "Session")}</span>}
                   {qItem.prompt}
                 </span>
-                <button
-                  type="button"
-                  className="queue-send-now"
-                  title={t("지금 바로 보내기", "Send now")}
-                  onClick={() =>
-                    onSendQueuedNow(
-                      qItem.id,
-                      running ? (canSteer && busySendMode !== "interrupt" ? "steer" : "interrupt") : undefined
-                    )
-                  }
-                >
-                  {running ? t("바로 보내기", "Send now") : t("보내기", "Send")}
-                </button>
+                {qItem.target === "verifier" ? (
+                  // The second agent was closed meanwhile.
+                  <span className="queue-source">{t("Neon을 다시 열면 전합니다", "Delivered when the second agent is back")}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="queue-send-now"
+                    title={t("지금 바로 보내기", "Send now")}
+                    onClick={() =>
+                      onSendQueuedNow(
+                        qItem.id,
+                        running ? (canSteer && busySendMode !== "interrupt" ? "steer" : "interrupt") : undefined
+                      )
+                    }
+                  >
+                    {running ? t("바로 보내기", "Send now") : t("보내기", "Send")}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="attach-remove"
@@ -2292,7 +2306,7 @@ export const Composer = React.memo(function Composer({
                 className={thread.mode === "single" ? "active" : ""}
                 onClick={() => {
                   onUpdateThread({ mode: "single", auto_verify: false });
-                  setTarget("primary");
+                  setToPartnerIn("");
                 }}
               >
                 {t("단독", "Single")}
@@ -2387,26 +2401,6 @@ export const Composer = React.memo(function Composer({
                     )}
                   >
                     {t("나만 보기", "Show only")}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pop-compact-row">
-                <span>{t("메시지 대상", "Send to")}</span>
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={target === "primary" ? "active" : ""}
-                    onClick={() => setTarget("primary")}
-                  >
-                    {pName}
-                  </button>
-                  <button
-                    type="button"
-                    className={target === "verifier" ? "active" : ""}
-                    onClick={() => setTarget("verifier")}
-                  >
-                    {vName} ({t("검증", "Verifier")})
                   </button>
                 </div>
               </div>
@@ -2571,11 +2565,13 @@ export const Composer = React.memo(function Composer({
                     "압축 중입니다. 지금 보내면 끝난 뒤 전송됩니다",
                     "Compacting. Messages you send now go out when it finishes"
                   )
-                : thread.mode === "pair" && target === "verifier"
-                  ? t(`${vName} 검증기에 질문 (@, /)`, `Ask ${vName} verifier (@, /)`)
+                : toPartner
+                  ? t(`${vName}에게 할 말`, `Message ${vName}`)
                   : running
                     ? t("하는 일에 덧붙일 말", "Add to what it is doing")
-                    : t("메시지", "Message")
+                    : isPair
+                      ? t(`${pName}에게 할 말`, `Message ${pName}`)
+                      : t("메시지", "Message")
             }
             value={text}
             onChange={handleInput}
@@ -2609,29 +2605,49 @@ export const Composer = React.memo(function Composer({
               <Plus size={15} />
             </button>
 
+            {isPair && (
+              <div className="quiet-tabs to-whom" role="group" aria-label={t("받는 쪽", "To")}>
+                {[false, true].map((partner) => (
+                  <button
+                    key={String(partner)}
+                    type="button"
+                    className={toPartner === partner ? "active" : ""}
+                    aria-pressed={toPartner === partner}
+                    onClick={() => {
+                      setToPartnerIn(partner ? thread.id : "");
+                      setOpenPop(null);
+                    }}
+                  >
+                    {t(`${partner ? vName : pName}에게`, `To ${partner ? vName : pName}`)}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <button
               type="button"
-              className={`flat-trigger ${openPop === "model" ? "open" : ""}`}
+              className={`flat-trigger ${openPop === (toPartner ? "verify" : "model") ? "open" : ""}`}
               onClick={() => {
                 setBrowseProvider(thread.primary_provider);
-                setOpenPop((cur) => (cur === "model" ? null : "model"));
+                // The second agent is set up with the reviews.
+                const pop = toPartner ? "verify" : "model";
+                setOpenPop((cur) => (cur === pop ? null : pop));
               }}
             >
-              <span className={`dot ${thread.primary_provider}`} />
-              <span className="trigger-label">{curMain}</span>
-              {curTier && <span className="model-tier">{curTier}</span>}
-              {!curTier && displayTier && (
+              <span className={`dot ${toPartner ? thread.verifier_provider : thread.primary_provider}`} />
+              <span className="trigger-label">
+                <span className="trigger-maker">{shown.main.match(/^(?:Claude|Gemini(?: [\d.]+)?) (?=\S)/)?.[0]}</span>
+                {shown.main.replace(/^(?:Claude|Gemini(?: [\d.]+)?) (?=\S)/, "")}
+              </span>
+              {(shown.tier || shown.effort) && (
                 <span className="model-tier">
-                  {t({ Low: "낮음", Medium: "보통", High: "높음", XHigh: "아주 높음", Max: "최대" }[displayTier] ?? displayTier, displayTier)}
+                  {t({ Low: "낮음", Medium: "보통", High: "높음", XHigh: "아주 높음", Max: "최대" }[shown.tier || shown.effort] ?? (shown.tier || shown.effort), shown.tier || shown.effort)}
                 </span>
               )}
               <ChevronDown size={12} style={{ color: "var(--text-muted)" }} />
             </button>
 
-            {thread.mode === "pair" && target === "verifier" && (
-              <span className="target-note">{t(`수신: ${vName}`, `To: ${vName}`)}</span>
-            )}
-            {running && runStage && <span className="stage-note">{runStage}</span>}
+            {(running || partnerRunning) && runStage && <span className="stage-note">{runStage}</span>}
           </div>
 
           <div className="composer-right-controls">
@@ -2648,9 +2664,9 @@ export const Composer = React.memo(function Composer({
               <ChevronDown size={11} style={{ opacity: 0.7 }} />
             </button>
 
-            {running ? (
+            {running || partnerRunning ? (
               <>
-                {(text.trim() || attachments.length > 0) && (
+                {running && !toPartner && (text.trim() || attachments.length > 0) && (
                   <div
                     className="busy-mode-toggle"
                     role="group"
@@ -2700,6 +2716,10 @@ export const Composer = React.memo(function Composer({
                     title={
                       uploading
                         ? t("사진 올리는 중…", "Uploading photos...")
+                        : !(toPartner ? partnerRunning : running)
+                        ? t("전송 (Enter)", "Send (Enter)")
+                        : toPartner
+                        ? t(`${vName}의 답이 끝나면 전하기`, `Deliver when ${vName} has answered`)
                         : busySendMode === "interrupt"
                         ? t("중단 후 바로 보내기", "Interrupt and send now")
                         : busySendMode === "steer" &&
@@ -2715,7 +2735,7 @@ export const Composer = React.memo(function Composer({
                   type="button"
                   className="stop-btn"
                   onClick={() => onAbort()}
-                  title={t("실행 중단 (Esc)", "Stop run (Esc)")}
+                  title={isPair ? t("둘 다 멈춤 (Esc)", "Stop both (Esc)") : t("실행 중단 (Esc)", "Stop run (Esc)")}
                 >
                   <Square size={12} fill="currentColor" />
                 </button>

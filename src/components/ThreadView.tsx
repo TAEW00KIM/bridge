@@ -22,6 +22,7 @@ import type {
   CompactingInfo,
   HandoffRecord,
   Provider,
+  QueuedMessage,
   SessionLink,
   SurfaceActionRequest,
   SurfaceBlockRecord,
@@ -32,15 +33,18 @@ import type {
   WatchdogAlert,
 } from "../types";
 import { SurfaceBlock } from "./SurfaceBlock";
+import { Elapsed, HeldWords, PairHead } from "./PairParts";
 import type { InlineArtifactPayload } from "./DocumentPreview";
-import { openFileContextMenu } from "./FileContextMenu";
+import { openFileContextMenu, runFileAction } from "./FileContextMenu";
 import { ImageLightbox } from "./ImageLightbox";
 import { parseInlineCodePath, parseInlineCodeUrl } from "../utils/inlineLink";
 import { MARKDOWN_PLUGINS } from "../utils/markdownPlugins";
+import { advanceStreamBlocks, blockTexts, type StreamBlocks } from "../utils/streamBlocks";
 import { tr, useI18n, type Lang } from "../i18n";
 import { askAgainText, lastExpired } from "../utils/askAgain";
 import { parseChildReport, type ChildReportDisplayStatus, type ParsedChildReport } from "../utils/childReport";
 import { mapInboxHosts } from "../utils/inboxHosts";
+import { CLOSE_MARK, OPEN_MARK, pairRows, type PairRow } from "../utils/pairRows";
 import { evaluateScrollEvent, type ScrollMetrics } from "../utils/scrollPin";
 
 hljs.registerLanguage("ts", typescript);
@@ -69,8 +73,14 @@ interface ThreadViewProps {
   thread: ThreadRecord;
   turns: TurnRecord[];
   handoffs: HandoffRecord[];
-  viewMode: "all" | "split" | "primary" | "verifier";
+  /** The main agent works. */
   running: boolean;
+  /** The second agent of a pair works. */
+  partnerRunning: boolean;
+  /** What waits for the second agent of a pair. */
+  held: QueuedMessage[];
+  onCancelHeld: (id: string) => void;
+  onSendHeld: (id: string) => void;
   loading?: boolean;
   searchQuery?: string;
   activeSearchIndex?: number;
@@ -249,6 +259,7 @@ function ChildReportBody({ report }: { report: ParsedChildReport }) {
 }
 
 const PreviewLinkContext = React.createContext<{
+  threadId?: string;
   projectCwd?: string;
   onPreviewFile?: (filePath: string, lineHint?: string) => void;
   onPreviewUrl?: (url: string) => void;
@@ -275,7 +286,9 @@ export function parseUsage(jsonStr: string | null): TurnUsage | null {
   } catch {
     parsed = null;
   }
-  if (usageParseCache.size >= 600) usageParseCache.clear();
+  // Drop the oldest entry, not all of them: a conversation with more turns than the limit would empty and refill the
+  // whole cache on every render.
+  if (usageParseCache.size >= 4000) usageParseCache.delete(usageParseCache.keys().next().value as string);
   usageParseCache.set(jsonStr, parsed);
   return parsed;
 }
@@ -439,6 +452,8 @@ function customUrlTransform(url: string): string {
 }
 
 const TurnStreamingContext = React.createContext<boolean>(false);
+/** True inside the piece of a streaming answer that is still being written. */
+const OpenBlockContext = React.createContext<boolean>(false);
 const InsidePreContext = React.createContext<boolean>(false);
 const InsideAnchorContext = React.createContext<boolean>(false);
 
@@ -454,17 +469,17 @@ function LocalFileAnchor({
   children?: React.ReactNode;
 }) {
   const { t } = useI18n();
-  const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
+  const { threadId, projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const resolved = resolveLocalFilePath(file.path, projectCwd);
   return (
     <InsideAnchorContext.Provider value={true}>
       <a
         href={href}
         className={className}
-        title={`${resolved} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
+        title={`${file.path} (${t("클릭: 사이드바 미리보기, 우클릭: 파일 메뉴", "Click: sidebar preview, Right-click: file menu")})`}
         onContextMenu={(e) =>
           openFileContextMenu(e, {
-            absPath: resolved,
+            absPath: resolved, threadId,
             relPath: file.path !== resolved ? file.path : undefined,
             onPreview: onPreviewFile ? () => onPreviewFile(resolved, file.lineHint) : undefined,
           })
@@ -472,13 +487,13 @@ function LocalFileAnchor({
         onClick={(e) => {
           e.preventDefault();
           if ((e.metaKey || e.ctrlKey) && window.bridgeDesktop?.openPath) {
-            void window.bridgeDesktop.openPath(resolved);
+            runFileAction(e, "reveal", { absPath: resolved, threadId });
             return;
           }
           if (onPreviewFile) {
             onPreviewFile(resolved, file.lineHint);
           } else if (window.bridgeDesktop?.openPath) {
-            void window.bridgeDesktop.openPath(resolved);
+            runFileAction(e, "reveal", { absPath: resolved, threadId });
           } else {
             void navigator.clipboard.writeText(resolved).catch(() => {});
           }
@@ -574,7 +589,7 @@ function MarkdownCode({ className, children, ...props }: React.HTMLAttributes<HT
 
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   const { t } = useI18n();
-  const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
+  const { threadId, projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const [failed, setFailed] = useState(false);
   if (!src || failed) return null;
   const local = parseLocalFileHref(src);
@@ -596,7 +611,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
       onContextMenu={(e) => {
         if (!resolved) return;
         openFileContextMenu(e, {
-          absPath: resolved,
+          absPath: resolved, threadId,
           onPreview: onPreviewFile ? () => onPreviewFile(resolved) : undefined,
         });
       }}
@@ -614,7 +629,7 @@ const MARKDOWN_COMPONENTS = {
 
 function InlineImageGallery({ response }: { response: string }) {
   const { t } = useI18n();
-  const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
+  const { threadId, projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const [hiddenPaths, setHiddenPaths] = useState<Record<string, boolean>>({});
   const images = useMemo(() => extractInlineImageLinks(response, projectCwd), [response, projectCwd]);
   const visible = images.filter((img) => !hiddenPaths[img.absPath]);
@@ -628,7 +643,7 @@ function InlineImageGallery({ response }: { response: string }) {
           onClick={() => onPreviewFile?.(img.absPath)}
           onContextMenu={(e) =>
             openFileContextMenu(e, {
-              absPath: img.absPath,
+              absPath: img.absPath, threadId,
               name: img.label,
               onPreview: onPreviewFile ? () => onPreviewFile(img.absPath) : undefined,
             })
@@ -651,7 +666,7 @@ function InlineImageGallery({ response }: { response: string }) {
 
 function InlineArtifactCards({ response }: { response: string }) {
   const { t, lang } = useI18n();
-  const { projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
+  const { threadId, projectCwd, onPreviewFile } = React.useContext(PreviewLinkContext);
   const items = useMemo(
     () => extractInlineArtifactLinks(response, projectCwd, lang),
     [response, projectCwd, lang]
@@ -667,7 +682,7 @@ function InlineArtifactCards({ response }: { response: string }) {
           onClick={() => onPreviewFile?.(item.absPath)}
           onContextMenu={(e) =>
             openFileContextMenu(e, {
-              absPath: item.absPath,
+              absPath: item.absPath, threadId,
               name: item.label,
               onPreview: onPreviewFile ? () => onPreviewFile(item.absPath) : undefined,
             })
@@ -693,6 +708,8 @@ function InlineArtifactCards({ response }: { response: string }) {
     </div>
   );
 }
+
+const LIVE_HIGHLIGHT_MAX = 4000;
 
 function CodeBlockPre({ children }: { children?: React.ReactNode }) {
   const { t } = useI18n();
@@ -727,8 +744,10 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
   })();
 
   const isStreamingTurn = React.useContext(TurnStreamingContext);
+  // A long block that is still being written is coloured once it is finished, not again with every line.
+  const waitsForEnd = React.useContext(OpenBlockContext) && codeText.length > LIVE_HIGHLIGHT_MAX;
   const highlightedHtml = useMemo(() => {
-    if (!codeText) return null;
+    if (!codeText || waitsForEnd) return null;
     try {
       if (lang && hljs.getLanguage(lang)) {
         return hljs.highlight(codeText, { language: lang, ignoreIllegals: true }).value;
@@ -740,7 +759,7 @@ function CodeBlockPre({ children }: { children?: React.ReactNode }) {
       // fall back to plain code
     }
     return null;
-  }, [codeText, lang, isStreamingTurn]);
+  }, [codeText, lang, isStreamingTurn, waitsForEnd]);
 
   const copyCode = async () => {
     try {
@@ -821,25 +840,28 @@ function ToolGroup({
   tools,
   isRunning,
   createdAt,
+  counted = false,
 }: {
   tools: ToolEventItem[];
   isRunning: boolean;
   createdAt: string;
+  /** Only how many, also while it runs: what it does and since when stands elsewhere. */
+  counted?: boolean;
 }) {
   const { t, lang } = useI18n();
   const [open, setOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning || counted) return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [isRunning]);
+  }, [isRunning, counted]);
 
   const startTs = Date.parse(createdAt) || nowMs;
   const elapsedSec = Math.max(0, Math.floor((nowMs - startTs) / 1000));
 
-  if (isRunning) {
+  if (isRunning && !counted) {
     const visibleSteps = open ? tools : tools.slice(-5);
     const hiddenCount = tools.length - visibleSteps.length;
     return (
@@ -940,22 +962,62 @@ function isEmptyPart(turn: TurnRecord): boolean {
   );
 }
 
+const MarkdownPiece = React.memo(function MarkdownPiece({ text, open = false }: { text: string; open?: boolean }) {
+  return (
+    <OpenBlockContext.Provider value={open}>
+      <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} urlTransform={customUrlTransform} components={MARKDOWN_COMPONENTS}>
+        {text}
+      </ReactMarkdown>
+    </OpenBlockContext.Provider>
+  );
+});
+
+/**
+ * An answer that is being written, drawn block by block: only the last block is parsed again when text arrives
+ * (src/utils/streamBlocks.ts). The blocks stay as they are when the answer ends, so nothing is drawn anew at that moment.
+ */
+function StreamedMarkdown({ text, running }: { text: string; running: boolean }) {
+  const blocksRef = useRef<StreamBlocks | null>(null);
+  const blocks = (blocksRef.current = advanceStreamBlocks(blocksRef.current, text));
+  const pieces = useMemo(() => blockTexts(blocks), [blocks]);
+  const last = pieces.length - 1;
+  return (
+    <>
+      {pieces.map((piece, i) => (
+        <React.Fragment key={blocks.starts[i]}>
+          {/* The line break the whole text has between two blocks, so that the page is the same to the letter. */}
+          {i > 0 ? "\n" : null}
+          <MarkdownPiece text={piece} open={running && i === last} />
+        </React.Fragment>
+      ))}
+    </>
+  );
+}
+
 const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   turn,
   thread,
   handoff,
   running,
+  partnerRunning,
   highlighted,
   onHandoff,
   onRetry,
   inboxTurns,
   unread = false,
   onOpenFile,
+  column,
+  from = 0,
+  to,
+  last = true,
+  named = false,
+  waits = false,
 }: {
   turn: TurnRecord;
   thread: ThreadRecord;
   handoff?: HandoffRecord;
   running: boolean;
+  partnerRunning: boolean;
   highlighted?: boolean;
   onHandoff: (fromTurnId: string, target: "primary" | "verifier") => void;
   onRetry: (turnId: string) => void;
@@ -964,6 +1026,16 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   /** An earlier turn is still running: the message above this one was sent but not read yet. */
   unread?: boolean;
   onOpenFile?: (filePath: string) => void;
+  /** In one of the two columns of a pair. */
+  column?: "left" | "right";
+  /** Only this part of the answer. The work, what came of it and the buttons stand with the `last` part. */
+  from?: number;
+  to?: number;
+  last?: boolean;
+  /** In one column: say who speaks, after the other one did. */
+  named?: boolean;
+  /** It waits for the second agent's answer: only the work so far, without a sign that it writes. */
+  waits?: boolean;
 }) {
   const { t, lang } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -996,8 +1068,13 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
           `Hand off revision to ${providerName(thread.primary_provider)}`
         );
 
-  const isThisTurnRunning = turn.status === "running";
-  const hasRunningTool = tools.some((tool) => tool.status === "running");
+  const isThisTurnRunning = turn.status === "running" && last;
+  const text = from > 0 || to !== undefined ? turn.response.slice(from, to) : turn.response;
+  const runningTool = tools.findLast((tool) => tool.status === "running");
+  const hasRunningTool = Boolean(runningTool);
+  // An answer that was already finished when it came on screen is parsed once, in one piece.
+  const streamedRef = useRef(isThisTurnRunning);
+  if (isThisTurnRunning) streamedRef.current = true;
 
   const handleCopy = async () => {
     try {
@@ -1009,32 +1086,64 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     }
   };
 
+  const outcome = (
+    <>
+      {handoff && (
+        <span className={`verdict-text ${handoff.verdict}`}>
+          {handoff.verdict === "pass"
+            ? "PASS"
+            : handoff.verdict === "revise"
+              ? t("수정 필요", "Revise")
+              : t("오류", "Error")}
+        </span>
+      )}
+      {turn.status === "aborted" && <span style={{ color: "var(--warning)" }}>{t("중단됨", "Aborted")}</span>}
+      {turn.status === "error" && <span style={{ color: "var(--danger)" }}>{t("실행 오류", "Error")}</span>}
+    </>
+  );
+  const thinking = last && turn.thinking_text && (
+    <ThinkingBlock text={turn.thinking_text} isRunning={isThisTurnRunning && !turn.response} />
+  );
+
   return (
-    <div className={`assistant-block ${highlighted ? "search-hit" : ""}`}>
-      <div className="assistant-head">
-        {thread.mode === "pair" && <span className={`speaker-label ${speaker.cls}`}>{speaker.label}</span>}
-        {turn.round > 0 && <span>{t(`라운드 ${turn.round}`, `Round ${turn.round}`)}</span>}
-        {handoff && (
-          <span className={`verdict-text ${handoff.verdict}`}>
-            {handoff.verdict === "pass"
-              ? "PASS"
-              : handoff.verdict === "revise"
-                ? t("수정 필요", "Revise")
-                : t("오류", "Error")}
-          </span>
-        )}
-        {turn.status === "aborted" && <span style={{ color: "var(--warning)" }}>{t("중단됨", "Aborted")}</span>}
-        {turn.status === "error" && <span style={{ color: "var(--danger)" }}>{t("실행 오류", "Error")}</span>}
-      </div>
+    <div className={`assistant-block ${column === "right" ? "pair-answer" : ""} ${highlighted ? "search-hit" : ""}`}>
+      {column === "right" ? (
+        <div className="assistant-head">
+          <span className="pair-name">{providerName(turn.provider)}</span>
+          {outcome}
+          {isThisTurnRunning ? (
+            <span className="only-narrow">
+              {t("답하는 중", "Answering")} <Elapsed since={turn.created_at} format={(sec) => formatDuration(sec, lang)} />
+            </span>
+          ) : (
+            durationSec && <span>{durationSec}</span>
+          )}
+          <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} counted />
+          {thinking}
+        </div>
+      ) : (
+        <>
+          <div className="assistant-head">
+            {column ? (
+              named && <span className="pair-name only-narrow">{providerName(turn.provider)}</span>
+            ) : (
+              (thread.mode === "pair" || turn.role === "verifier") && <span className={`speaker-label ${speaker.cls}`}>{speaker.label}</span>
+            )}
+            {!column && turn.round > 0 && <span>{t(`라운드 ${turn.round}`, `Round ${turn.round}`)}</span>}
+            {last && outcome}
+          </div>
+          {last && (
+            <div className="turn-work">
+              {!unread && <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} counted={waits} />}
+              {thinking}
+            </div>
+          )}
+        </>
+      )}
 
-      <div className="turn-work">
-        {!unread && <ToolGroup tools={tools} isRunning={isThisTurnRunning} createdAt={turn.created_at} />}
-        {turn.thinking_text && <ThinkingBlock text={turn.thinking_text} isRunning={isThisTurnRunning && !turn.response} />}
-      </div>
+      {last && <SessionLinkLines turnId={turn.id} />}
 
-      <SessionLinkLines turnId={turn.id} />
-
-      {inboxTurns && inboxTurns.length > 0 && (
+      {last && inboxTurns && inboxTurns.length > 0 && (
         <div className="turn-inbox">
           {inboxTurns.map((inboxTurn) => (
             <div key={inboxTurn.id} className="user-row">
@@ -1045,17 +1154,20 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
       )}
 
       <div className="md-body">
-        {turn.response ? (
+        {text ? (
           <TurnStreamingContext.Provider value={isThisTurnRunning}>
-            <ReactMarkdown
-              remarkPlugins={MARKDOWN_PLUGINS}
-              urlTransform={customUrlTransform}
-              components={MARKDOWN_COMPONENTS}
-            >
-              {turn.response}
-            </ReactMarkdown>
+            {streamedRef.current ? (
+              <StreamedMarkdown text={text} running={isThisTurnRunning} />
+            ) : (
+              <MarkdownPiece text={text} />
+            )}
           </TurnStreamingContext.Provider>
-        ) : isThisTurnRunning && !hasRunningTool ? (
+        ) : isThisTurnRunning && column === "right" ? (
+          <span className="streaming-status">
+            <span className="streaming-spinner" aria-hidden="true" />
+            <span>{runningTool?.summary ?? t("지금까지의 대화를 읽고 있습니다", "Reading the conversation so far")}</span>
+          </span>
+        ) : isThisTurnRunning && !hasRunningTool && !waits ? (
           <span className="streaming-status">
             {!unread && <span className="streaming-spinner" aria-hidden="true" />}
             <span>
@@ -1065,23 +1177,24 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
             </span>
           </span>
         ) : null}
-        {isThisTurnRunning && turn.response && (
+        {isThisTurnRunning && text && (
           <div className="streaming-tail">
             <span className="streaming-spinner" aria-hidden="true" />
           </div>
         )}
       </div>
 
-      {!isThisTurnRunning && turn.response && <InlineImageGallery response={turn.response} />}
-      {!isThisTurnRunning && turn.response && <InlineArtifactCards response={turn.response} />}
+      {last && !isThisTurnRunning && turn.response && <InlineImageGallery response={turn.response} />}
+      {last && !isThisTurnRunning && turn.response && <InlineArtifactCards response={turn.response} />}
 
-      {!isThisTurnRunning && (
+      {last && !isThisTurnRunning && (
         <div className="turn-actions">
-          {thread.mode === "pair" && turn.status === "done" && (
+          {/* The main agent has the answer to its own question already. */}
+          {thread.mode === "pair" && turn.status === "done" && !(turn.role === "verifier" && turn.asked_by) && (
             <button
               type="button"
               className="action-link"
-              disabled={running}
+              disabled={running || partnerRunning}
               onClick={() => onHandoff(turn.id, targetForHandoff)}
             >
               <ArrowRight size={12} />
@@ -1092,7 +1205,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
             <button
               type="button"
               className="action-link turn-retry"
-              disabled={running}
+              disabled={turn.role === "verifier" ? partnerRunning : running}
               onClick={() => onRetry(turn.id)}
             >
               <RotateCcw size={12} />
@@ -1105,7 +1218,7 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
               <span>{copied ? t("복사됨", "Copied") : t("복사", "Copy")}</span>
             </button>
           )}
-          <span className="turn-meta">{[thread.mode === "pair" ? "" : speaker.label, durationSec, tokSummary].filter(Boolean).join(", ")}</span>
+          <span className={`turn-meta ${column === "right" ? "only-wide" : ""}`}>{[(thread.mode === "pair" || turn.role === "verifier") && !column ? "" : speaker.label, column === "right" ? "" : durationSec, tokSummary].filter(Boolean).join(", ")}</span>
         </div>
       )}
     </div>
@@ -1114,6 +1227,13 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
   return (
     prev.turn === next.turn &&
     prev.running === next.running &&
+    prev.partnerRunning === next.partnerRunning &&
+    prev.column === next.column &&
+    prev.from === next.from &&
+    prev.to === next.to &&
+    prev.last === next.last &&
+    prev.named === next.named &&
+    prev.waits === next.waits &&
     prev.highlighted === next.highlighted &&
     prev.handoff === next.handoff &&
     prev.unread === next.unread &&
@@ -1122,6 +1242,34 @@ const AssistantTurnBlock = React.memo(function AssistantTurnBlock({
     prev.thread.mode === next.thread.mode &&
     prev.thread.primary_provider === next.thread.primary_provider &&
     prev.thread.verifier_provider === next.thread.verifier_provider
+  );
+});
+
+/** Longer than this and it is folded: it stays in sight beside a long answer, and has to leave room. */
+const LONG_QUESTION = 420;
+
+/** What the main agent handed to the second one, left of the answer. */
+const PairQuestion = React.memo(function PairQuestion({ review, name, text, waiting }: { review: boolean; name: string; text: string; waiting: boolean }) {
+  const { t } = useI18n();
+  const long = text.length > LONG_QUESTION;
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={`l ${open ? "" : "stays"}`}>
+      <div className="pair-line">
+        <span>{review ? t(`${name}에게 검토 맡김`, `${name} reviews`) : t(`${name}에게 물음`, `Asked ${name}`)}</span>
+      </div>
+      {!review && (
+        <div className={`md-body pair-question ${long && !open ? "is-folded" : ""}`}>
+          <MarkdownPiece text={text} />
+        </div>
+      )}
+      {!review && long && (
+        <button type="button" className="pair-link" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          {open ? t("접기", "Show less") : t("물음 모두 보기", "Show the whole question")}
+        </button>
+      )}
+      {waiting && <div className="only-wide pair-waits">{t(`${name}의 답을 기다립니다`, `Waits for ${name}`)}</div>}
+    </div>
   );
 });
 
@@ -1320,8 +1468,11 @@ export const ThreadView = React.memo(function ThreadView({
   thread,
   turns,
   handoffs,
-  viewMode,
   running,
+  partnerRunning,
+  held,
+  onCancelHeld,
+  onSendHeld,
   loading = false,
   searchQuery = "",
   activeSearchIndex = 0,
@@ -1351,8 +1502,8 @@ export const ThreadView = React.memo(function ThreadView({
 }: ThreadViewProps) {
   const { t, lang } = useI18n();
   const linkCtx = useMemo(
-    () => ({ projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
-    [projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
+    () => ({ threadId: thread.id, projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact }),
+    [thread.id, projectCwd, onPreviewFile, onPreviewUrl, onPreviewArtifact]
   );
   const assistantTurnIdsKey = useMemo(
     () => turns.filter((tr) => tr.role !== "user").map((tr) => tr.id).join("|"),
@@ -1378,8 +1529,6 @@ export const ThreadView = React.memo(function ThreadView({
   }, [threads, assistantTurnIdsKey, sessionLinks, thread.id, onSelectThread]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const splitPrimaryRef = useRef<HTMLDivElement | null>(null);
-  const splitVerifierRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const touchDismissRef = useRef<{ y: number; dismissed: boolean } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -1477,7 +1626,7 @@ export const ThreadView = React.memo(function ThreadView({
     }
 
     return clearHighlights;
-  }, [searchQuery, activeSearchIndex, turns, viewMode, onSearchCountChange]);
+  }, [searchQuery, activeSearchIndex, turns, onSearchCountChange]);
 
   // Reset stick-to-bottom when switching threads
   const lastClearIdx = useMemo(() => {
@@ -1488,20 +1637,6 @@ export const ThreadView = React.memo(function ThreadView({
   }, [turns]);
   const lastClearTurnId = lastClearIdx >= 0 ? turns[lastClearIdx].id : null;
   const inboxByHost = useMemo(() => mapInboxHosts(turns), [turns]);
-  // For one rendered list: pulled messages whose agent turn is also shown move into that turn; otherwise they stay in place.
-  const hoistInbox = (list: TurnRecord[]) => {
-    const shown = new Set(list.map((tr) => tr.id));
-    const moved = new Set<string>();
-    const byHost = new Map<string, TurnRecord[]>();
-    for (const [hostId, pulled] of inboxByHost) {
-      if (!shown.has(hostId)) continue;
-      const visible = pulled.filter((tr) => shown.has(tr.id));
-      if (visible.length === 0) continue;
-      byHost.set(hostId, visible);
-      for (const tr of visible) moved.add(tr.id);
-    }
-    return { moved, byHost };
-  };
   const [showClearedHistory, setShowClearedHistory] = useState(false);
   const [windowState, setWindowState] = useState<{ threadId: string; limit: number }>({
     threadId: thread.id,
@@ -1530,12 +1665,6 @@ export const ThreadView = React.memo(function ThreadView({
         clientHeight: el.clientHeight,
       };
     }
-    if (splitPrimaryRef.current) {
-      splitPrimaryRef.current.scrollTop = splitPrimaryRef.current.scrollHeight;
-    }
-    if (splitVerifierRef.current) {
-      splitVerifierRef.current.scrollTop = splitVerifierRef.current.scrollHeight;
-    }
   };
 
   useLayoutEffect(() => {
@@ -1554,7 +1683,7 @@ export const ThreadView = React.memo(function ThreadView({
       cancelAnimationFrame(raf1);
       if (raf2 !== null) cancelAnimationFrame(raf2);
     };
-  }, [thread.id, viewMode, pinRequest]);
+  }, [thread.id, pinRequest]);
 
   // Keep viewport pinned to bottom before first paint when turns load/update (0 -> N or cached -> fresh snapshot),
   // while preserving scroll anchor when expanding earlier turns upward.
@@ -1576,22 +1705,6 @@ export const ThreadView = React.memo(function ThreadView({
     }
   }, [turns.length, lastTurnId, activeLimit, loading]);
 
-  // Keep pinned to bottom as images / syntax blocks / composer / banners change layout after thread switch
-  useEffect(() => {
-    const inner = innerRef.current;
-    const scroller = scrollRef.current;
-    if ((!inner && !scroller) || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (prependAnchorRef.current) return;
-      if (stickRef.current) {
-        pinToBottom();
-      }
-    });
-    if (inner) ro.observe(inner);
-    if (scroller) ro.observe(scroller);
-    return () => ro.disconnect();
-  }, [thread.id, viewMode, loading, turns.length > 0, lastClearTurnId, showClearedHistory]);
-
   useEffect(() => {
     if (!stickRef.current) return;
     if (scrollRafRef.current !== null) return;
@@ -1608,6 +1721,7 @@ export const ThreadView = React.memo(function ThreadView({
     Boolean(thread.compacting),
     Boolean(watchdogAlert),
     surfaces.length,
+    held.length,
   ]);
 
   useEffect(() => {
@@ -1625,7 +1739,7 @@ export const ThreadView = React.memo(function ThreadView({
       threadId: thread.id,
       limit: nextLimit,
     });
-    if (hasMoreTurns && !loadingMoreTurns && onLoadAllTurns && turns.length <= nextLimit) {
+    if (hasMoreTurns && !loadingMoreTurns && onLoadAllTurns && rows.length <= nextLimit) {
       onLoadAllTurns();
     }
   };
@@ -1665,7 +1779,7 @@ export const ThreadView = React.memo(function ThreadView({
     if (
       res.shouldExpandOlder &&
       !searchQuery.trim() &&
-      (turns.length > activeLimit || (hasMoreTurns && !loadingMoreTurns))
+      (windowed || (hasMoreTurns && !loadingMoreTurns))
     ) {
       expandOlderTurns(el);
     }
@@ -1691,11 +1805,7 @@ export const ThreadView = React.memo(function ThreadView({
     const byTurn = new Map<string, SurfaceBlockRecord[]>();
     const visibleTurnIds = new Set(
       scopedTurns
-        .filter((t) => {
-          if (t.role === "user" || t.role === "system") return false;
-          if (viewMode === "all" || viewMode === "split") return true;
-          return t.role === viewMode;
-        })
+        .filter((t) => t.role !== "user" && t.role !== "system")
         .map((t) => t.id)
     );
     const orphans: SurfaceBlockRecord[] = [];
@@ -1710,7 +1820,7 @@ export const ThreadView = React.memo(function ThreadView({
       }
     }
     return { surfacesByTurn: byTurn, orphanSurfaces: orphans };
-  }, [surfaces, scopedTurns, viewMode]);
+  }, [surfaces, scopedTurns]);
 
   const handoffByToTurn = useMemo(() => {
     const map = new Map<string, HandoffRecord>();
@@ -1718,117 +1828,98 @@ export const ThreadView = React.memo(function ThreadView({
     return map;
   }, [handoffs]);
 
-  if (viewMode === "split" && thread.mode === "pair") {
-    const primaryTurns = scopedTurns.filter((t) => t.role === "user" || t.role === "primary");
-    const verifierTurns = scopedTurns.filter((t) => t.role === "verifier");
-    const primaryHoist = hoistInbox(primaryTurns);
-    const pName = providerName(thread.primary_provider);
-    const vName = providerName(thread.verifier_provider);
+  const { rows, pulledByHost } = useMemo(() => {
+    // Pulled messages whose agent turn is also shown move into that turn; otherwise they stay in place.
+    const shown = new Set(scopedTurns.map((tr) => tr.id));
+    const moved = new Set<string>();
+    const byHost = new Map<string, TurnRecord[]>();
+    for (const [hostId, pulled] of inboxByHost) {
+      const visible = shown.has(hostId) ? pulled.filter((tr) => shown.has(tr.id)) : [];
+      if (visible.length === 0) continue;
+      byHost.set(hostId, visible);
+      for (const tr of visible) moved.add(tr.id);
+    }
+    return { rows: pairRows(scopedTurns.filter((tr) => !moved.has(tr.id)), thread.mode), pulledByHost: byHost };
+  }, [scopedTurns, inboxByHost, thread.mode]);
 
-    return (
-      <PreviewLinkContext.Provider value={linkCtx}>
-      <SessionNavContext.Provider value={sessionNav}>
-        <div className="split-grid" ref={rootRef}>
-        <div className="split-pane">
-          <div className="split-pane-header">
-            <span className={`speaker-label ${thread.primary_provider}`}>
-              {pName} ({t("주 에이전트", "Primary")}, {thread.primary_model})
-            </span>
-            <span className="topbar-meta">{thread.primary_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
-          </div>
-          <div key={`${thread.id}:primary`} className="messages-scroll" ref={splitPrimaryRef}>
-            {primaryTurns.length === 0 ? (
-              <div className="empty-state">{t("주 에이전트 대화가 아직 없습니다.", "No primary agent messages yet.")}</div>
-            ) : (
-              primaryTurns.map((turn) =>
-                primaryHoist.moved.has(turn.id) ? null : turn.role === "user" ? (
-                  <div key={turn.id} className="user-row">
-                    {onRewind && (
-                      <button
-                        type="button"
-                        className="user-rewind-btn"
-                        title={t("이 시점으로 되돌리고 수정하기", "Rewind to this point and edit")}
-                        onClick={() => onRewind(turn.id)}
-                      >
-                        <RotateCcw size={12} />
-                        <span>{t("되돌리기", "Rewind")}</span>
-                      </button>
-                    )}
-                    <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
-                  </div>
-                ) : (
-                  <AssistantTurnBlock
-                    key={turn.id}
-                    turn={turn}
-                    thread={thread}
-                    handoff={handoffByToTurn.get(turn.id)}
-                    running={running}
-                    highlighted={Boolean(q && turn.response.toLowerCase().includes(q))}
-                    onHandoff={onHandoff}
-                    onRetry={onRetry}
-                    inboxTurns={primaryHoist.byHost.get(turn.id)}
-                    unread={runningPrimaryIds.indexOf(turn.id) > 0}
-                    onOpenFile={onPreviewFile}
-                  />
-                )
-              )
-            )}
-          </div>
-        </div>
+  // Keep pinned to bottom as images / syntax blocks / composer / banners change layout after thread switch
+  useEffect(() => {
+    const inner = innerRef.current;
+    const scroller = scrollRef.current;
+    if ((!inner && !scroller) || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (prependAnchorRef.current) return;
+      if (stickRef.current) {
+        pinToBottom();
+      }
+    });
+    if (inner) ro.observe(inner);
+    if (scroller) ro.observe(scroller);
+    return () => ro.disconnect();
+  }, [thread.id, loading, rows.length > 0, lastClearTurnId, showClearedHistory]);
 
-        <div className="split-pane">
-          <div className="split-pane-header">
-            <span className={`speaker-label ${thread.verifier_provider}`}>
-              {vName} ({t("검증 에이전트", "Verifier")}, {thread.verifier_model})
-            </span>
-            <span className="topbar-meta">{thread.verifier_sid ? t("세션 유지 중", "Active session") : t("대기", "Idle")}</span>
-          </div>
-          <div key={`${thread.id}:verifier`} className="messages-scroll" ref={splitVerifierRef}>
-            {verifierTurns.length === 0 ? (
-              <div className="empty-state">
-                {t(
-                  "검증 기록이 아직 없습니다. 코드 변경 시 자동 검증되거나 왼쪽 응답에서 검증 보내기를 누르세요.",
-                  "No verification turns yet. Code changes auto-verify, or click Send to verify on a primary response."
-                )}
-              </div>
-            ) : (
-              verifierTurns.map((turn) => (
-                <AssistantTurnBlock
-                  key={turn.id}
-                  turn={turn}
-                  thread={thread}
-                  handoff={handoffByToTurn.get(turn.id)}
-                  running={running}
-                  highlighted={Boolean(q && turn.response.toLowerCase().includes(q))}
-                  onHandoff={onHandoff}
-                  onRetry={onRetry}
-                />
-              ))
-            )}
-          </div>
-        </div>
-      </div>
-            </SessionNavContext.Provider>
-    </PreviewLinkContext.Provider>
-    );
-  }
-
-  const visibleTurns = scopedTurns.filter((t) => {
-    if (viewMode === "all") return true;
-    if (t.role === "system") return true;
-    if (t.role === "user") return viewMode === "primary";
-    return t.role === viewMode;
-  });
-  const hiddenWindowCount = !q && visibleTurns.length > activeLimit ? visibleTurns.length - activeLimit : 0;
+  const windowed = !q && rows.length > activeLimit;
+  const renderedRows = windowed ? rows.slice(rows.length - activeLimit) : rows;
+  const turnsOf = (row: PairRow): TurnRecord[] =>
+    row.kind === "talk" ? [...(row.left ? [row.left.turn] : []), ...row.right] : row.kind === "ask" || row.kind === "review" ? [row.answer] : [row.turn];
+  const hiddenWindowCount = (() => {
+    if (!windowed) return 0;
+    const drawn = new Set(renderedRows.flatMap(turnsOf).map((tr) => tr.id));
+    return new Set(rows.slice(0, rows.length - activeLimit).flatMap(turnsOf).map((tr) => tr.id).filter((id) => !drawn.has(id))).size;
+  })();
   const serverHiddenCount = !q && hasMoreTurns ? Math.max(1, (totalTurns ?? turns.length) - turns.length) : 0;
   const totalHiddenCount = hiddenWindowCount + serverHiddenCount;
-  const renderedTurns = hiddenWindowCount > 0 ? visibleTurns.slice(hiddenWindowCount) : visibleTurns;
   const expiredTurn = lastExpired(turns);
   // Once: a second click would ask twice, before the message is in the conversation.
   const expiredLast = expiredTurn === askedAgain ? null : expiredTurn;
-  const visibleHoist = hoistInbox(renderedTurns);
 
-  if (visibleTurns.length === 0) {
+  const mainName = providerName(thread.primary_provider);
+  const partnerName = providerName(thread.verifier_provider);
+  const isPair = thread.mode === "pair";
+  const elapsed = useMemo(() => (sec: number) => formatDuration(sec, lang), [lang]);
+  const answering = isPair ? scopedTurns.findLast((tr) => tr.role === "verifier" && tr.status === "running") : undefined;
+  const pairHead = (now: boolean) => (
+    <PairHead
+      left={mainName}
+      right={partnerName}
+      main={!now || !running ? "idle" : answering && (answering.asked_by || answering.round > 0) ? "waits" : "works"}
+      reading={!answering?.response}
+      since={now && partnerRunning ? (answering?.created_at ?? null) : null}
+      format={elapsed}
+    />
+  );
+  const pairHints = (
+    <div className="pair-row pair-hints">
+      <div className="l">
+        <span>{t(`${mainName}에게 한 말과 답이 여기에 놓입니다`, `What you say to ${mainName} and its answers`)}</span>
+      </div>
+      <div className="r">
+        <span>{t(`${partnerName}${partnerName === "Neon" ? "이" : "가"} 받은 물음과 답이 여기에 놓입니다`, `What ${partnerName} is asked and its answers`)}</span>
+      </div>
+    </div>
+  );
+  const heldWords = isPair && held.length > 0 && (
+    <HeldWords items={held} name={partnerName} answering={partnerRunning} onCancel={onCancelHeld} onSend={onSendHeld} />
+  );
+
+  if (rows.length === 0 && isPair && !loading && lastClearIdx < 0 && !thread.bot_id) {
+    return (
+      <div className="messages-wrap">
+        <div className="messages-scroll" ref={scrollRef}>
+          <div className="messages-inner ends-beside" ref={innerRef}>
+            <div className="pair-body is-now">
+              <div className="pair-rows">
+                {pairHead(true)}
+                {heldWords || pairHints}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (rows.length === 0) {
     if (loading) {
       return <div className="messages-scroll" ref={scrollRef} aria-busy="true" />;
     }
@@ -1840,11 +1931,6 @@ export const ThreadView = React.memo(function ThreadView({
               ? t("세션 문맥을 초기화했습니다", "Session context cleared")
               : thread.bot_id
                 ? thread.title
-                : thread.mode === "pair"
-                  ? t(
-                    `${providerName(thread.primary_provider)} 구현, ${providerName(thread.verifier_provider)} 검증 페어 세션`,
-                    `Pair session: ${providerName(thread.primary_provider)} primary, ${providerName(thread.verifier_provider)} verifier`
-                  )
                 : t(
                     `${providerName(thread.primary_provider)} 단독 세션`,
                     `${providerName(thread.primary_provider)} single session`
@@ -1855,11 +1941,6 @@ export const ThreadView = React.memo(function ThreadView({
               ? t("다음 메시지부터 깨끗한 새 대화로 시작합니다.", "The next message will start a fresh conversation.")
               : thread.bot_id
                 ? t("맡길 일을 적어 주세요.", "Write what you want done.")
-                : thread.mode === "pair"
-                ? t(
-                    "코드 변경 시에만 자동 교차 검증이 돌며, 단순 질문도 응답 하단 버튼으로 1클릭 검증을 보낼 수 있습니다.",
-                    "Auto cross-verification runs only on code changes, and you can also send any response to verify in one click."
-                  )
                 : t(
                     "하단 모델 버튼에서 Claude, Neon, Codex와 추론 강도(Effort)를 언제든 바꿀 수 있습니다.",
                     "You can switch between Claude, Neon, Codex, and reasoning effort anytime from the bottom model selector."
@@ -1883,7 +1964,195 @@ export const ThreadView = React.memo(function ThreadView({
     );
   }
 
-  let prevAgentProvider: Provider | null = null;
+  const isHit = (turn: TurnRecord) => Boolean(q && (turn.prompt.toLowerCase().includes(q) || turn.response.toLowerCase().includes(q)));
+  const answerBlock = (turn: TurnRecord, more?: { column: "left" | "right"; from?: number; to?: number; last?: boolean; named?: boolean; waits?: boolean }) => (
+    <>
+      <AssistantTurnBlock
+        turn={turn}
+        thread={thread}
+        handoff={handoffByToTurn.get(turn.id)}
+        running={running}
+        partnerRunning={partnerRunning}
+        highlighted={isHit(turn)}
+        onHandoff={onHandoff}
+        onRetry={onRetry}
+        inboxTurns={pulledByHost.get(turn.id)}
+        unread={runningPrimaryIds.indexOf(turn.id) > 0}
+        onOpenFile={onPreviewFile}
+        {...more}
+      />
+      {onSurfaceAction &&
+        more?.last !== false &&
+        (surfacesByTurn.get(turn.id) ?? []).map((surface) => (
+          <SurfaceBlock key={surface.surface_id} surface={surface} onAction={onSurfaceAction} onOpenFile={onPreviewFile} />
+        ))}
+    </>
+  );
+  const speaking: { provider: Provider | null } = { provider: null };
+  /** A turn over the whole width. */
+  const wideTurn = (turn: TurnRecord) => {
+    if (turn.role === "system") {
+      speaking.provider = null;
+      const isCompactDone = turn.prompt === "/compact";
+      return (
+        <div
+          key={turn.id}
+          className={`clear-divider${["/cwd", "/expired", "/schedule"].includes(turn.prompt) ? " is-note" : ""}`}
+          role="separator"
+        >
+          <span title={isCompactDone ? turn.response : undefined}>
+            {isCompactDone
+              ? compactNote(turn.response, lang)
+              : turn.prompt === OPEN_MARK && lang === "en"
+              ? `Together with ${partnerName} from here`
+              : turn.prompt === CLOSE_MARK && lang === "en"
+              ? `${partnerName} closed`
+              : turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
+            {onAskAgain && turn.id === expiredLast && (
+              <button type="button" className="ask-again" onClick={() => {
+                setAskedAgain(turn.id);
+                void onAskAgain(askAgainText(turn.response)).then((sent) => { if (!sent) setAskedAgain(null); });
+              }}>
+                {t("다시 묻게 하기", "Have it ask again")}
+              </button>
+            )}
+          </span>
+        </div>
+      );
+    }
+
+    if (turn.role === "user" && turn.source_kind === "resume") {
+      speaking.provider = null;
+      return (
+        <div key={turn.id} className="clear-divider" role="separator">
+          <span>{t("끊긴 작업을 이어 합니다", "Going on with the work that was cut off")}</span>
+        </div>
+      );
+    }
+
+    if (turn.role === "user") {
+      speaking.provider = null;
+      return (
+        <div key={turn.id} className={`user-row ${isHit(turn) ? "search-hit" : ""}`}>
+          {onRewind && (
+            <button
+              type="button"
+              className="user-rewind-btn"
+              title={t("이 시점으로 되돌리고 수정하기", "Rewind to this point and edit")}
+              onClick={() => onRewind(turn.id)}
+            >
+              <RotateCcw size={12} />
+              <span>{t("되돌리기", "Rewind")}</span>
+            </button>
+          )}
+          <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
+        </div>
+      );
+    }
+
+    const showRelay = speaking.provider !== null && turn.provider !== null && speaking.provider !== turn.provider;
+    const fromName = speaking.provider ? providerName(speaking.provider) : "";
+    const toName = providerName(turn.provider);
+    speaking.provider = turn.provider;
+
+    return (
+      <React.Fragment key={turn.id}>
+        {showRelay && (
+          <div className="relay-divider">
+            <span className="relay-line" />
+            <span className="relay-label">
+              {fromName} -&gt; {toName}
+              {turn.role === "verifier" ? t(" (교차 검증)", " (Cross-verify)") : t(" (피드백 반영)", " (Apply feedback)")}
+            </span>
+            <span className="relay-line" />
+          </div>
+        )}
+        {answerBlock(turn)}
+      </React.Fragment>
+    );
+  };
+  /** Words to the second agent and its answer: in its column. `toPartner`: in one column it has to be said whom they were for. */
+  const rightTurn = (turn: TurnRecord) =>
+    turn.role === "user" ? (
+      <React.Fragment key={turn.id}>
+        <span className="only-narrow pair-to">{t(`${partnerName}에게`, `To ${partnerName}`)}</span>
+        <div className={`user-row ${isHit(turn) ? "search-hit" : ""}`}>
+          <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
+        </div>
+      </React.Fragment>
+    ) : (
+      <React.Fragment key={turn.id}>{answerBlock(turn, { column: "right" })}</React.Fragment>
+    );
+  /** Besides asking the second agent. */
+  const hasWork = (turn: TurnRecord) =>
+    Boolean(turn.thinking_text || pulledByHost.has(turn.id) || surfacesByTurn.has(turn.id) || sessionNav.linksByTurn.has(turn.id)) ||
+    parseTools(turn.tool_events_json).some((tool) => !/bridge_(?:ask|open)_neon$/.test(tool.name));
+  const besideRow = (row: PairRow, afterPartner: boolean) => {
+    if (row.kind === "wide" || row.kind === "mark") return <div key={row.key} className="pair-across">{wideTurn(row.turn)}</div>;
+    if (row.kind === "user") return <div key={row.key} className="pair-row"><div className="l">{wideTurn(row.turn)}</div></div>;
+    if (row.kind === "talk") {
+      const { left, right } = row;
+      if (left?.waits && right.length === 0 && !hasWork(left.turn)) return null;
+      return (
+        <div key={row.key} className="pair-row">
+          {left && (left.last || left.to > left.from) && (
+            <div className="l">
+              {answerBlock(left.turn, { column: "left", from: left.from, to: left.last ? undefined : left.to, last: left.last, named: afterPartner, waits: left.waits })}
+            </div>
+          )}
+          {right.length > 0 && <div className="r">{right.map(rightTurn)}</div>}
+        </div>
+      );
+    }
+    return (
+      <div key={row.key} className="pair-row ask">
+        <PairQuestion review={row.kind === "review"} name={providerName(row.answer.provider)} text={row.answer.prompt} waiting={row.answer.status === "running"} />
+        <div className="r">{answerBlock(row.answer, { column: "right" })}</div>
+      </div>
+    );
+  };
+  /** The rows in order: over the whole width, and stretches of two columns with their own head. */
+  const transcript = (() => {
+    const out: React.ReactNode[] = [];
+    const across = (row: PairRow) => row.kind === "mark" || (row.kind === "wide" && !row.beside);
+    let i = 0;
+    while (i < renderedRows.length) {
+      const row = renderedRows[i];
+      if (across(row)) {
+        out.push(wideTurn((row as { turn: TurnRecord }).turn));
+        i += 1;
+        continue;
+      }
+      const start = i;
+      while (i < renderedRows.length && !across(renderedRows[i])) i += 1;
+      const now = isPair && i === renderedRows.length;
+      speaking.provider = null;
+      out.push(
+        <div key={`beside:${rows.slice(0, rows.length - renderedRows.length + start).findLast(across)?.key ?? "start"}`} className={`pair-body ${now ? "is-now" : ""}`}>
+          <div className="pair-rows">
+            {pairHead(now)}
+            {renderedRows.slice(start, i).map((r, n) => {
+              const before = renderedRows[start + n - 1];
+              return besideRow(r, Boolean(n > 0 && before && (before.kind === "ask" || before.kind === "review" || (before.kind === "talk" && before.right.length > 0))));
+            })}
+            {now && heldWords}
+          </div>
+        </div>
+      );
+      speaking.provider = null;
+    }
+    if (isPair && (renderedRows.length === 0 || across(renderedRows[renderedRows.length - 1]))) {
+      out.push(
+        <div key={`beside:${renderedRows.at(-1)?.key ?? "start"}`} className="pair-body is-now">
+          <div className="pair-rows">
+            {pairHead(true)}
+            {heldWords || pairHints}
+          </div>
+        </div>
+      );
+    }
+    return out;
+  })();
 
   const handleMessagesTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (window.innerWidth > 768 || e.touches.length !== 1) return;
@@ -1924,7 +2193,7 @@ export const ThreadView = React.memo(function ThreadView({
         onTouchEnd={handleMessagesTouchEnd}
         onTouchCancel={handleMessagesTouchEnd}
       >
-        <div className="messages-inner" ref={innerRef}>
+        <div className={`messages-inner ${isPair ? "ends-beside" : ""}`} ref={innerRef}>
         {totalHiddenCount > 0 && !q && (
           <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}>
             <button
@@ -1958,113 +2227,7 @@ export const ThreadView = React.memo(function ThreadView({
             </button>
           </div>
         )}
-        {renderedTurns.map((turn) => {
-          if (visibleHoist.moved.has(turn.id)) return null;
-          const isHit = Boolean(
-            q &&
-              (turn.prompt.toLowerCase().includes(q) || turn.response.toLowerCase().includes(q))
-          );
-
-          if (turn.role === "system") {
-            prevAgentProvider = null;
-            const isCompactDone = turn.prompt === "/compact";
-            return (
-              <div
-                key={turn.id}
-                className={`clear-divider${["/cwd", "/expired", "/schedule"].includes(turn.prompt) ? " is-note" : ""}`}
-                role="separator"
-              >
-                <span title={isCompactDone ? turn.response : undefined}>
-                  {isCompactDone
-                    ? compactNote(turn.response, lang)
-                    : turn.response || t("세션 문맥을 초기화했습니다.", "Session context cleared.")}
-                  {onAskAgain && turn.id === expiredLast && (
-                    <button type="button" className="ask-again" onClick={() => {
-                      setAskedAgain(turn.id);
-                      void onAskAgain(askAgainText(turn.response)).then((sent) => { if (!sent) setAskedAgain(null); });
-                    }}>
-                      {t("다시 묻게 하기", "Have it ask again")}
-                    </button>
-                  )}
-                </span>
-              </div>
-            );
-          }
-
-          if (turn.role === "user" && turn.source_kind === "resume") {
-            prevAgentProvider = null;
-            return (
-              <div key={turn.id} className="clear-divider" role="separator">
-                <span>{t("끊긴 작업을 이어 합니다", "Going on with the work that was cut off")}</span>
-              </div>
-            );
-          }
-
-          if (turn.role === "user") {
-            prevAgentProvider = null;
-            return (
-              <div key={turn.id} className={`user-row ${isHit ? "search-hit" : ""}`}>
-                {onRewind && (
-                  <button
-                    type="button"
-                    className="user-rewind-btn"
-                    title={t("이 시점으로 되돌리고 수정하기", "Rewind to this point and edit")}
-                    onClick={() => onRewind(turn.id)}
-                  >
-                    <RotateCcw size={12} />
-                    <span>{t("되돌리기", "Rewind")}</span>
-                  </button>
-                )}
-                <UserMessageBubble turn={turn} onOpenFile={onPreviewFile} />
-              </div>
-            );
-          }
-
-          const showRelay =
-            viewMode === "all" &&
-            prevAgentProvider !== null &&
-            turn.provider !== null &&
-            prevAgentProvider !== turn.provider;
-          const fromName = prevAgentProvider ? providerName(prevAgentProvider) : "";
-          const toName = providerName(turn.provider);
-          prevAgentProvider = turn.provider;
-
-          return (
-            <React.Fragment key={turn.id}>
-              {showRelay && (
-                <div className="relay-divider">
-                  <span className="relay-line" />
-                  <span className="relay-label">
-                    {fromName} -&gt; {toName}
-                    {turn.role === "verifier" ? t(" (교차 검증)", " (Cross-verify)") : t(" (피드백 반영)", " (Apply feedback)")}
-                  </span>
-                  <span className="relay-line" />
-                </div>
-              )}
-              <AssistantTurnBlock
-                turn={turn}
-                thread={thread}
-                handoff={handoffByToTurn.get(turn.id)}
-                running={running}
-                highlighted={isHit}
-                onHandoff={onHandoff}
-                onRetry={onRetry}
-                inboxTurns={visibleHoist.byHost.get(turn.id)}
-                unread={runningPrimaryIds.indexOf(turn.id) > 0}
-                onOpenFile={onPreviewFile}
-              />
-              {onSurfaceAction &&
-                (surfacesByTurn.get(turn.id) ?? []).map((surface) => (
-                  <SurfaceBlock
-                    key={surface.surface_id}
-                    surface={surface}
-                    onAction={onSurfaceAction}
-                    onOpenFile={onPreviewFile}
-                  />
-                ))}
-            </React.Fragment>
-          );
-        })}
+        {transcript}
         {thread.compacting && <CompactingLine info={thread.compacting} />}
         <CutLine threadId={thread.id} running={running} />
         {running && watchdogAlert && (

@@ -213,7 +213,7 @@ function hasBinOnPathSync(binName: string): boolean {
 export function detectInstalledProvidersSync(): Provider[] {
   const home = os.homedir();
   const claudeOk = fs.existsSync(path.join(home, ".local/bin/claude")) || hasBinOnPathSync("claude");
-  const agyOk = fs.existsSync(path.join(home, ".local/bin/agy")) || hasBinOnPathSync("agy");
+  const agyOk = hasBinOnPathSync(resolveAgyBin());
   const codexBin = process.env.CODEX_BIN || "codex";
   const codexOk = hasBinOnPathSync(codexBin);
   const installed: Provider[] = [];

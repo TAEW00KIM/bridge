@@ -330,3 +330,25 @@ describe("a report left when the store is already closed", () => {
     assert.equal(logs.filter((l) => l.includes("database is not open")).length, 2);
   });
 });
+
+describe("the signal that the list of sessions is another", () => {
+  it("goes out at once, and then once a second while more comes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { BridgeDB } = await import("./db.js");
+    const { Orchestrator } = await import("./orchestrator.js");
+    const db = new BridgeDB(":memory:");
+    const orch = new Orchestrator(db);
+    const seen: string[] = [];
+    orch.subscribeGlobal((e) => e.type === "threads_changed" && seen.push(e.threadId ?? ""));
+    const changed = (id: string) => (orch as unknown as { listChanged: (id: string) => void }).listChanged(id);
+    for (let i = 0; i < 30; i++) changed("a");
+    changed("b");
+    assert.deepEqual(seen, ["a", "b"]);
+    t.mock.timers.tick(1_000);
+    assert.deepEqual(seen, ["a", "b", "a"], "the last state is told too");
+    t.mock.timers.tick(5_000);
+    changed("a");
+    assert.deepEqual(seen, ["a", "b", "a", "a"], "quiet since: at once again");
+    db.close();
+  });
+});

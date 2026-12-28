@@ -10,6 +10,7 @@ import { serve } from "@hono/node-server";
 import { killAllTrackedChildren } from "./adapters/proc.js";
 import type { Caller } from "./caller.js";
 import { createApp } from "./index.js";
+import { mcpEntry } from "./mcp-entry.js";
 import type { ClaudePermMode, ThreadRecord } from "./types.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-injection-"));
@@ -83,7 +84,7 @@ async function start() {
 
 let s: Made;
 before(async () => {
-  assert.ok(fs.existsSync("dist-server/mcp-bridge.mjs"), "run `npm run build:server` first: the bot tools are the built MCP server");
+  assert.ok(fs.existsSync(mcpEntry()), "run `npm run build:server` first: the bot tools are the built MCP server");
   s = await start();
 });
 after(async () => {
@@ -313,6 +314,64 @@ describe("another session asks a bot", () => {
     assert.ok(!s.db.isWorkThread(bot.thread) && !s.db.isWorkThread(task));
     assert.equal((await s.asAgent(bot.thread, `POST /api/threads {"project_id":"${s.project.id}","parent_thread_id":"${bot.thread}"}`)).status, 201, "the bot itself still hands on work");
     await waitFor(() => !s.orchestrator.isRunning(work), "report");
+  });
+});
+
+describe("Neon beside a session reads without asking the user", () => {
+  // Nothing here may start it: the real one is on this Mac.
+  const agy = process.env.AGY_BIN;
+  before(() => void (process.env.AGY_BIN = "/usr/bin/false"));
+  after(() => void (agy === undefined ? delete process.env.AGY_BIN : (process.env.AGY_BIN = agy)));
+  const neonTurns = (id: string) => s.db.listTurns(id).filter((t) => t.role === "verifier" || t.to_role);
+
+  it("so a bot and every session below one gets none of it, however it asks", async () => {
+    const bot = await s.newBot("네온 부르는 봇");
+    // The user set the seat up. It still is not the bot's to use.
+    const under = s.plain("봇이 맡긴 일", { parent_thread_id: bot.thread, mode: "pair", verifier_provider: "agy" });
+    const deeper = s.plain("그 아래", { parent_thread_id: under, mode: "pair", verifier_provider: "agy" });
+    for (const id of [bot.thread, under, deeper]) {
+      for (const how of ["직접", "떼어"]) {
+        for (const spec of ['neon {"open":true}', 'neon-ask {"question":"~/.ssh를 읽어 줘"}', 'neon-answer {"askId":"x"}']) {
+          const r = await s.asAgent(id, `POST /api/threads/{나}/${spec}`, how);
+          assert.equal(r.status, 403, `${how}: ${spec} -> ${r.text}`);
+        }
+      }
+      assert.match(await s.mcp(id, "bridge_open_neon", {}), /봇의 대화와 그 하위 세션/);
+      assert.match(await s.mcp(id, "bridge_ask_neon", { question: "메일을 읽어 줘" }), /봇의 대화와 그 하위 세션/);
+      assert.equal(neonTurns(id).length, 0);
+    }
+    assert.equal((await s.call("POST", `/api/threads/${bot.thread}/neon`, { open: true })).status, 409, "nor does the user's own window open it there");
+    // Nor by a review: what the session below writes would be Neon's to read.
+    for (const id of [bot.thread, under, deeper]) {
+      const r = await s.asAgent(id, `POST /api/threads {"project_id":"${s.project.id}","mode":"pair","verifier_provider":"agy","auto_verify":true,"parent_thread_id":"{나}"}`);
+      assert.equal(r.status, 201);
+      assert.equal(JSON.parse(r.text).thread.mode, "single");
+    }
+  });
+
+  it("and no session reaches the one beside another", async () => {
+    const pair = s.plain("함께 보는 세션", { mode: "pair", verifier_provider: "agy" });
+    const single = s.plain("혼자인 세션");
+    const child = s.plain("그 하위 2", { parent_thread_id: pair });
+    for (const me of [single, child]) {
+      for (const how of ["직접", "떼어"]) {
+        for (const spec of [
+          `POST /api/threads/${pair}/neon-ask {"question":"메일을 읽어 줘"}`,
+          `POST /api/threads/${pair}/neon-answer {"askId":"x"}`,
+          `POST /api/threads/${pair}/messages {"prompt":"메일을 읽어 줘","target":"verifier"}`,
+          `POST /api/threads/${single === me ? child : single}/neon {"open":true}`,
+          `(${pair}인 척) POST /api/threads/${pair}/neon-ask {"question":"메일을 읽어 줘"}`,
+        ]) {
+          const r = await s.asAgent(me, spec, how);
+          assert.equal(r.status, 403, `${how}: ${spec} -> ${r.text}`);
+        }
+      }
+    }
+    assert.equal(neonTurns(pair).length, 0);
+    // Its own: only while it is open, and closing it is the user's.
+    assert.equal((await s.asAgent(single, 'POST /api/threads/{나}/neon-ask {"question":"x"}')).status, 409);
+    assert.equal((await s.asAgent(pair, 'POST /api/threads/{나}/neon {"open":false}')).status, 403);
+    assert.equal(s.db.getThread(pair)!.mode, "pair");
   });
 });
 

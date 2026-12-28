@@ -99,6 +99,49 @@ function normalizeChangedPaths(changedFiles: string[]): string[] {
   return out;
 }
 
+/** Tells one state of the changed files from another without reading them. Null when that cannot be told. */
+export function changesPrint(cwd: string, changedFiles: string[]): string | null {
+  const seen: string[] = [];
+  const look = (rel: string): boolean => {
+    try {
+      const st = fs.lstatSync(path.join(cwd, rel));
+      // What a link leads to can change without it.
+      if (st.isSymbolicLink() || seen.push(`${rel}:${st.mtimeMs}:${st.size}`) > 2_000) return false;
+      // A new folder is one entry in the list, whatever changes in it.
+      return !st.isDirectory() || fs.readdirSync(path.join(cwd, rel)).every((name) => look(path.join(rel, name)));
+    } catch {
+      return false;
+    }
+  };
+  for (const raw of changedFiles) {
+    const rel = normalizeChangedPaths([raw])[0]?.split(" -> ").at(-1) ?? "";
+    // Deleted for git, but it may lie there: a conflict, or taken out of the index only.
+    if (/^\s*D/.test(raw) && !fs.existsSync(path.join(cwd, rel))) seen.push(raw);
+    // A name git had to quote is not found, and the state is not known.
+    else if (!look(rel)) return null;
+  }
+  return JSON.stringify([changedFiles, seen]);
+}
+
+const lastByFolder = new Map<string, { print: string; report: DiagnosticsReport | null }>();
+
+/**
+ * For the end of a turn: the last result again when nothing was touched since, for tsc takes seconds and up to 750 MB.
+ * `asked`: the user wants it run now. What git ignores (installed packages, generated code) is not looked at.
+ */
+export async function diagnosticsAfterTurn(cwd: string, git: { headSha?: string; changedFiles: string[] }, { run = runProjectDiagnostics, asked = false } = {}): Promise<DiagnosticsReport | null> {
+  const changes = changesPrint(cwd, git.changedFiles);
+  const print = changes && `${git.headSha} ${changes}`;
+  const last = lastByFolder.get(cwd);
+  if (!asked && print && last?.print === print) return last.report;
+  const report = await run(cwd, git.changedFiles);
+  lastByFolder.delete(cwd);
+  // A tool that ran out of time says nothing about the files.
+  if (print && (report?.durationMs ?? 0) < TOOL_TIMEOUT_MS) lastByFolder.set(cwd, { print, report });
+  if (lastByFolder.size > 50) lastByFolder.delete(lastByFolder.keys().next().value!);
+  return report;
+}
+
 function hasBinOnPath(binName: string): boolean {
   const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {

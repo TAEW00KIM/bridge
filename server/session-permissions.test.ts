@@ -66,6 +66,8 @@ describe("Adapters pass the calling thread to the bridge MCP server", () => {
     const prevData = process.env.BRIDGE_DATA_DIR;
     process.chdir(cwd);
     process.env.BRIDGE_DATA_DIR = path.join(tmpRoot, "data");
+    const prevDist = process.env.BRIDGE_DIST_SERVER_DIR;
+    delete process.env.BRIDGE_DIST_SERVER_DIR; // set while the app is being replaced
     try {
       const { ensureBridgeMcpConfig } = await import("./adapters/claude.js");
       const { getBridgeAcpMcpServers } = await import("./adapters/agy.js");
@@ -80,6 +82,7 @@ describe("Adapters pass the calling thread to the bridge MCP server", () => {
       assert.deepEqual(agy.env.find((e) => e.name === "BRIDGE_THREAD_ID"), { name: "BRIDGE_THREAD_ID", value: tid });
     } finally {
       process.chdir(prevCwd);
+      if (prevDist !== undefined) process.env.BRIDGE_DIST_SERVER_DIR = prevDist;
       if (prevData === undefined) delete process.env.BRIDGE_DATA_DIR;
       else process.env.BRIDGE_DATA_DIR = prevData;
     }

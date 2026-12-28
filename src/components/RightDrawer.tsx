@@ -18,7 +18,7 @@ import {
   Smartphone,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { type Lang, tr, useI18n } from "../i18n";
 import { CLAUDE_PERM_MODE_OPTIONS } from "../utils/permModes";
 import { BrowserPane } from "./BrowserPane";
@@ -167,7 +167,7 @@ interface RightDrawerProps {
   mobileVisible?: boolean;
 }
 
-export function RightDrawer({
+export const RightDrawer = React.memo(function RightDrawer({
   project,
   thread,
   theme,
@@ -440,6 +440,8 @@ export function RightDrawer({
     }
   };
 
+  /** An answer that comes after another file was asked for is dropped. */
+  const previewTurnRef = useRef(0);
   const openFilePreview = useCallback(
     async (rawTarget: string, lineHint?: string, opts?: { syncParent?: boolean; switchTab?: boolean }) => {
       const cleaned = rawTarget.trim();
@@ -456,29 +458,43 @@ export function RightDrawer({
         lastPreviewNonceRef.current = lastPreviewNonceRef.current ?? 0;
         onPreviewFileChange?.({ path: cleaned, lineHint });
       }
+      const turn = ++previewTurnRef.current;
+      const show = (file: PreviewFileData) => {
+        if (previewTurnRef.current === turn) setSelectedFile({ ...file, lineHint });
+      };
+      const read = async (whole: string | null) => {
+        const res = whole ? await api.readLocalFile(whole) : await api.getProjectFile(project.id, cleaned, thread.id);
+        show({ ...res, kind: res.kind ?? "text" });
+      };
+      const codeOf = (ex: unknown) => (ex instanceof ApiError && typeof ex.data.code === "string" ? ex.data.code : undefined);
       try {
-        const res = isAbs
-          ? await api.readLocalFile(cleaned)
-          : await api.getProjectFile(project.id, cleaned, thread.id);
-        setSelectedFile({
-          path: res.path,
-          absPath: res.absPath,
-          size: res.size,
-          kind: res.kind ?? "text",
-          truncated: res.truncated,
-          redacted: res.redacted,
-          content: res.content,
-          rawUrl: res.rawUrl,
-          lineHint,
+        await read(isAbs ? cleaned : null).catch(async (ex) => {
+          const why = codeOf(ex);
+          if (why !== "missing" && why !== "not_allowed") throw ex;
+          const found = await api.findFile(thread.id, cleaned).catch(() => null);
+          const file = found?.files?.[0];
+          if (found?.state === "found" && file) {
+            const note = (code?: string) => show({ path: file.shown, absPath: file.path, size: file.size, kind: "binary", content: "", notice: { reason: code ?? "missing" } });
+            if (why === "not_allowed") return note(why);
+            return read(file.path).catch((again) => {
+              if (!codeOf(again)) throw again;
+              note(codeOf(again));
+            });
+          }
+          if (!found?.state) throw ex;
+          // It is there, and only the Mac may say where: nothing to list.
+          if (why === "not_allowed") return show({ path: cleaned, absPath: cleaned, kind: "binary", content: "", notice: { reason: why } });
+          show({ path: cleaned, kind: "binary", content: "", notice: { reason: found.state === "secret" ? "secret" : why, files: found.files, searched: found.searched } });
         });
       } catch (ex) {
-        setSelectedFile({
+        if (codeOf(ex)) return show({ path: cleaned, kind: "binary", content: "", notice: { reason: codeOf(ex) } });
+        show({
           path: cleaned,
           kind: "text",
           content: ex instanceof Error ? ex.message : tr("파일을 불러오지 못했습니다.", "Failed to load file."),
         });
       } finally {
-        setFileLoading(false);
+        if (previewTurnRef.current === turn) setFileLoading(false);
       }
     },
     [project.id, thread.id, setTab, onPreviewFileChange]
@@ -496,6 +512,7 @@ export function RightDrawer({
     lastArtifactNonceRef.current = artifactRequest.nonce;
     loadedPreviewKeyRef.current = null;
     lastPreviewNonceRef.current = null;
+    previewTurnRef.current++;
     setFileLoading(false);
     setSelectedFile({
       path: artifactRequest.title,
@@ -510,7 +527,11 @@ export function RightDrawer({
     if (!previewRequest?.path) {
       loadedPreviewKeyRef.current = null;
       lastPreviewNonceRef.current = null;
-      if (!artifactRequest) setSelectedFile(null);
+      if (!artifactRequest) {
+        previewTurnRef.current++;
+        setFileLoading(false);
+        setSelectedFile(null);
+      }
       return;
     }
     const key = `${previewRequest.path}\0${previewRequest.lineHint ?? ""}`;
@@ -772,7 +793,10 @@ export function RightDrawer({
               file={selectedFile}
               loading={fileLoading}
               theme={theme}
+              threadId={thread.id}
               onBack={() => {
+                previewTurnRef.current++;
+                setFileLoading(false);
                 loadedPreviewKeyRef.current = null;
                 lastPreviewNonceRef.current = null;
                 lastArtifactNonceRef.current = null;
@@ -1864,4 +1888,4 @@ export function RightDrawer({
       </div>
     </aside>
   );
-}
+});

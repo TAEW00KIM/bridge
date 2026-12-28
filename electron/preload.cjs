@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("bridgeDesktop", {
   isElectron: true,
   pickDirectory: () => ipcRenderer.invoke("dialog:pickDirectory"),
+  fileAct: (action, filePath) => ipcRenderer.invoke("file:act", String(action), filePath),
   openPath: (filePath) => ipcRenderer.invoke("shell:openPath", filePath),
   openDefault: (filePath) => ipcRenderer.invoke("shell:openDefault", filePath),
   openInEditor: (filePath) => ipcRenderer.invoke("shell:openInEditor", filePath),

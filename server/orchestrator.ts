@@ -23,6 +23,9 @@ import { formatDiagnosticsForVerify, runProjectDiagnostics, type DiagnosticsRepo
 import { EDIT_TOOL_RE, evaluateTurnWatchdog, type WatchdogAlert } from "./watchdog.js";
 import { isRetryableProviderFailure, mayHaveSideEffects, pickFallbackTarget } from "./fallback.js";
 import { cutNote, type Interruption, type InterruptionView } from "./resume.js";
+import { ANSWER_MAX_CHARS, ASK_ABANDONED_MS, asksSoFar, CLOSE_MARK, justOpened, latestThatFit, MAX_ASKS, noteForMain, OPEN_MARK, partnerPrompt, type PartnerWord, talkForPartner, untoldTalk, whyNoNeon } from "./partner.js";
+import { underBot } from "./agent-access.js";
+import { defaultModelForProvider, detectInstalledProvidersSync } from "./providers.js";
 import { getSettings } from "./settings.js";
 import type { UsageLimitsReport } from "./usage-limits.js";
 import type {
@@ -96,6 +99,21 @@ export function extractSubagentsFromTools(tools: ToolEventItem[], turnRunning: b
 }
 
 type Listener = (event: StreamEvent) => void;
+
+/** A question to Neon. In memory only: after a restart nobody waits for it any more. */
+interface NeonAsk {
+  threadId: string;
+  status: "waiting" | "running" | "done" | "failed" | "stopped";
+  text: string;
+  /** When the one who asked last looked. */
+  readAt: number;
+}
+
+export const NO_AGY = "agy(Antigravity CLI)를 찾지 못해 Neon을 열 수 없습니다. 설치하고 로그인한 뒤 다시 열어 주세요.";
+export const NOT_A_PAIR = "이 세션에는 옆에 열린 에이전트가 없습니다.";
+
+const withAttachments = (text: string, files: string[]) =>
+  files.length > 0 ? `${text}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${files.map((p) => `- ${p}`).join("\n")}` : text;
 
 /** While the app waits to be replaced: how long after a tool a run is stopped, and when Bridge gives up waiting. */
 const PAUSE_GAP_MS = 250;
@@ -258,6 +276,7 @@ export class Orchestrator {
     string,
     {
       threadId: string;
+      role: "primary" | "verifier";
       startedAt: number;
       response: string;
       thinking_text: string;
@@ -266,6 +285,15 @@ export class Orchestrator {
       liveTool: { id: string; name: string; summary: string; startedAt: string } | null;
     }
   >();
+  /**
+   * The verifier's side: one run at a time, in the order they came, whatever the main side does. A review of the main
+   * run waits here like a question or the user's own words to the second agent.
+   */
+  private partnerTails = new Map<string, Promise<void>>();
+  private partnerCtrls = new Map<string, Set<AbortController>>();
+  private asks = new Map<string, NeonAsk>();
+  /** Runs of the verifier's side that answer the user, not the main agent. */
+  private toldRuns = new WeakSet<AbortController>();
   private pendingForks = new Map<string, { role: "primary" | "verifier"; sourceSid: string }>();
   private runtimeMetas = new Map<string, Partial<Record<Provider, RuntimeInitMeta>>>();
   private pendingPermissions = new Map<
@@ -350,6 +378,9 @@ export class Orchestrator {
       this.runFinishedListeners.delete(fn);
     };
   }
+
+  /** The verifier's side is free again. `turn`: its answer, when the user had spoken to it. */
+  readonly partnerFinishedListeners = new Set<(threadId: string, turn: TurnRecord | null, aborted: boolean) => void>();
 
   private answeredListeners = new Set<(threadId: string, turn: TurnRecord) => void>();
 
@@ -547,10 +578,8 @@ export class Orchestrator {
 
   /** The primary turn currently streaming for a thread, if any. */
   getLiveTurnId(threadId: string): string | null {
-    for (const [turnId, entry] of this.liveTurnStates.entries()) {
-      if (entry.threadId === threadId) return turnId;
-    }
-    return null;
+    const live = [...this.liveTurnStates].filter(([, entry]) => entry.threadId === threadId);
+    return (live.find(([, entry]) => entry.role === "primary") ?? live[0])?.[0] ?? null;
   }
 
   /**
@@ -628,7 +657,7 @@ export class Orchestrator {
   }
 
   getActiveThreadIds(): string[] {
-    return Array.from(this.activeControllers.keys());
+    return [...new Set([...this.activeControllers.keys(), ...this.partnerTails.keys()])];
   }
 
   getLiveTurnOverlay(turnId: string): { response: string; thinking_text: string; tool_events_json: string } | undefined {
@@ -656,8 +685,10 @@ export class Orchestrator {
   } {
     let earliest: number | null = null;
     let liveTool: { name: string; summary: string; startedAt: string } | null = null;
-    for (const entry of this.liveTurnStates.values()) {
-      if (entry.threadId !== threadId) continue;
+    const live = [...this.liveTurnStates.values()].filter((e) => e.threadId === threadId);
+    const main = live.some((e) => e.role === "primary");
+    for (const entry of live) {
+      if (main && entry.role !== "primary") continue;
       if (earliest === null || entry.startedAt < earliest) earliest = entry.startedAt;
       if (entry.liveTool) {
         liveTool = {
@@ -871,12 +902,12 @@ export class Orchestrator {
     return rows.reduce((n, r) => n + r!.tools, 0);
   }
 
-  async abortAndWait(threadId: string, timeoutMs = 5000): Promise<void> {
-    this.abort(threadId);
-    const run = this.activeRuns.get(threadId);
-    if (!run) return;
+  async abortAndWait(threadId: string, timeoutMs = 5000, mainOnly = false): Promise<void> {
+    this.abort(threadId, mainOnly);
+    const runs = [this.activeRuns.get(threadId), mainOnly ? undefined : this.partnerTails.get(threadId)].filter((r) => r !== undefined);
+    if (runs.length === 0) return;
     await Promise.race([
-      run.catch(() => {}),
+      Promise.allSettled(runs),
       new Promise<void>((r) => setTimeout(r, timeoutMs)),
     ]);
   }
@@ -906,6 +937,7 @@ export class Orchestrator {
     for (const ctrl of this.activeControllers.values()) {
       ctrl.abort();
     }
+    for (const threadId of this.partnerCtrls.keys()) this.abortPartner(threadId);
   }
 
   subscribe(threadId: string, listener: Listener): () => void {
@@ -936,6 +968,24 @@ export class Orchestrator {
         // ignore closed listener
       }
     }
+  }
+
+  private listWaits = new Map<string, { again: boolean }>();
+
+  /** For what comes in quick succession: every client reads the whole list for each signal. The first at once, the rest once a second. */
+  private listChanged(threadId: string) {
+    const waits = this.listWaits.get(threadId);
+    if (waits) {
+      waits.again = true;
+      return;
+    }
+    const mine = { again: false };
+    this.listWaits.set(threadId, mine);
+    this.emitGlobal({ type: "threads_changed", threadId });
+    setTimeout(() => {
+      this.listWaits.delete(threadId);
+      if (mine.again) this.listChanged(threadId);
+    }, 1_000).unref();
   }
 
   emitThreadUpdated(thread: ThreadRecord) {
@@ -1047,7 +1097,12 @@ export class Orchestrator {
   }
 
   runningThreadIds(): string[] {
-    return [...this.activeControllers.keys()];
+    return this.getActiveThreadIds();
+  }
+
+  /** The verifier's side works or has something waiting. isRunning() is about the main side. */
+  isPartnerBusy(threadId: string): boolean {
+    return this.partnerTails.has(threadId);
   }
 
   canSteer(threadId: string, target: "primary" | "verifier" = "primary"): boolean {
@@ -1074,14 +1129,193 @@ export class Orchestrator {
     return !this.hasPendingPermission(threadId);
   }
 
-  abort(threadId: string): boolean {
+  /** `mainOnly`: what the user asked the second agent goes on. The main agent's own question to it does not. */
+  abort(threadId: string, mainOnly = false): boolean {
     this.db.resume.forget(threadId);
     this.clearThreadPermissions(threadId);
+    // Both sides: a message sent into the main run gave that run a new controller, which knows nothing of a question.
+    const partner = this.abortPartner(threadId, mainOnly);
     const ctrl = this.activeControllers.get(threadId);
-    if (!ctrl) return false;
+    if (!ctrl) return partner;
     this.db.crons.stopSession(threadId);
     ctrl.abort();
     return true;
+  }
+
+  /* ---------- the second agent of a pair (partner.ts) ---------- */
+
+  /** Stops the verifier's side alone. */
+  abortPartner(threadId: string, notTold = false): boolean {
+    const ctrls = [...(this.partnerCtrls.get(threadId) ?? [])].filter((c) => !notTold || !this.toldRuns.has(c));
+    for (const ctrl of ctrls) ctrl.abort();
+    return ctrls.length > 0;
+  }
+
+  /**
+   * Runs `work` when the verifier's side is free. Two at once would write into one session of its CLI. The side counts
+   * as busy from the call on. Null when it was stopped while it waited.
+   */
+  private async beside<T>(threadId: string, ctrl: AbortController, work: () => Promise<T>, spokenTo = false): Promise<T | null> {
+    const before = this.partnerTails.get(threadId);
+    let free = () => {};
+    const mine = new Promise<void>((r) => (free = r));
+    this.partnerTails.set(threadId, mine);
+    const ctrls = this.partnerCtrls.get(threadId) ?? new Set();
+    this.partnerCtrls.set(threadId, ctrls.add(ctrl));
+    if (!before) this.partnerChanged(threadId, true);
+    let result: T | null = null;
+    try {
+      await before;
+      if (!ctrl.signal.aborted) result = await work();
+      return result;
+    } finally {
+      ctrls.delete(ctrl);
+      if (ctrls.size === 0 && this.partnerCtrls.get(threadId) === ctrls) this.partnerCtrls.delete(threadId);
+      const last = this.partnerTails.get(threadId) === mine;
+      if (last) this.partnerTails.delete(threadId);
+      free();
+      if (last) this.partnerChanged(threadId, false);
+      const turn = spokenTo ? ((result as { turn?: TurnRecord } | null)?.turn ?? null) : null;
+      if (last || turn) {
+        for (const fn of this.partnerFinishedListeners) {
+          try {
+            fn(threadId, turn, ctrl.signal.aborted);
+          } catch (err) {
+            console.warn(`[orchestrator] partner listener error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+    }
+  }
+
+  private partnerChanged(threadId: string, running: boolean) {
+    this.emit(threadId, { type: "partner_state", threadId, running });
+    this.emitGlobal({ type: "threads_changed", threadId });
+  }
+
+  /** The main agent's turn at work and how much of its answer stands. The latest: one that a message replaced may still be ending. */
+  private mainAtWork(threadId: string): { by: string; at: number } | undefined {
+    const last = [...this.liveTurnStates].findLast(([, e]) => e.threadId === threadId && e.role === "primary");
+    return last && { by: last[0], at: last[1].response.length };
+  }
+
+  /** A turn of the verifier with the talk it has not seen. The transcript keeps the bare words. */
+  private partnerTurn(thread: ThreadRecord, words: string, from: PartnerWord, ctrl: AbortController, more: { cwd: string; images?: string[]; attachments?: string[]; asked?: { by: string; at: number } }) {
+    const current = this.db.getThread(thread.id) ?? thread;
+    const now = this.mainAtWork(thread.id);
+    const live = now && { turnId: now.by, text: this.liveTurnStates.get(now.by)!.response };
+    const first = !current.verifier_sid;
+    return this.executeAgentTurn({
+      thread: current,
+      cwd: more.cwd,
+      role: "verifier",
+      prompt: words,
+      sent: partnerPrompt(withAttachments(words, more.attachments ?? []), from, talkForPartner(this.db.listTurns(thread.id), !first, live), first),
+      images: more.images,
+      asked: more.asked,
+      round: 0,
+      signal: ctrl.signal,
+    });
+  }
+
+  /** Where the second column begins or ends. Opened in the middle of a turn, it notes which: the columns begin with that turn. */
+  neonMark(threadId: string, open: boolean, verifier_provider: Provider = "agy") {
+    const [prompt, response] = open
+      ? [OPEN_MARK, `여기부터 ${verifier_provider === "agy" ? "Neon과" : verifier_provider === "codex" ? "Codex와" : "Claude와"} 함께`]
+      : [CLOSE_MARK, `${verifier_provider === "agy" ? "Neon을" : verifier_provider === "codex" ? "Codex를" : "Claude를"} 닫음`];
+    this.emitTurnCreated(threadId, this.db.createTurn({ thread_id: threadId, role: "system", provider: null, model: null, prompt, response, status: "done", round: 0, asked_by: open ? this.mainAtWork(threadId)?.by : undefined }));
+  }
+
+  /** Puts Neon beside a single Claude session. The session becomes a pair without automatic reviews. */
+  openNeon(threadId: string): ThreadRecord {
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
+    if (underBot(this.db, threadId)) throw new Error("봇의 대화와 그 하위 세션에는 Neon을 열 수 없습니다.");
+    if (thread.mode === "pair") {
+      const why = whyNoNeon(thread);
+      if (why) throw new Error(why);
+      return thread;
+    }
+    if (thread.primary_provider !== "claude") throw new Error("Claude 세션에서만 Neon을 옆에 열 수 있습니다.");
+    if (!detectInstalledProvidersSync().includes("agy")) throw new Error(NO_AGY);
+    const other = thread.verifier_provider !== "agy";
+    // A pair the user had closed gets back the reviews it had. A single session does not start to have them.
+    const wasPair = this.db.listTurns(threadId).some((t) => t.role === "system" && t.prompt === CLOSE_MARK);
+    const updated = this.db.updateThread(threadId, {
+      mode: "pair",
+      ...(wasPair ? {} : { auto_verify: 0 }),
+      ...(other ? { verifier_provider: "agy" as const, verifier_model: defaultModelForProvider("agy"), verifier_sid: null } : {}),
+    })!;
+    this.emitThreadUpdated(updated);
+    this.neonMark(threadId, true);
+    this.emitGlobal({ type: "threads_changed", threadId });
+    return updated;
+  }
+
+  /** Back to one column. Neon keeps its conversation for the next time. */
+  closeNeon(threadId: string): ThreadRecord {
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
+    if (thread.mode !== "pair") return thread;
+    this.abortPartner(threadId);
+    const updated = this.db.updateThread(threadId, { mode: "single" })!;
+    this.emitThreadUpdated(updated);
+    this.neonMark(threadId, false, thread.verifier_provider);
+    this.emitGlobal({ type: "threads_changed", threadId });
+    return updated;
+  }
+
+  /** The main agent asks Neon in the middle of its turn. Returns at once; neonAnswer() has the answer. Throws why not. */
+  askNeon(threadId: string, question: string): string {
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
+    if (underBot(this.db, threadId)) throw new Error("봇의 대화와 그 하위 세션에서는 Neon에게 물을 수 없습니다.");
+    const why = whyNoNeon(thread);
+    if (why) throw new Error(why);
+    // Not a run that was just stopped: its CLI may get one more request out before it ends.
+    const asked = this.activeControllers.get(threadId)?.signal.aborted === false ? this.mainAtWork(threadId) : undefined;
+    if (!asked) throw new Error("일하는 중인 턴에서만 Neon에게 물을 수 있습니다.");
+    if (this.pausing) throw new Error("앱을 바꾸는 중이라 지금은 Neon에게 물을 수 없습니다. 가진 것으로 이어 가세요.");
+    const waiting = [...this.asks.values()].filter((a) => a.threadId === threadId && a.status === "waiting").length;
+    if (asksSoFar(this.db.listTurns(threadId)) + waiting >= MAX_ASKS) {
+      throw new Error(`한 번 맡은 일에는 Neon에게 ${MAX_ASKS}번까지만 물을 수 있습니다. 받은 답으로 마무리하고, 더 필요하면 사용자에게 말하세요.`);
+    }
+
+    const ctrl = new AbortController();
+    const ask: NeonAsk = { threadId, status: "waiting", text: "", readAt: Date.now() };
+    const id = crypto.randomUUID();
+    this.asks.set(id, ask);
+    if (this.asks.size > 200) this.asks.delete(this.asks.keys().next().value!);
+    // Whoever asked is gone (its CLI ended without a stop): the answer would be written for nobody.
+    const watch = setInterval(() => Date.now() - ask.readAt > ASK_ABANDONED_MS && ctrl.abort(), 5_000);
+    watch.unref?.();
+    void this.beside(threadId, ctrl, async () => {
+      const cwd = await this.prepareRunCwd(threadId);
+      if (ctrl.signal.aborted) return null;
+      const run = this.partnerTurn(thread, question, { from: "main", provider: thread.primary_provider }, ctrl, { cwd, asked });
+      ask.status = "running";
+      return run;
+    })
+      .then((res) => {
+        if (!res || res.result.aborted) return Object.assign(ask, { status: "stopped", text: "Neon의 답을 받기 전에 멈췄습니다." });
+        if (res.result.isError) return Object.assign(ask, { status: "failed", text: `Neon이 답하지 못했습니다: ${(res.result.errorMessage || res.turn.response || "알 수 없는 오류").slice(0, 500)}` });
+        const answer = res.turn.response.trim();
+        Object.assign(ask, { status: "done", text: answer.length > ANSWER_MAX_CHARS ? `${answer.slice(0, ANSWER_MAX_CHARS)}...(생략)` : answer });
+      })
+      .catch((err) => Object.assign(ask, { status: "failed", text: `Neon에게 묻지 못했습니다: ${err instanceof Error ? err.message : String(err)}` }))
+      .finally(() => {
+        clearInterval(watch);
+        this.runLastTurn.delete(ctrl.signal);
+      });
+    return id;
+  }
+
+  /** The answer to a question of this session, or that it is still coming. Null: no such question. */
+  neonAnswer(threadId: string, askId: string): Pick<NeonAsk, "status" | "text"> | null {
+    const ask = this.asks.get(askId);
+    if (!ask || ask.threadId !== threadId) return null;
+    ask.readAt = Date.now();
+    return { status: ask.status, text: ask.text };
   }
 
   queueFork(threadId: string, role: "primary" | "verifier", sourceSid: string) {
@@ -1371,6 +1605,7 @@ export class Orchestrator {
       let liveThinking = "";
       const liveEntry = {
         threadId: thread.id,
+        role: "primary" as const,
         startedAt: Date.now(),
         response: "",
         thinking_text: "",
@@ -1441,9 +1676,7 @@ export class Orchestrator {
           this.db.resume.note(turn.id, liveTools);
           if (tool.status !== "running") this.pauseSoon(thread.id);
           this.emit(thread.id, { type: "tool", threadId: thread.id, turnId: turn.id, tool: compactTool });
-          if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
-            this.emitGlobal({ type: "threads_changed", threadId: thread.id });
-          }
+          if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) this.listChanged(thread.id);
         },
         onCompactState: (compacting, meta) => {
           this.setInTurnCompacting(thread.id, compacting, meta);
@@ -1550,6 +1783,7 @@ export class Orchestrator {
       (t) =>
         t.id !== excludeTurnId &&
         t.status === "done" &&
+        !t.to_role &&
         (t.role === "user" || t.role === "primary") &&
         !(t.role === "primary" && isAgyInvalidArgumentError(t.response))
     );
@@ -1563,23 +1797,13 @@ export class Orchestrator {
 
     let effectivePrompt = prompt;
     if (historyTurns.length > 0) {
-      const recent = historyTurns.slice(-14);
-      const lines: string[] = [];
-      let budget = 14_000;
-      for (const t of recent) {
-        const speaker = t.role === "user" ? "사용자" : `어시스턴트(${t.provider ?? "agent"})`;
-        const body = (t.role === "user" ? t.prompt : t.response).trim();
-        if (!body) continue;
-        const clipped = body.length > 1800 ? `${body.slice(0, 1800)}...(생략)` : body;
-        const entry = `[${speaker}]\n${clipped}`;
-        if (budget - entry.length < 0 && lines.length > 0) break;
-        lines.push(entry);
-        budget -= entry.length;
-      }
-      if (lines.length > 0) {
+      const lines = latestThatFit(
+        historyTurns.map((t) => ({ who: t.role === "user" ? "사용자" : `어시스턴트(${t.provider ?? "agent"})`, text: t.role === "user" ? t.prompt : t.response }))
+      );
+      if (lines) {
         effectivePrompt = [
           "[이전 세션 대화 기록: Bridge로 동기화된 최근 대화입니다. 이 맥락을 이어서 답해 주세요.]",
-          lines.join("\n\n"),
+          lines,
           "[현재 사용자 요청]",
           prompt,
         ].join("\n\n");
@@ -1617,6 +1841,10 @@ export class Orchestrator {
     placeholder?: string;
     /** A message the agent did not read goes back to its queue. */
     requeues?: boolean;
+    /** What the agent reads when that is more than `prompt`, which the transcript keeps. */
+    sent?: string;
+    /** The main agent's question: its turn, and how much of its answer stood before it. */
+    asked?: { by: string; at: number };
   }): Promise<{ turn: TurnRecord; result: AdapterRunResult; thread: ThreadRecord }> {
     const { role, cwd, prompt, images, round, steer, signal } = params;
     let thread = this.db.getThread(params.thread.id) ?? params.thread;
@@ -1656,7 +1884,7 @@ export class Orchestrator {
     // If this thread already has imported/prior turns in Bridge DB but no live provider session yet,
     // carry recent conversation context into the first prompt so continuation feels seamless.
     // Never carry turns from before an explicit /clear boundary.
-    let finalPrompt = prompt;
+    let finalPrompt = params.sent ?? prompt;
     if (role === "primary" && !sessionIdToUse) {
       finalPrompt = this.buildCarryoverPrompt(
         thread.id,
@@ -1672,7 +1900,17 @@ export class Orchestrator {
       if (projectInstructions) {
         ctxParts.push(`프로젝트 지침:\n${projectInstructions}`);
       }
-      finalPrompt = `[프로젝트 환경]\n${ctxParts.join("\n\n")}\n\n${prompt}`;
+      finalPrompt = `[프로젝트 환경]\n${ctxParts.join("\n\n")}\n\n${finalPrompt}`;
+    }
+    let told: string[] = [];
+    // Text in front of a slash command would stop the CLI from running it: wait for the next message.
+    if (role === "primary" && !prompt.trimStart().startsWith("/")) {
+      const turns = this.db.listTurns(thread.id);
+      const talk = untoldTalk(turns, this.isPartnerBusy(thread.id));
+      const opened = !steer && whyNoNeon(thread) === null && !underBot(this.db, thread.id) && justOpened(turns);
+      const note = noteForMain(thread, talk.text, opened);
+      if (note) finalPrompt = `${note}\n\n${finalPrompt}`;
+      told = talk.ids;
     }
     if (role === "primary") {
       const note = this.fallbackNotes.get(thread.id);
@@ -1693,7 +1931,10 @@ export class Orchestrator {
       prompt,
       status: "running",
       round,
+      asked_by: params.asked?.by,
+      asked_at: params.asked?.at,
     });
+    if (told.length > 0) this.db.markTold(told);
     if (role === "primary") {
       this.db.resume.begin({ turnId: turn.id, threadId: thread.id, role, origin: params.origin ?? "user", prompt: params.request ?? prompt });
       if (params.placeholder) this.db.resume.end(params.placeholder);
@@ -1707,6 +1948,7 @@ export class Orchestrator {
     let liveThinking = "";
     const liveEntry = {
       threadId: thread.id,
+      role,
       startedAt: Date.now(),
       response: "",
       thinking_text: "",
@@ -1800,9 +2042,7 @@ export class Orchestrator {
           turn.id,
           liveTools.map((t) => ({ ...t, signature: toolSignatures.get(t.id) }))
         );
-        if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) {
-          this.emitGlobal({ type: "threads_changed", threadId: thread.id });
-        }
+        if (SUBAGENT_TOOL_NAMES.has(compactTool.name)) this.listChanged(thread.id);
       },
       onCompactState: (compacting: boolean, meta?: { trigger?: string; preTokens?: number }) => {
         this.setInTurnCompacting(thread.id, compacting, meta);
@@ -2007,6 +2247,7 @@ export class Orchestrator {
     if (role === "primary" && finalStatus === "done") this.db.resume.finished(thread.id);
     // The session may not have read it (the CLI died, the run was stopped): send it again next time.
     if (botBlock && (finalStatus !== "done" || usedFallback)) this.staleBotContext.add(thread.id);
+    if (told.length > 0 && (finalStatus !== "done" || usedFallback)) this.db.markTold(told, false);
     const rawTools = result.toolEvents.length ? result.toolEvents : liveTools;
     const persistedTools = rawTools.map((t) =>
       SUBAGENT_TOOL_NAMES.has(t.name)
@@ -2124,6 +2365,98 @@ export class Orchestrator {
       .join("\n");
   }
 
+  /** 첫 사용자 메시지면 임시 제목을 넣고 백그라운드에서 AI로 간결한 세션 제목 자동 생성 */
+  private nameFromFirstMessage(thread: ThreadRecord, prompt: string) {
+    if (!thread.title.startsWith("새 ") || thread.bot_id) return;
+    const fallbackTitle = buildFallbackTitle(prompt);
+    if (fallbackTitle) {
+      const renamed = this.db.updateThread(thread.id, { title: fallbackTitle });
+      if (renamed) {
+        this.emit(thread.id, { type: "thread_updated", thread: renamed });
+        this.emitGlobal({ type: "threads_changed", threadId: thread.id });
+      }
+      void generateSmartSessionTitle(prompt)
+        .then((smartTitle) => {
+          if (!smartTitle || smartTitle === fallbackTitle) return;
+          const current = this.db.getThread(thread.id);
+          // 사용자가 그사이 수동으로 이름을 바꿨다면 덮어쓰지 않음
+          if (!current || current.title !== fallbackTitle) return;
+          const updated = this.db.updateThread(thread.id, { title: smartTitle });
+          if (updated) {
+            this.emit(thread.id, { type: "thread_updated", thread: updated });
+            this.emitGlobal({ type: "threads_changed", threadId: thread.id });
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  private keepAttachments(turn: TurnRecord, attachments: string[]) {
+    if (attachments.length === 0) return;
+    const serialized = JSON.stringify(
+      attachments.map((p) => {
+        const base = path.basename(p);
+        const isUpload = p.includes(`${path.sep}uploads${path.sep}`);
+        return {
+          kind: "attachment",
+          path: p,
+          name: (isUpload && this.db.uploadName(base)) || base,
+          url: isUpload ? `/api/uploads/${encodeURIComponent(base)}` : `/api/files/raw?path=${encodeURIComponent(p)}`,
+        };
+      })
+    );
+    this.db.updateTurn(turn.id, { tool_events_json: serialized });
+    turn.tool_events_json = serialized;
+  }
+
+  /** The user speaks to the second agent of a pair. The main agent goes on with what it does, and hears of it with its next message. */
+  private async tellPartner(threadId: string, prompt: string, opts?: { attachments?: string[]; interrupt?: boolean; onAccepted?: (userTurn: TurnRecord) => void }): Promise<void> {
+    const busy = this.partnerTails.get(threadId);
+    if (busy && opts?.interrupt) {
+      this.abortPartner(threadId);
+      await Promise.race([busy, new Promise((r) => setTimeout(r, 5000))]);
+    }
+    if (this.isPartnerBusy(threadId)) throw new Error("검증 에이전트가 답하는 중입니다. 끝난 뒤 다시 시도해 주세요.");
+    if (this.extraBusyCheck?.(threadId)) throw new Error("세션을 압축하는 중입니다. 끝난 뒤 다시 시도해 주세요.");
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error("스레드를 찾을 수 없습니다.");
+    if (thread.mode !== "pair") throw new Error(NOT_A_PAIR);
+    this.nameFromFirstMessage(thread, prompt);
+    const attachments = opts?.attachments?.filter(Boolean) ?? [];
+    const beside = this.mainAtWork(threadId);
+    const userTurn = this.db.createTurn({
+      thread_id: threadId,
+      role: "user",
+      provider: null,
+      model: null,
+      prompt,
+      response: prompt,
+      status: "done",
+      round: 0,
+      to_role: "verifier",
+      asked_by: beside?.by,
+      asked_at: beside?.at,
+    });
+    this.keepAttachments(userTurn, attachments);
+    opts?.onAccepted?.(userTurn);
+    this.emitTurnCreated(threadId, userTurn);
+    const ctrl = new AbortController();
+    this.toldRuns.add(ctrl);
+    try {
+      await this.beside(
+        threadId,
+        ctrl,
+        async () => {
+          const cwd = await this.prepareRunCwd(threadId);
+          return ctrl.signal.aborted ? null : this.partnerTurn(thread, prompt, { from: "user" }, ctrl, { cwd, images: attachments, attachments });
+        },
+        true
+      );
+    } finally {
+      this.runLastTurn.delete(ctrl.signal);
+    }
+  }
+
   async sendUserMessage(
     threadId: string,
     prompt: string,
@@ -2147,12 +2480,12 @@ export class Orchestrator {
       resumed?: Interruption;
     }
   ): Promise<void> {
-    const targetRole = opts?.target ?? "primary";
+    if (opts?.target === "verifier") return this.tellPartner(threadId, prompt, opts);
     const isReport = opts?.origin === "child_report";
     if (opts?.interrupt && this.activeControllers.has(threadId)) {
-      await this.abortAndWait(threadId);
+      await this.abortAndWait(threadId, 5000, true);
     }
-    const isSteering = Boolean(!opts?.interrupt && opts?.steer && this.canSteer(threadId, targetRole));
+    const isSteering = Boolean(!opts?.interrupt && opts?.steer && this.canSteer(threadId));
     if (this.activeControllers.has(threadId) && !isSteering) {
       throw new Error("이미 실행 중인 작업이 있습니다. 중단 후 다시 시도해 주세요.");
     }
@@ -2165,49 +2498,16 @@ export class Orchestrator {
     const project = this.db.getProject(thread.project_id);
     if (!project) throw new Error("프로젝트를 찾을 수 없습니다.");
 
-    // 첫 사용자 메시지면 임시 제목을 넣고 백그라운드에서 AI로 간결한 세션 제목 자동 생성
-    if (thread.title.startsWith("새 ") && !thread.bot_id && !isReport && !opts?.resumed) {
-      const fallbackTitle = buildFallbackTitle(prompt);
-      if (fallbackTitle) {
-        const renamed = this.db.updateThread(threadId, { title: fallbackTitle });
-        if (renamed) {
-          this.emit(threadId, { type: "thread_updated", thread: renamed });
-          this.emitGlobal({ type: "threads_changed", threadId });
-        }
-        void generateSmartSessionTitle(prompt)
-          .then((smartTitle) => {
-            if (!smartTitle || smartTitle === fallbackTitle) return;
-            const current = this.db.getThread(threadId);
-            // 사용자가 그사이 수동으로 이름을 바꿨다면 덮어쓰지 않음
-            if (!current || current.title !== fallbackTitle) return;
-            const updated = this.db.updateThread(threadId, { title: smartTitle });
-            if (updated) {
-              this.emit(threadId, { type: "thread_updated", thread: updated });
-              this.emitGlobal({ type: "threads_changed", threadId });
-            }
-          })
-          .catch(() => {});
-      }
-    }
+    if (!isReport && !opts?.resumed) this.nameFromFirstMessage(thread, prompt);
 
     const attachments = opts?.attachments?.filter(Boolean) ?? [];
-    const attachmentEvents = attachments.map((p) => {
-      const base = path.basename(p);
-      const isUpload = p.includes(`${path.sep}uploads${path.sep}`);
-      return {
-        kind: "attachment",
-        path: p,
-        name: (isUpload && this.db.uploadName(base)) || base,
-        url: isUpload ? `/api/uploads/${encodeURIComponent(base)}` : `/api/files/raw?path=${encodeURIComponent(p)}`,
-      };
-    });
 
     // The user wants something else of this session. Everybody else's messages wait while work lies here.
     const left = opts?.resumed || isSteering ? null : this.db.resume.get(threadId);
     if (left) this.db.resume.drop(threadId);
     const leftNote = left ? cutNote(left) : "";
     // Text in front of a slash command would stop the CLI from running it.
-    const missed = targetRole === "primary" ? this.db.crons.message(threadId, thread.primary_provider === "claude" && !prompt.trimStart().startsWith("/")) : "";
+    const missed = this.db.crons.message(threadId, thread.primary_provider === "claude" && !prompt.trimStart().startsWith("/"));
     const missedNote = missed ? `[Bridge 안내] 이 세션이 걸어 둔 예약 가운데 실행되지 않은 것이 있습니다. 아직 필요한 일인지 살펴 주세요.\n${missed}\n\n` : "";
 
     const sourceKind = opts?.resumed ? "resume" : isReport ? "child_report" : (opts?.sourceKind ?? (opts?.sourceThreadId ? "session" : null));
@@ -2223,11 +2523,7 @@ export class Orchestrator {
       source_thread_id: sourceKind ? (opts?.sourceThreadId ?? null) : null,
       source_kind: sourceKind,
     });
-    if (attachmentEvents.length > 0) {
-      const serialized = JSON.stringify(attachmentEvents);
-      this.db.updateTurn(userTurn.id, { tool_events_json: serialized });
-      userTurn.tool_events_json = serialized;
-    }
+    this.keepAttachments(userTurn, attachments);
     opts?.onAccepted?.(userTurn);
     this.emit(threadId, { type: "turn_start", threadId, turn: userTurn });
     this.emit(threadId, { type: "turn_done", threadId, turn: userTurn });
@@ -2235,7 +2531,7 @@ export class Orchestrator {
     const ctrl = new AbortController();
     const steeredCtrl = isSteering ? this.activeControllers.get(threadId) : undefined;
     const autoVerify =
-      thread.mode === "pair" && targetRole === "primary" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
+      thread.mode === "pair" && (opts?.autoVerify ?? Boolean(thread.auto_verify));
     const verifyCtx: VerifyContext = (steeredCtrl && this.verifyContexts.get(steeredCtrl)) ?? {
       autoVerify,
       beforeGit: null,
@@ -2267,19 +2563,15 @@ export class Orchestrator {
     const defaultMaxRounds = verifyRecipient === "agent" ? 2 : 1;
     const maxRounds = Math.min(Math.max(opts?.maxRounds ?? defaultMaxRounds, 1), 3);
 
-    this.emit(threadId, { type: "run_state", threadId, running: true, round: 1, stage: targetRole });
+    this.emit(threadId, { type: "run_state", threadId, running: true, round: 1, stage: "primary" });
 
     // The model is told who is speaking: another session's words are not the user's.
     const from = sourceKind === "session" && opts?.sourceThreadId ? this.db.getThread(opts.sourceThreadId) : undefined;
     const said = from ? sessionMessagePrompt(prompt, { title: from.title, isParent: from.id === thread.parent_thread_id }) : prompt;
-    const promptWithAttachments =
-      attachments.length > 0
-        ? `${said}\n\n[첨부 파일 (직접 읽어 확인해 주세요)]\n${attachments.map((p) => `- ${p}`).join("\n")}`
-        : said;
-    const wholePrompt = missedNote + leftNote + promptWithAttachments;
+    const wholePrompt = missedNote + leftNote + withAttachments(said, attachments);
     const request = opts?.resumed ? opts.resumed.unread : wholePrompt;
     // From here on the message is this run's alone. Its turn starts only after the folder is ready.
-    if (!isSteering && targetRole === "primary") {
+    if (!isSteering) {
       this.db.resume.begin({ turnId: userTurn.id, threadId, role: "primary", origin, prompt: request });
     }
 
@@ -2295,7 +2587,7 @@ export class Orchestrator {
       let lastPrimary = await this.executeAgentTurn({
         thread: currentThread,
         cwd: effectiveCwd,
-        role: targetRole,
+        role: "primary",
         prompt: wholePrompt,
         origin,
         request,
@@ -2349,14 +2641,18 @@ export class Orchestrator {
             editedTargets: [...seenEditedTargets],
           }
         );
-        const verified = await this.executeAgentTurn({
-          thread: currentThread,
-          cwd: effectiveCwd,
-          role: "verifier",
-          prompt: verifyPrompt,
-          round,
-          signal: ctrl.signal,
-        });
+        const reviewed = currentThread;
+        const verified = await this.beside(threadId, ctrl, () =>
+          this.executeAgentTurn({
+            thread: reviewed,
+            cwd: effectiveCwd,
+            role: "verifier",
+            prompt: verifyPrompt,
+            round,
+            signal: ctrl.signal,
+          })
+        );
+        if (!verified) break;
         currentThread = verified.thread;
 
         const verdict: "pass" | "revise" | "error" =
@@ -2496,14 +2792,17 @@ export class Orchestrator {
           .join("\n");
       }
 
-      const res = await this.executeAgentTurn({
-        thread,
-        cwd: effectiveCwd,
-        role: target,
-        prompt,
-        round: (fromTurn.round || 0) + 1,
-        signal: ctrl.signal,
-      });
+      const work = () =>
+        this.executeAgentTurn({
+          thread,
+          cwd: effectiveCwd,
+          role: target,
+          prompt,
+          round: (fromTurn.round || 0) + 1,
+          signal: ctrl.signal,
+        });
+      const res = await (target === "verifier" ? this.beside(threadId, ctrl, work) : work());
+      if (!res) return;
 
       const verdict: "pass" | "revise" | "error" =
         res.result.isError || res.result.aborted
@@ -2556,14 +2855,16 @@ export class Orchestrator {
     try {
       await this.db.resume.leftoverGone(threadId);
       const cwd = await this.prepareRunCwd(threadId);
-      await this.executeAgentTurn({
-        thread: this.db.getThread(threadId) ?? thread,
-        cwd,
-        role: turn.role,
-        prompt: turn.prompt,
-        round: turn.round,
-        signal: ctrl.signal,
-      });
+      const again = this.db.getThread(threadId) ?? thread;
+      const work = () => {
+        // A question or the user's words to the second agent: it reads them with the talk around them, as the first time.
+        if (turn.role === "verifier" && turn.round === 0) {
+          const asked = turn.asked_by ? { by: turn.asked_by, at: turn.asked_at ?? 0 } : undefined;
+          return this.partnerTurn(again, turn.prompt, asked ? { from: "main", provider: again.primary_provider } : { from: "user" }, ctrl, { cwd, asked });
+        }
+        return this.executeAgentTurn({ thread: again, cwd, role: turn.role as "primary" | "verifier", prompt: turn.prompt, round: turn.round, signal: ctrl.signal });
+      };
+      await (turn.role === "verifier" ? this.beside(threadId, ctrl, work) : work());
     } finally {
       if (this.activeControllers.get(threadId) === ctrl) {
         this.activeControllers.delete(threadId);

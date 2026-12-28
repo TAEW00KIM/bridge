@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  diagnosticsAfterTurn,
   formatDiagnosticsForVerify,
   parseGoVetDiagnostics,
   parseRuffDiagnostics,
@@ -20,6 +21,54 @@ afterEach(() => {
     fs.rmSync(`${p}-wal`, { force: true });
     fs.rmSync(`${p}-shm`, { force: true });
   }
+});
+
+describe("after a turn", () => {
+  it("runs again only when a changed file is another than last time", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-diag-turn-"));
+    tmpPaths.push(cwd);
+    fs.mkdirSync(path.join(cwd, "new"));
+    fs.writeFileSync(path.join(cwd, "a.ts"), "1");
+    fs.writeFileSync(path.join(cwd, "new", "b.ts"), "1");
+    let runs = 0;
+    let slow = false;
+    const after = (files: string[], headSha = "h", asked = false) =>
+      diagnosticsAfterTurn(cwd, { headSha, changedFiles: files }, { asked, run: async () => ({ ranTools: ["tsc"], errorCount: ++runs, durationMs: slow ? 12_000 : 5 }) as never });
+    const files = ["M a.ts", "?? new/", "D gone.ts"];
+    assert.equal((await after(files))!.errorCount, 1);
+    assert.equal((await after(files))!.errorCount, 1, "nothing touched: the last result");
+    fs.writeFileSync(path.join(cwd, "a.ts"), "22");
+    await after(files);
+    assert.equal(runs, 2);
+    fs.writeFileSync(path.join(cwd, "new", "b.ts"), "22");
+    await after(files);
+    assert.equal(runs, 3, "in a new folder too");
+    await after(files, "next");
+    assert.equal(runs, 4, "another commit below");
+    await after(["R  a.ts -> new/b.ts"]);
+    fs.writeFileSync(path.join(cwd, "new", "b.ts"), "333");
+    await after(["R  a.ts -> new/b.ts"]);
+    assert.equal(runs, 6, "a renamed file");
+    await after(['M "\\352\\260\\200.ts"']);
+    await after(['M "\\352\\260\\200.ts"']);
+    assert.equal(runs, 8, "a name that cannot be read is checked every time");
+    // Deleted for git only: it still lies there and counts.
+    await after(["D  a.ts"]);
+    fs.writeFileSync(path.join(cwd, "a.ts"), "4444");
+    await after(["D  a.ts"]);
+    assert.equal(runs, 10);
+    await after(["D  a.ts"], "h", true);
+    assert.equal((await after(["D  a.ts"]))!.errorCount, 11, "asked for by the user, and that result stays");
+    slow = true;
+    await after(files);
+    await after(files);
+    assert.equal(runs, 13, "one that ran out of time is not kept");
+    slow = false;
+    fs.symlinkSync("/etc/hosts", path.join(cwd, "link.ts"));
+    await after(["?? link.ts"]);
+    await after(["?? link.ts"]);
+    assert.equal(runs, 15, "a link may lead to something else by now");
+  });
 });
 
 describe("lightweight static diagnostics", () => {

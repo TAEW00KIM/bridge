@@ -12,6 +12,8 @@ import { deliverPush, emitLocalNotification, notify, setLocalNotificationSink } 
 import { getSettings, initSettings, onSettingsChange, PERM_MODES, publicSettings, updateSettings } from "./settings.js";
 import { asTime, readScheduleOptions, watchProblem } from "./schedule-due.js";
 import { thumbnail } from "./thumbs.js";
+import { findFile } from "./find-file.js";
+import { openDefault, openInEditor, type OpenResult } from "../electron/open-file.cjs";
 import { ScheduleRunner } from "./schedule-runner.js";
 import { look, type WatchDeps } from "./watch.js";
 import { askClaude } from "./bot-draft.js";
@@ -47,7 +49,8 @@ import {
   previewWorktreeMerge,
   removeThreadWorktree,
 } from "./git.js";
-import { Orchestrator } from "./orchestrator.js";
+import { NO_AGY, NOT_A_PAIR, Orchestrator } from "./orchestrator.js";
+import { ASK_MAX_CHARS } from "./partner.js";
 import { followNewModels } from "./model-follow.js";
 import { detectInstalledProvidersSync, getProvidersCatalog, setCatalogListener } from "./providers.js";
 import {
@@ -76,7 +79,7 @@ import {
   type CliVersionState,
 } from "./cli-updates.js";
 import { fetchCliReleaseNotes } from "./cli-changelog.js";
-import { runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
+import { diagnosticsAfterTurn, runProjectDiagnostics, type DiagnosticsReport } from "./diagnostics.js";
 import { buildReviewQueue, type ReviewQueueSourceItem } from "./review-queue.js";
 import {
   findSurfaceAction,
@@ -1644,6 +1647,7 @@ export function createApp(
       return {
         ...t,
         running,
+        partnerRunning: orchestrator.isPartnerBusy(t.id),
         compacting: getThreadCompacting(t.id),
         runStartedAt: liveMeta.runStartedAt,
         liveTool: liveMeta.liveTool,
@@ -1722,7 +1726,8 @@ export function createApp(
     const thread = db.createThread({
       project_id: body.project_id,
       title: body.title,
-      mode: isThreadMode(body.mode) ? body.mode : undefined,
+      // Neon and Codex review without asking what they read: a bot must not learn through a review what it may not see.
+      mode: from && body.verifier_provider !== "claude" ? "single" : isThreadMode(body.mode) ? body.mode : undefined,
       primary_provider: isProvider(body.primary_provider) ? body.primary_provider : undefined,
       primary_model: typeof body.primary_model === "string" ? body.primary_model : undefined,
       primary_effort: isEffortLevel(body.primary_effort) ? body.primary_effort : undefined,
@@ -1830,6 +1835,7 @@ export function createApp(
       thread: {
         ...thread,
         running: orchestrator.isRunning(id),
+        partnerRunning: orchestrator.isPartnerBusy(id),
         compacting: getThreadCompacting(id),
         waitingApproval: orchestrator.hasPendingPermission(id),
         subagents: orchestrator.isRunning(id) ? orchestrator.getLiveSubagents(id) : [],
@@ -1859,7 +1865,8 @@ export function createApp(
     if (!project) return c.json({ error: "프로젝트를 찾을 수 없습니다." }, 404);
     const cwd = thread.worktree_path || project.cwd;
     const git = await getGitSnapshot(cwd).catch(() => null);
-    const report = await runProjectDiagnostics(cwd, git?.changedFiles ?? []);
+    const report = await (git?.isGit ? diagnosticsAfterTurn(cwd, git, { asked: true }) : runProjectDiagnostics(cwd));
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     if (report) {
       diagnosticsByThread.set(id, report);
     } else {
@@ -2232,9 +2239,15 @@ export function createApp(
     });
     if (!updated) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
     if (updated.primary_provider !== existing.primary_provider) forgetCut(id);
+    // Another agent in the seat is not the one that is answering.
+    if (updated.mode !== "pair" || updated.verifier_provider !== existing.verifier_provider) orchestrator.abortPartner(id);
     orchestrator.emitThreadUpdated(updated);
+    if (updated.mode !== existing.mode) {
+      orchestrator.neonMark(id, updated.mode === "pair", updated.mode === "pair" ? updated.verifier_provider : existing.verifier_provider);
+      if (updated.mode === "pair") messageQueue.drain(id, "verifier");
+    }
     const shown = updated && hiddenBots(db, agentOf(c))(updated.bot_id) ? hiddenThread(updated) : updated;
-    return c.json({ thread: { ...shown, running: orchestrator.isRunning(id) } });
+    return c.json({ thread: { ...shown, running: orchestrator.isRunning(id), partnerRunning: orchestrator.isPartnerBusy(id) } });
   });
 
   app.post("/api/threads/:id/auto-title", async (c) => {
@@ -2332,6 +2345,7 @@ export function createApp(
   const forgetThread = (id: string) => {
     orchestrator.cleanupThread(id);
     lastRewindByThread.delete(id);
+    diagnosticsByThread.delete(id);
   };
 
   app.delete("/api/threads/:id", async (c) => {
@@ -2369,6 +2383,8 @@ export function createApp(
     if (!orchestrator.isRunning(threadId) && orchestrator.giveUpCut(threadId)) messageQueue.drain(threadId);
   };
   const REPLACING = "앱을 바꾸는 중입니다. 새 앱이 켜진 뒤 다시 시도해 주세요.";
+  /** One of the two sides of a pair. */
+  const eitherRuns = (id: string) => orchestrator.isRunning(id) || orchestrator.isPartnerBusy(id);
 
   /** Sends now. If the message is refused before it becomes a turn, it goes to the front of the queue, never lost. */
   const sendOrRequeue = (msg: QueuedMessage, opts: { steer: boolean; interrupt: boolean; maxRounds?: number }) => {
@@ -2435,7 +2451,8 @@ export function createApp(
     }
   ) => {
     const { prompt, source, target = "primary", attachments, autoVerify = null, sourceThreadId = null } = input;
-    const wasRunning = orchestrator.isRunning(id);
+    // The two sides of a pair do not wait for each other.
+    const wasRunning = target === "verifier" ? orchestrator.isPartnerBusy(id) : orchestrator.isRunning(id);
     const willInterrupt = Boolean(wasRunning && input.interrupt);
     // Another session's message waits while the user is being asked something; the user's own does not.
     const canJoin = () => !deletingThreads.has(id) && orchestrator.canSteer(id, target) && !(sourceThreadId && orchestrator.hasPendingPermission(id));
@@ -2508,7 +2525,9 @@ export function createApp(
     };
     const prompt = body.prompt?.trim();
     if (!prompt) return c.json({ error: "메시지가 비어 있습니다." }, 400);
-    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const to = db.getThread(id);
+    if (!to) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (body.target === "verifier" && to.mode !== "pair") return c.json({ error: NOT_A_PAIR }, 409);
     const dedupeKey =
       typeof body.clientMessageId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(body.clientMessageId)
         ? `${id}:${body.clientMessageId}`
@@ -2518,7 +2537,7 @@ export function createApp(
       console.log(`[messages] duplicate send ignored for thread ${id} (${body.clientMessageId})`);
       return c.json({ ...earlier.body, duplicate: true }, earlier.status);
     }
-    const targetRole = body.target ?? "primary";
+    const targetRole = body.target === "verifier" ? "verifier" : "primary";
     const attachments = Array.isArray(body.attachments)
       ? // Paths go into the prompt one per line: a line break in one would start text that looks like the user's.
         body.attachments.filter((x): x is string => typeof x === "string" && !/[\r\n\u2028\u2029]/.test(x))
@@ -2565,7 +2584,11 @@ export function createApp(
     const body = (await c.req.json().catch(() => ({}))) as { mode?: "steer" | "interrupt" };
     const msg = messageQueue.take(id, c.req.param("qid"));
     if (!msg) return c.json({ error: "대기 메시지를 찾을 수 없습니다." }, 404);
-    const running = orchestrator.isRunning(id);
+    if (msg.target === "verifier" && db.getThread(id)?.mode !== "pair") {
+      messageQueue.restoreFront(msg);
+      return c.json({ error: NOT_A_PAIR }, 409);
+    }
+    const running = msg.target === "verifier" ? orchestrator.isPartnerBusy(id) : orchestrator.isRunning(id);
     if (!running && compactingThreads.has(id)) {
       messageQueue.restoreFront(msg);
       return c.json({ error: "압축이 끝나면 대기 메시지가 순서대로 전송됩니다." }, 409);
@@ -2587,10 +2610,10 @@ export function createApp(
     const turnId = typeof body.turnId === "string" ? body.turnId.trim() : "";
     if (!turnId) return c.json({ error: "turnId가 필요합니다." }, 400);
     if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
-    if (orchestrator.isRunning(id)) {
+    if (eitherRuns(id)) {
       await orchestrator.abortAndWait(id);
     }
-    if (orchestrator.isRunning(id)) return c.json({ error: "실행 중인 작업이 아직 멈추지 않았습니다. 잠시 후 다시 시도해 주세요." }, 409);
+    if (eitherRuns(id)) return c.json({ error: "실행 중인 작업이 아직 멈추지 않았습니다. 잠시 후 다시 시도해 주세요." }, 409);
     const rewound = db.rewindThreadToTurn(id, turnId);
     if (!rewound) {
       return c.json({ error: "되돌릴 수 있는 사용자 메시지를 찾지 못했습니다." }, 404);
@@ -2691,6 +2714,52 @@ export function createApp(
     return c.json({ accepted: true }, 202);
   });
 
+  // Neon beside a Claude session (partner.ts). The window opens and closes it; Claude opens it when the user says so.
+  app.post("/api/threads/:id/neon", async (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const { open } = (await c.req.json().catch(() => ({}))) as { open?: unknown };
+    if (typeof open !== "boolean") return c.json({ error: "open이 필요합니다." }, 400);
+    try {
+      const thread = open ? orchestrator.openNeon(id) : orchestrator.closeNeon(id);
+      if (open) messageQueue.drain(id, "verifier");
+      return c.json({ thread: { ...thread, running: orchestrator.isRunning(id), partnerRunning: orchestrator.isPartnerBusy(id) } });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      return c.json({ error, code: error === NO_AGY ? "no_agy" : undefined }, 409);
+    }
+  });
+
+  // Claude's question from inside its turn. The answer can take minutes: it is fetched in pieces of time (neon-answer).
+  app.post("/api/threads/:id/neon-ask", async (c) => {
+    const id = c.req.param("id");
+    if (!db.getThread(id)) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    const { question } = (await c.req.json().catch(() => ({}))) as { question?: unknown };
+    const text = typeof question === "string" ? question.trim() : "";
+    if (!text) return c.json({ error: "question이 필요합니다." }, 400);
+    if (text.length > ASK_MAX_CHARS) return c.json({ error: `물음은 ${ASK_MAX_CHARS}자까지 보낼 수 있습니다. 파일은 경로로 알려 주세요.` }, 400);
+    if (compactingThreads.has(id) || deletingThreads.has(id)) return c.json({ error: "지금은 이 세션이 바빠 물을 수 없습니다." }, 409);
+    try {
+      return c.json({ askId: orchestrator.askNeon(id, text) }, 202);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+    }
+  });
+
+  /** Shorter than the MCP server waits for one request (mcp-bridge.ts). */
+  const ANSWER_WAIT_MS = 20_000;
+  app.post("/api/threads/:id/neon-answer", async (c) => {
+    const id = c.req.param("id");
+    const { askId } = (await c.req.json().catch(() => ({}))) as { askId?: unknown };
+    const until = Date.now() + ANSWER_WAIT_MS;
+    for (;;) {
+      const answer = typeof askId === "string" ? orchestrator.neonAnswer(id, askId) : null;
+      if (!answer) return c.json({ error: "물음을 찾을 수 없습니다. 그사이 Bridge가 다시 시작되었을 수 있습니다." }, 404);
+      if ((answer.status !== "waiting" && answer.status !== "running") || Date.now() >= until || c.req.raw.signal.aborted) return c.json(answer);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  });
+
   /** One at a time for a session: each reads the whole conversation. One whose asker has left no longer counts. */
   const asking = new Map<string, AbortSignal>();
   app.post("/api/threads/:id/aside", async (c) => {
@@ -2737,9 +2806,10 @@ export function createApp(
 
   app.post("/api/threads/:id/abort", (c) => {
     const id = c.req.param("id");
-    const stopped = orchestrator.abort(id);
     // A user stop keeps queued messages but skips the auto-send for this run's end.
-    if (stopped) messageQueue.noteUserAbort(id);
+    if (orchestrator.isRunning(id)) messageQueue.noteUserAbort(id);
+    if (orchestrator.isPartnerBusy(id)) messageQueue.noteUserAbort(id, "verifier");
+    const stopped = orchestrator.abort(id);
     return c.json({ stopped });
   });
 
@@ -2760,7 +2830,7 @@ export function createApp(
     const id = c.req.param("id");
     const body = (await c.req.json()) as { role?: "primary" | "verifier" | "both" };
     const role = body.role ?? "both";
-    if (orchestrator.isRunning(id)) {
+    if (eitherRuns(id)) {
       await orchestrator.abortAndWait(id);
     }
     const patch: { primary_sid?: null; verifier_sid?: null } = {};
@@ -2803,7 +2873,7 @@ export function createApp(
   ): Promise<{ ok: true; provider: Provider; message: string } | { ok: false; status: number; error: string }> {
     const thread = db.getThread(id);
     if (!thread) return { ok: false, status: 404, error: "스레드를 찾을 수 없습니다." };
-    if (orchestrator.isRunning(id) || compactingThreads.has(id)) {
+    if (orchestrator.isRunning(id) || compactingThreads.has(id) || (opts?.role === "verifier" && orchestrator.isPartnerBusy(id))) {
       return { ok: false, status: 409, error: "실행 중인 작업이 끝난 뒤 압축할 수 있습니다." };
     }
     const project = db.getProject(thread.project_id);
@@ -3019,7 +3089,11 @@ export function createApp(
       minSeq: () => db.minQueuedSeq(),
     },
     // What was cut off comes first: a queued message would take its place.
-    isBusy: (tid) => orchestrator.isRunning(tid) || compactingThreads.has(tid) || orchestrator.pausing || db.resume.isOpen(tid),
+    isBusy: (tid, target) =>
+      compactingThreads.has(tid) ||
+      orchestrator.pausing ||
+      // Closed meanwhile: the words wait until the second agent is back.
+      (target === "verifier" ? orchestrator.isPartnerBusy(tid) || db.getThread(tid)?.mode !== "pair" : orchestrator.isRunning(tid) || db.resume.isOpen(tid)),
     canReceive: (tid) => {
       const t = db.getThread(tid);
       return Boolean(t && !t.archived && !deletingThreads.has(tid));
@@ -3037,7 +3111,7 @@ export function createApp(
         .catch((err) => {
           console.error("[message-queue] queued run error:", err);
         });
-      return orchestrator.isRunning(tid);
+      return msg.target === "verifier" ? orchestrator.isPartnerBusy(tid) : orchestrator.isRunning(tid);
     },
     onChange: (tid) => orchestrator.emitGlobal({ type: "threads_changed", threadId: tid }),
     // The sender's "queued as #N" line becomes "delivered".
@@ -3120,6 +3194,12 @@ export function createApp(
   // Registered after the threshold-compaction listener: a post-turn compaction marks the thread busy first, and the
   // queue then drains when that compaction ends (performThreadCompact's finally).
   orchestrator.addRunFinishedListener((threadId, _turn, aborted) => messageQueue.onRunFinished(threadId, aborted));
+  orchestrator.partnerFinishedListeners.add((threadId, turn, aborted) => {
+    if (!orchestrator.isPartnerBusy(threadId)) messageQueue.onRunFinished(threadId, aborted, "verifier");
+    const thread = db.getThread(threadId);
+    if (aborted || turn?.status !== "done" || !thread || !orchestrator.noticeFilter(threadId, "done", turn)) return;
+    emitLocalNotification({ event: "done", threadId, dedupeKey: `run-done:${threadId}`, title: `Bridge 답변 도착 (${thread.title})`, body: `${thread.title}: 옆에서 물은 것에 답했습니다.`, level: "ok" });
+  });
   // Post-turn lightweight static diagnostics (tsc / go vet / ruff) when working tree files changed.
   orchestrator.addRunFinishedListener((threadId, lastTurn, aborted) => {
     if (process.env.NODE_TEST_CONTEXT) return;
@@ -3132,8 +3212,8 @@ export function createApp(
     void (async () => {
       const git = await getGitSnapshot(cwd).catch(() => null);
       if (!git?.isGit || git.changedFiles.length === 0) return;
-      const report = await runProjectDiagnostics(cwd, git.changedFiles).catch(() => null);
-      if (!report) return;
+      const report = await diagnosticsAfterTurn(cwd, git).catch(() => null);
+      if (!report || !db.getThread(threadId)) return;
       diagnosticsByThread.set(threadId, report);
       orchestrator.emitDiagnostics(threadId, report);
     })();
@@ -3536,7 +3616,7 @@ export function createApp(
     return false;
   }
 
-  function resolveHomeConfinedFile(rawPath: string): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string } {
+  function resolveHomeConfinedFile(rawPath: string): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string; code?: string } {
     const trimmed = rawPath.trim();
     if (!trimmed) return { ok: false, status: 400, error: "path 쿼리가 필요합니다." };
     const homeReal = fs.realpathSync.native(os.homedir());
@@ -3545,28 +3625,28 @@ export function createApp(
       : trimmed;
     const resolved = path.resolve(expanded);
     if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
-      return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
+      return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다.", code: "outside_home" };
     }
     if (isSecretOrSensitivePath(resolved)) {
-      return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
+      return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다.", code: "secret" };
     }
     try {
       const realPath = fs.realpathSync.native(resolved);
       if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
-        return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다." };
+        return { ok: false, status: 403, error: "홈 디렉터리 밖 파일은 미리볼 수 없습니다.", code: "outside_home" };
       }
       if (isSecretOrSensitivePath(realPath)) {
-        return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다." };
+        return { ok: false, status: 403, error: "보안상 비밀 파일은 미리볼 수 없습니다.", code: "secret" };
       }
       const allowedRoots = getAllowedPreviewRoots();
       if (!isPathUnderAnyRoot(realPath, allowedRoots)) {
-        return { ok: false, status: 403, error: "등록된 프로젝트 또는 허용된 작업 폴더 내 파일만 미리볼 수 있습니다." };
+        return { ok: false, status: 403, error: "등록된 프로젝트 또는 허용된 작업 폴더 내 파일만 미리볼 수 있습니다.", code: "not_allowed" };
       }
       const st = fs.statSync(realPath);
       if (!st.isFile()) return { ok: false, status: 400, error: "파일이 아닙니다." };
       return { ok: true, realPath };
     } catch {
-      return { ok: false, status: 404, error: "파일을 찾을 수 없습니다." };
+      return { ok: false, status: 404, error: "파일을 찾을 수 없습니다.", code: "missing" };
     }
   }
 
@@ -3653,14 +3733,14 @@ export function createApp(
       if (!st.isFile()) return c.json({ error: "파일이 아닙니다." }, 400);
       return c.json(buildFilePreviewPayload(rel, targetReal));
     } catch {
-      return c.json({ error: "파일을 읽을 수 없습니다." }, 404);
+      return c.json({ error: "파일을 읽을 수 없습니다.", code: "missing" }, 404);
     }
   });
 
   app.get("/api/files/read", (c) => {
     const rawPath = String(c.req.query("path") || "");
     const res = resolveHomeConfinedFile(rawPath);
-    if (!res.ok) return c.json({ error: res.error }, res.status);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
     try {
       return c.json(buildFilePreviewPayload(res.realPath, res.realPath));
     } catch {
@@ -3723,34 +3803,34 @@ export function createApp(
 
   function resolveHomeConfinedEntry(
     rawPath: string
-  ): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string } {
+  ): { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404; error: string; code?: string } {
     const trimmed = rawPath.trim();
     if (!trimmed) return { ok: false, status: 400, error: "path가 필요합니다." };
     const homeReal = fs.realpathSync.native(os.homedir());
     const expanded = trimmed.startsWith("~/") ? path.join(homeReal, trimmed.slice(2)) : trimmed;
     const resolved = path.resolve(expanded);
     if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
-      return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다." };
+      return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다.", code: "outside_home" };
     }
     if (isSecretOrSensitivePath(resolved)) {
-      return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다." };
+      return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다.", code: "secret" };
     }
     try {
       const realPath = fs.realpathSync.native(resolved);
       if (realPath !== homeReal && !realPath.startsWith(homeReal + path.sep)) {
-        return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다." };
+        return { ok: false, status: 403, error: "홈 디렉터리 밖 경로는 열 수 없습니다.", code: "outside_home" };
       }
       if (isSecretOrSensitivePath(realPath)) {
-        return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다." };
+        return { ok: false, status: 403, error: "보안상 비밀 파일에는 사용할 수 없습니다.", code: "secret" };
       }
       const allowedRoots = getAllowedPreviewRoots();
       if (!isPathUnderAnyRoot(realPath, allowedRoots)) {
-        return { ok: false, status: 403, error: "허용된 프로젝트 또는 작업 폴더 내 경로만 사용할 수 있습니다." };
+        return { ok: false, status: 403, error: "허용된 프로젝트 또는 작업 폴더 내 경로만 사용할 수 있습니다.", code: "not_allowed" };
       }
       fs.statSync(realPath);
       return { ok: true, realPath };
     } catch {
-      return { ok: false, status: 404, error: "경로를 찾을 수 없습니다." };
+      return { ok: false, status: 404, error: "경로를 찾을 수 없습니다.", code: "missing" };
     }
   }
 
@@ -3763,12 +3843,48 @@ export function createApp(
 
   const execFileAsync = promisify(execFile);
 
+  /** `code` is what the page tells the user by (src/utils/fileProblem.ts). */
+  const openAnswer = (c: Context, res: OpenResult, error: string, more: Record<string, unknown> = {}) =>
+    res.ok ? c.json({ ok: true, ...more }) : c.json({ error, code: res.reason }, res.reason === "runs" ? 403 : res.reason === "missing" ? 404 : 500);
+
+  // Where a file named in a conversation really is. It only tells: reading and opening check the path again.
+  app.get("/api/threads/:id/find-file", async (c) => {
+    const thread = db.getThread(c.req.param("id"));
+    const project = thread && db.getProject(thread.project_id);
+    if (!thread || !project) return c.json({ error: "스레드를 찾을 수 없습니다." }, 404);
+    if (agentOf(c)) return c.json({ error: "사용자의 화면에서만 쓸 수 있습니다." }, 403);
+    const wanted = String(c.req.query("path") || "").trim();
+    if (!wanted) return c.json({ error: "path 쿼리가 필요합니다." }, 400);
+    let extras: unknown;
+    try {
+      extras = JSON.parse(project.extra_dirs_json || "[]");
+    } catch {
+      extras = [];
+    }
+    // Only the window on this Mac can show a file outside the folders that may be read, so nobody else hears of one.
+    const here = windowCalls.has(c.req.raw);
+    const roots = getAllowedPreviewRoots();
+    c.header("Cache-Control", "no-store");
+    return c.json(
+      await findFile({
+        wanted,
+        base: thread.worktree_path || project.cwd,
+        project: project.cwd,
+        extras: Array.isArray(extras) ? extras.filter((x): x is string => typeof x === "string") : [],
+        texts: db.turnTexts(thread.id),
+        home: os.homedir(),
+        isSecret: isSecretOrSensitivePath,
+        mayTell: (real) => here || isPathUnderAnyRoot(real, roots),
+      })
+    );
+  });
+
   app.post("/api/files/reveal", async (c) => {
     if (!isLocalDesktopClient(c)) return c.json({ error: "로컬 데스크톱에서만 사용할 수 있습니다." }, 403);
     if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
     const body = (await c.req.json().catch(() => ({}))) as { path?: string };
     const res = resolveHomeConfinedEntry(String(body.path || ""));
-    if (!res.ok) return c.json({ error: res.error }, res.status);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
     try {
       await execFileAsync("open", ["-R", res.realPath], { timeout: 5000 });
       return c.json({ ok: true });
@@ -3782,13 +3898,8 @@ export function createApp(
     if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
     const body = (await c.req.json().catch(() => ({}))) as { path?: string };
     const res = resolveHomeConfinedEntry(String(body.path || ""));
-    if (!res.ok) return c.json({ error: res.error }, res.status);
-    try {
-      await execFileAsync("open", [res.realPath], { timeout: 5000 });
-      return c.json({ ok: true });
-    } catch {
-      return c.json({ error: "기본 앱으로 열지 못했습니다." }, 500);
-    }
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
+    return openAnswer(c, await openDefault(res.realPath), "기본 앱으로 열지 못했습니다.");
   });
 
   app.post("/api/files/open-editor", async (c) => {
@@ -3796,7 +3907,7 @@ export function createApp(
     if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
     const body = (await c.req.json().catch(() => ({}))) as { path?: string };
     const res = resolveHomeConfinedEntry(String(body.path || ""));
-    if (!res.ok) return c.json({ error: res.error }, res.status);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
     const editors = [
       "/Applications/Cursor.app",
       "/Applications/Visual Studio Code.app",
@@ -3804,12 +3915,7 @@ export function createApp(
       "/Applications/Antigravity.app",
     ];
     const editorApp = editors.find((p) => fs.existsSync(p));
-    try {
-      await execFileAsync("open", editorApp ? ["-a", editorApp, res.realPath] : [res.realPath], { timeout: 5000 });
-      return c.json({ ok: true, editor: editorApp ? path.basename(editorApp, ".app") : "default" });
-    } catch {
-      return c.json({ error: "에디터로 열지 못했습니다." }, 500);
-    }
+    return openAnswer(c, await openInEditor(res.realPath, editorApp), "에디터로 열지 못했습니다.", { editor: editorApp ? path.basename(editorApp, ".app") : "default" });
   });
 
   app.post("/api/files/copy-file", async (c) => {
@@ -3817,7 +3923,7 @@ export function createApp(
     if (process.platform !== "darwin") return c.json({ error: "macOS에서만 지원됩니다." }, 501);
     const body = (await c.req.json().catch(() => ({}))) as { path?: string };
     const res = resolveHomeConfinedEntry(String(body.path || ""));
-    if (!res.ok) return c.json({ error: res.error }, res.status);
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
     try {
       await execFileAsync(
         "osascript",
@@ -4525,6 +4631,8 @@ if (isMain) {
     // so the phone listener never opens. Keep reading until Tailscale answers, then open the listeners.
     if (!remoteInfo) {
       const tsRetry = setInterval(() => {
+        // The check below, every 45 s, may have found it first.
+        if (remoteInfo) return clearInterval(tsRetry);
         void getTailscaleHostInfo().then((info) => {
           if (!info || remoteInfo) return;
           clearInterval(tsRetry);

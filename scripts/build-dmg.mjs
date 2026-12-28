@@ -263,6 +263,7 @@ function main() {
   fs.copyFileSync(path.join(ROOT, "electron/permissions.cjs"), path.join(appDir, "permissions.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/leftover.cjs"), path.join(appDir, "leftover.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/macs.cjs"), path.join(appDir, "macs.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/open-file.cjs"), path.join(appDir, "open-file.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/mac-preload.cjs"), path.join(appDir, "mac-preload.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/mac-status.html"), path.join(appDir, "mac-status.html"));
   run("cp", ["-R", path.join(ROOT, "dist"), path.join(appDir, "dist")]);

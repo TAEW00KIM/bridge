@@ -354,7 +354,8 @@ async function main() {
     console.log("[install-app] Running typecheck, web+server build, and tests...");
     run("npm", ["run", "typecheck"]);
     buildNext();
-    run("npm", ["test"]);
+    // The live dist-server is still the old build here
+    run("npm", ["test"], { env: { ...process.env, BRIDGE_DIST_SERVER_DIR: path.join(NEXT_DIR, "dist-server") } });
   } else {
     console.log("[install-app] Building web and server bundles...");
     buildNext();
@@ -394,6 +395,7 @@ async function main() {
   fs.copyFileSync(path.join(ROOT, "electron/permissions.cjs"), path.join(appDir, "permissions.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/leftover.cjs"), path.join(appDir, "leftover.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/macs.cjs"), path.join(appDir, "macs.cjs"));
+  fs.copyFileSync(path.join(ROOT, "electron/open-file.cjs"), path.join(appDir, "open-file.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/mac-preload.cjs"), path.join(appDir, "mac-preload.cjs"));
   fs.copyFileSync(path.join(ROOT, "electron/mac-status.html"), path.join(appDir, "mac-status.html"));
   fs.writeFileSync(

@@ -130,7 +130,16 @@ export interface TurnRecord {
   /** "session" = sent over bridge MCP (spawn/send), "child_report" = automatic child completion report, "resume" = Bridge going on with a run that was cut off (resume.ts), "slack" / "telegram" = that connector. */
   source_kind?: "session" | "child_report" | "resume" | "slack" | "telegram" | null;
   /** "inbox": the session pulled this message with bridge_check_inbox during a running turn. */
-  delivered_via?: "inbox" | null;
+  /** "told": said to Neon, and passed on to the main agent since. */
+  delivered_via?: "inbox" | "told" | null;
+  /** User turns: said to the verifier's side, not to the main agent. */
+  to_role?: "verifier" | null;
+  /**
+   * Verifier turns: the main agent's turn that asked, and how much of its answer (UTF-16 length) stood before the
+   * question. User turns with to_role: the turn the main agent was at, if any, and the same.
+   */
+  asked_by?: string | null;
+  asked_at?: number | null;
 }
 
 /** One bridge MCP action (spawn/send/close) taken by a session, shown as a line in that session's transcript. */
@@ -293,6 +302,8 @@ export type StreamEvent =
   | { type: "handoff"; threadId: string; handoff: HandoffRecord }
   | { type: "thread_updated"; thread: ThreadRecord }
   | { type: "run_state"; threadId: string; running: boolean; round?: number; stage?: string }
+  /** The verifier's side has a run of its own beside the main one (partner.ts). */
+  | { type: "partner_state"; threadId: string; running: boolean }
   | { type: "compact_state"; threadId: string; compacting: CompactingInfo | null }
   | { type: "session_link"; threadId: string; link: SessionLinkRecord }
   | { type: "interruption"; threadId: string; interruption: InterruptionView | null }

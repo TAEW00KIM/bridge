@@ -282,12 +282,21 @@ async function scrollTo(page, text) {
 }
 
 fs.mkdirSync(outDir, { recursive: true });
-const shots = (process.env.DEMO_SHOTS || "chat,drawer,bot,mobile").split(",");
+const shots = (process.env.DEMO_SHOTS || "chat,neon,drawer,bot,mobile").split(",");
 
 if (shots.includes("chat")) {
   const { context, page } = await open({ width: 1440, height: 900 }, ids.lead);
   await scrollTo(page, null);
   await page.screenshot({ path: path.join(outDir, "desktop-chat.png") });
+  await context.close();
+}
+
+if (shots.includes("neon")) {
+  // Neon beside Claude: each question stands next to its answer.
+  const { context, page } = await open({ width: 1440, height: 900 }, ids.neon);
+  await page.waitForSelector(".pair-head");
+  await scrollTo(page, null);
+  await page.screenshot({ path: path.join(outDir, "desktop-neon.png") });
   await context.close();
 }
 

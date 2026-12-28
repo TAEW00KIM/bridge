@@ -8,7 +8,8 @@ import { textSizeVars, useAppSettings } from "../settingsStore";
 import { parseInlineCodePath, parseInlineCodeUrl } from "../utils/inlineLink";
 import { loadsByItself } from "../utils/markdownImage";
 import { MARKDOWN_PLUGINS } from "../utils/markdownPlugins";
-import { openFileContextMenu } from "./FileContextMenu";
+import { fileProblem, isVideoPath, searchedText, type FoundFile } from "../utils/fileProblem";
+import { onFilesMac, openFileContextMenu, runFileAction } from "./FileContextMenu";
 
 const InsideDocPreContext = React.createContext<boolean>(false);
 const InsideDocAnchorContext = React.createContext<boolean>(false);
@@ -24,6 +25,8 @@ export interface PreviewFileData {
   content: string;
   rawUrl?: string;
   lineHint?: string;
+  /** Why there is nothing to read, and with several files of that name, which. */
+  notice?: { reason?: string; files?: FoundFile[]; searched?: string[] };
 }
 
 export interface InlineArtifactPayload {
@@ -37,6 +40,7 @@ interface DocumentPreviewProps {
   file: PreviewFileData;
   loading: boolean;
   theme?: "light" | "dark";
+  threadId?: string;
   onBack: () => void;
   onRefresh: () => void;
   onOpenFilePath?: (path: string, lineHint?: string) => void;
@@ -87,10 +91,62 @@ function formatSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** In place of the content: what the file is or why it is not shown, and what can be done with it on the Mac. */
+function Unreadable({ file, isVideo, target, onOpenFilePath }: { file: PreviewFileData; isVideo: boolean; target: { absPath: string; threadId?: string }; onOpenFilePath?: (path: string, lineHint?: string) => void }) {
+  const { t, lang } = useI18n();
+  const { reason, files = [], searched = [] } = file.notice ?? {};
+  const several = files.length > 0;
+  const there = !file.notice || Boolean(file.absPath);
+  const type = /[^/]\.([^./]+)$/.exec(file.path)?.[1].toUpperCase();
+  return (
+    <div className="doc-unreadable">
+      <strong>
+        {several
+          ? t("이 경로로 끝나는 파일입니다. 열 파일을 골라 주세요.", "These files end in this path. Choose the one to open.")
+          : there && isVideo && reason !== "missing"
+            ? t("영상은 여기서 재생하지 않습니다.", "Videos are not played here.")
+            : (fileProblem(reason, lang) ?? t("미리볼 수 없는 형식입니다.", "This format has no preview."))}
+      </strong>
+      {there && <span className="doc-unreadable-meta">{[type, formatSize(file.size)].filter(Boolean).join(", ")}</span>}
+      {several && (
+        <div className="doc-unreadable-files">
+          {files.map((f) => (
+            <button key={f.path} type="button" onClick={() => onOpenFilePath?.(f.path, file.lineHint)}>
+              <span>{f.shown}</span>
+              <small>{formatSize(f.size)}</small>
+            </button>
+          ))}
+        </div>
+      )}
+      {!several && !there && searched.length > 0 && (
+        <>
+          <span className="doc-unreadable-meta">{t("찾아본 폴더", "Folders searched")}</span>
+          <span className="doc-unreadable-paths">{searchedText(searched, 12, lang)}</span>
+        </>
+      )}
+      {there &&
+        (!reason || reason === "not_allowed") &&
+        (onFilesMac() ? (
+          <div className="doc-unreadable-actions">
+            <button type="button" className="mini-btn" onClick={(e) => runFileAction(e, "reveal", target)}>
+              {t("Finder에서 보기", "Reveal in Finder")}
+            </button>
+            <button type="button" className="mini-btn" onClick={(e) => runFileAction(e, "open", target)}>
+              {t("기본 앱으로 열기", "Open with Default App")}
+            </button>
+          </div>
+        ) : (
+          <span className="doc-unreadable-meta">{t("파일이 있는 맥의 Bridge 앱에서 열 수 있습니다.", "It can be opened in the Bridge app on the Mac it is on.")}</span>
+        ))}
+    </div>
+  );
+}
+
 export function DocumentPreview({
   file,
   loading,
   theme = "light",
+  threadId,
   onBack,
   onRefresh,
   onOpenFilePath,
@@ -130,6 +186,9 @@ export function DocumentPreview({
       file.kind === "pdf" ||
       (showRendered && (file.kind === "html" || file.kind === "markdown" || isSvgFile)));
   const fileName = file.path.split("/").pop() || file.path;
+  const isVideo = !file.virtual && isVideoPath(file.path);
+  const unreadable = !file.redacted && (Boolean(file.notice) || file.kind === "binary" || isVideo);
+  const target = { absPath: file.absPath || file.path, threadId };
 
   const clampZoom = useCallback((next: number) => {
     return Math.min(5, Math.max(0.25, next));
@@ -561,10 +620,9 @@ export function DocumentPreview({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleOpenExternal = () => {
-    const target = file.absPath || file.path;
+  const handleOpenExternal = (e: React.MouseEvent) => {
     if (window.bridgeDesktop?.openPath && !file.virtual) {
-      void window.bridgeDesktop.openPath(target);
+      runFileAction(e, "reveal", target);
     } else if (file.rawUrl && file.kind !== "html" && !isSvgFile) {
       window.open(file.rawUrl, "_blank", "noopener,noreferrer");
     }
@@ -582,7 +640,7 @@ export function DocumentPreview({
           onContextMenu={(e) => {
             if (file.virtual) return;
             openFileContextMenu(e, {
-              absPath: file.absPath || file.path,
+              ...target,
               relPath: file.absPath && file.path !== file.absPath ? file.path : undefined,
               name: fileName,
             });
@@ -638,7 +696,7 @@ export function DocumentPreview({
               <span>{rawMode ? t("미리보기", "Preview") : t("원문", "Raw")}</span>
             </button>
           )}
-          {file.content && !file.redacted && (
+          {file.content && !file.redacted && !unreadable && (
             <>
               <button
                 type="button"
@@ -687,6 +745,8 @@ export function DocumentPreview({
       >
         {loading ? (
           <div className="doc-preview-empty">{t("문서를 불러오는 중...", "Loading document...")}</div>
+        ) : unreadable ? (
+          <Unreadable file={file} isVideo={isVideo} target={target} onOpenFilePath={onOpenFilePath} />
         ) : file.kind === "image" && file.rawUrl ? (
           <div ref={stageRef} className="doc-preview-image-stage">
             <img

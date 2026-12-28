@@ -294,6 +294,16 @@ export class BridgeDB {
     this.ensureColumn("turns", "source_thread_id", "TEXT");
     this.ensureColumn("turns", "source_kind", "TEXT");
     this.ensureColumn("turns", "delivered_via", "TEXT");
+    // The two sides of a pair (partner.ts). Empty for everything from before.
+    if (this.ensureColumn("turns", "to_role", "TEXT")) {
+      // Neon as the second agent now runs from a folder of its own (readerHome in adapters/agy.ts), which has none of its
+      // earlier conversations. Without the old id its next prompt carries the talk so far. The ids are kept in settings.
+      const old = this.db.prepare("SELECT id, verifier_sid FROM threads WHERE verifier_provider = 'agy' AND verifier_sid IS NOT NULL").all();
+      if (old.length > 0) this.setSetting("neon_sids_before_reader", JSON.stringify(old));
+      this.db.prepare("UPDATE threads SET verifier_sid = NULL WHERE verifier_provider = 'agy'").run();
+    }
+    this.ensureColumn("turns", "asked_by", "TEXT");
+    this.ensureColumn("turns", "asked_at", "INTEGER");
     this.ensureColumn("session_links", "queue_id", "TEXT");
     this.ensureColumn("session_links", "delivered_at", "TEXT");
     this.ensureColumn("schedules", "enabled_at", "TEXT");
@@ -778,6 +788,15 @@ export class BridgeDB {
       .all(threadId) as unknown as TurnRecord[];
   }
 
+  /** What was said in a session, newest first. */
+  *turnTexts(threadId: string): Generator<string> {
+    const rows = this.db.prepare("SELECT prompt, response FROM turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC").iterate(threadId);
+    for (const row of rows as Iterable<{ prompt: string; response: string }>) {
+      yield row.response;
+      yield row.prompt;
+    }
+  }
+
   listRecentTurns(threadId: string, limit: number): { turns: TurnRecord[]; totalTurns: number; hasMore: boolean } {
     const countRow = this.db
       .prepare("SELECT COUNT(*) as cnt FROM turns WHERE thread_id = ?")
@@ -844,7 +863,10 @@ export class BridgeDB {
     round?: number;
     source_thread_id?: string | null;
     source_kind?: TurnRecord["source_kind"];
-    delivered_via?: "inbox" | null;
+    delivered_via?: TurnRecord["delivered_via"];
+    to_role?: TurnRecord["to_role"];
+    asked_by?: string | null;
+    asked_at?: number | null;
   }): TurnRecord {
     const rec: TurnRecord = {
       id: crypto.randomUUID(),
@@ -863,13 +885,17 @@ export class BridgeDB {
       source_thread_id: input.source_thread_id ?? null,
       source_kind: input.source_kind ?? null,
       delivered_via: input.delivered_via ?? null,
+      to_role: input.to_role ?? null,
+      asked_by: input.asked_by ?? null,
+      asked_at: input.asked_at ?? null,
     };
     this.db
       .prepare(
         `INSERT INTO turns (
           id, thread_id, role, provider, model, prompt, response, thinking_text,
-          tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind, delivered_via
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind, delivered_via,
+          to_role, asked_by, asked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -887,7 +913,10 @@ export class BridgeDB {
         rec.created_at,
         rec.source_thread_id ?? null,
         rec.source_kind ?? null,
-        rec.delivered_via ?? null
+        rec.delivered_via ?? null,
+        rec.to_role ?? null,
+        rec.asked_by ?? null,
+        rec.asked_at ?? null
       );
     this.db
       .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
@@ -1019,6 +1048,12 @@ export class BridgeDB {
     return rows.map((r) => r.usage_json);
   }
 
+  /** What the user and Neon said to each other has been passed on to the main agent. */
+  markTold(turnIds: string[], told = true) {
+    const mark = this.db.prepare("UPDATE turns SET delivered_via = ? WHERE id = ?");
+    for (const id of turnIds) mark.run(told ? "told" : null, id);
+  }
+
   rewindThreadToTurn(
     threadId: string,
     userTurnId: string
@@ -1086,8 +1121,9 @@ export class BridgeDB {
     const insTurn = this.db.prepare(
       `INSERT OR IGNORE INTO turns (
         id, thread_id, role, provider, model, prompt, response, thinking_text,
-        tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        tool_events_json, usage_json, status, round, created_at, source_thread_id, source_kind, delivered_via,
+        to_role, asked_by, asked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const insHandoff = this.db.prepare(
       `INSERT OR IGNORE INTO handoffs (
@@ -1112,7 +1148,11 @@ export class BridgeDB {
           t.round,
           t.created_at,
           t.source_thread_id ?? null,
-          t.source_kind ?? null
+          t.source_kind ?? null,
+          t.delivered_via ?? null,
+          t.to_role ?? null,
+          t.asked_by ?? null,
+          t.asked_at ?? null
         );
       }
       for (const h of snapshot.removedHandoffs) {

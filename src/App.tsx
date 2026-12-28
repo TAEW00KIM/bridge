@@ -11,7 +11,7 @@ import {
   showDesktopNotification,
 } from "./notifications";
 import { shouldShowDesktopNotification } from "./utils/notifyRules";
-import { ChevronDown, ChevronUp, LayoutGrid, MoreHorizontal, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Columns2, LayoutGrid, MoreHorizontal, PanelLeft, PanelRight, Pencil, Search, X } from "lucide-react";
 import { ApiError, api, getConnectionState, NetworkError, newClientMessageId, subscribeConnection } from "./api";
 import { ChunkErrorBoundary } from "./components/ChunkErrorBoundary";
 import { tr, useI18n } from "./i18n";
@@ -29,6 +29,7 @@ import { shouldAbortOnGlobalEscape } from "./utils/composerShortcuts";
 import { buildAgentBandItems, type LiveToolItem } from "./utils/agentBand";
 import { getOrderedVisibleThreads } from "./utils/sidebarRows";
 import { getCmdDigitShortcut, mergeTurnsWithSnapshot, upsertTurn } from "./utils/threadSync";
+import { useLatestHandlers, useSameWhenEqual } from "./utils/stableProps";
 
 const LazyBotPanel = React.lazy(() => import("./components/BotPanel").then((m) => ({ default: m.BotPanel })));
 const LazyBotForm = React.lazy(() => import("./components/BotForm").then((m) => ({ default: m.BotForm })));
@@ -62,7 +63,6 @@ import type {
   WatchdogAlert,
 } from "./types";
 
-type ViewMode = "all" | "split" | "primary" | "verifier";
 type DrawerTab = RightDrawerTab;
 
 interface ThreadDrawerState {
@@ -104,6 +104,7 @@ function sortThreads(list: ThreadRecord[]): ThreadRecord[] {
 }
 
 const DEFAULT_PROVIDER_STORAGE_KEY = "bridge.defaultProvider";
+const PARTNER_NAMES = { claude: "Claude", agy: "Neon", codex: "Codex" } as const;
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
 const PROVIDER_CHOICES: Array<{ id: Provider; label: string }> = [
@@ -252,7 +253,6 @@ export default function App() {
   const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
   const [running, setRunning] = useState(false);
   const [runStage, setRunStage] = useState("");
-  const [viewMode, setViewMode] = useState<ViewMode>("all");
   const [boardOpen, setBoardOpen] = useState(false);
   const [drawerByThread, setDrawerByThread] = useState<Record<string, ThreadDrawerState>>({});
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
@@ -349,6 +349,8 @@ export default function App() {
   const runStartByThreadRef = useRef<Map<string, number>>(new Map());
   const [streamReconnectKey, setStreamReconnectKey] = useState(0);
   const eventsRef = useRef<EventSource | null>(null);
+  /** A list changed while the window was hidden. Outlives a reconnect of the event stream. */
+  const missedWhileHiddenRef = useRef(false);
   const [threadStreamKey, setThreadStreamKey] = useState(0);
   const threadStreamRetryRef = useRef(0);
   const threadStreamStaleRef = useRef(false);
@@ -567,7 +569,7 @@ export default function App() {
         if (target) {
           e.preventDefault();
           e.stopPropagation();
-          stableHandlersRef.current.handleSelectThread(target.id, "all");
+          stableHandlersRef.current.handleSelectThread(target.id);
         }
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ",") {
         // Browser/PWA path. In the Electron app the menu accelerator takes Cmd+, and sends bridge:open-settings.
@@ -603,7 +605,7 @@ export default function App() {
         const next =
           orderedVisibleThreads[(idx + dir + orderedVisibleThreads.length) % orderedVisibleThreads.length];
         if (next) {
-          stableHandlersRef.current.handleSelectThread(next.id, "all");
+          stableHandlersRef.current.handleSelectThread(next.id);
         }
       }
     };
@@ -624,7 +626,7 @@ export default function App() {
             key: e.key,
             defaultPrevented: e.defaultPrevented,
             isComposing: e.isComposing,
-            running,
+            running: running || partnerRunning,
             hasOpenOverlay,
             insideTerminal,
             insideEditableInput,
@@ -647,6 +649,7 @@ export default function App() {
     orderedVisibleThreads,
     selectedThreadId,
     running,
+    activeThread?.partnerRunning,
     goPalette.open,
     settingsOpen,
     threadSearchOpen,
@@ -760,7 +763,13 @@ export default function App() {
       eventsRetryRef.current += 1;
       retryTimer = setTimeout(() => setStreamReconnectKey((k) => k + 1), delay);
     };
+    // While nobody looks at the window the lists are not read on every event (157 KB each time on a busy day), only
+    // once when it comes back.
     const refreshThreads = () => {
+      if (document.hidden) {
+        missedWhileHiddenRef.current = true;
+        return;
+      }
       if (threadsTimer) return;
       threadsTimer = setTimeout(() => {
         threadsTimer = null;
@@ -780,6 +789,16 @@ export default function App() {
         .then((res) => setProjects(res.projects))
         .catch(() => {});
     };
+    // The sessions are read again whenever the window comes back (the resume sync further down); the bots are not.
+    const onShown = () => {
+      if (document.hidden || !missedWhileHiddenRef.current) return;
+      missedWhileHiddenRef.current = false;
+      void api
+        .listBots()
+        .then((res) => setBots(res.bots))
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onShown);
     es.addEventListener("threads_changed", refreshThreads);
     es.addEventListener("projects_changed", refreshProjects);
     es.addEventListener("run_state", refreshThreads);
@@ -829,6 +848,7 @@ export default function App() {
     return () => {
       if (threadsTimer) clearTimeout(threadsTimer);
       if (retryTimer) clearTimeout(retryTimer);
+      document.removeEventListener("visibilitychange", onShown);
       navigator.serviceWorker?.removeEventListener("message", onSwMessage);
       es.close();
     };
@@ -1388,13 +1408,13 @@ export default function App() {
     es.addEventListener("thread_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { thread: ThreadRecord };
       setActiveThread((prev) =>
-        prev?.id === data.thread.id ? { ...data.thread, running: prev.running, compacting: prev.compacting } : prev
+        prev?.id === data.thread.id ? { ...data.thread, running: prev.running, partnerRunning: prev.partnerRunning, compacting: prev.compacting } : prev
       );
       setThreads((prev) =>
         sortThreads(
           prev.map((t) =>
             t.id === data.thread.id
-              ? { ...data.thread, running: t.running, queued: t.queued, compacting: t.compacting }
+              ? { ...data.thread, running: t.running, partnerRunning: t.partnerRunning, queued: t.queued, compacting: t.compacting }
               : t
           )
         )
@@ -1478,6 +1498,15 @@ export default function App() {
       }
     });
 
+    es.addEventListener("partner_state", (ev) => {
+      const { threadId, running: works } = JSON.parse((ev as MessageEvent).data) as { threadId: string; running: boolean };
+      const mark = (th: ThreadRecord) => (th.id === threadId ? { ...th, partnerRunning: works } : th);
+      setActiveThread((prev) => prev && mark(prev));
+      setThreads((prev) => prev.map(mark));
+      // "Stopping..." of a run in which only the second agent worked.
+      if (!works && threadId === selectedThreadId && !wasRunningRef.current) setRunStage("");
+    });
+
     es.addEventListener("run_state", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as {
         threadId: string;
@@ -1557,7 +1586,7 @@ export default function App() {
   );
 
   // Latest context size, cumulative output tokens & idle >60m + context >300k nudge
-  const { latestContextTokens, exactContextUsed, totalOutTokens, idleNudge } = useMemo(() => {
+  const { latestContextTokens, exactContextUsed, totalOutTokens, idleNudge: idleNudgeNow } = useMemo(() => {
     let outSum = 0;
     let lastContext = 0;
     let isExact = false;
@@ -1571,6 +1600,8 @@ export default function App() {
       const u = parseUsage(turn.usage_json);
       if (u) {
         outSum += u.output_tokens || 0;
+        // The second agent of a pair has a context of its own.
+        if (turn.role === "verifier") continue;
         if (u.context_used && u.context_used > 0) {
           lastContext = u.context_used;
           isExact = true;
@@ -1597,8 +1628,11 @@ export default function App() {
       },
     };
   }, [turns, running]);
+  // The turns change with every piece of streamed text; what is shown here does not. Kept the same object so that the
+  // composer is not drawn again 15 times a second.
+  const idleNudge = useSameWhenEqual(idleNudgeNow);
 
-  const handleSelectThread = (id: string, nextView?: ViewMode) => {
+  const handleSelectThread = (id: string) => {
     const alreadySelected = selectedThreadIdRef.current === id;
     const cachedDetail = threadDetailCacheRef.current.get(id);
     const cachedThread = threads.find((th) => th.id === id) ?? cachedDetail?.thread;
@@ -1644,7 +1678,6 @@ export default function App() {
     }
     selectedThreadIdRef.current = id;
     setSelectedThreadId(id);
-    setViewMode(nextView ?? "all");
     setBoardOpen(false);
     setPinRequest((n) => n + 1);
     // Recover immediately if state desynced (selectedThreadId matched but activeThread/turns lagged)
@@ -1681,7 +1714,7 @@ export default function App() {
     setThreads((prev) => sortThreads([tRes.thread, ...prev]));
     setActiveProject(res.project);
     setActiveThread(tRes.thread);
-    handleSelectThread(tRes.thread.id, "all");
+    handleSelectThread(tRes.thread.id);
   };
 
   const handleUpdateProject = async (
@@ -1797,7 +1830,7 @@ export default function App() {
     });
     setThreads((prev) => sortThreads([res.thread, ...prev]));
     setActiveThread(res.thread);
-    handleSelectThread(res.thread.id, "all");
+    handleSelectThread(res.thread.id);
   };
 
   const showBotThread = (thread: ThreadRecord) => {
@@ -1805,7 +1838,7 @@ export default function App() {
     setActiveThread(thread);
     const project = projects.find((p) => p.id === thread.project_id);
     if (project) setActiveProject(project);
-    handleSelectThread(thread.id, "all");
+    handleSelectThread(thread.id);
     if (window.innerWidth <= 768) setBotPanelOpen(false);
   };
 
@@ -1842,7 +1875,7 @@ export default function App() {
     });
     setThreads((prev) => sortThreads([res.thread, ...prev]));
     setActiveThread(res.thread);
-    handleSelectThread(res.thread.id, "all");
+    handleSelectThread(res.thread.id);
   };
 
   const handleRenameThread = async (id: string, title: string) => {
@@ -1930,10 +1963,9 @@ export default function App() {
     setErrorBanner("");
     try {
       const res = await api.updateThread(targetId, patch);
-      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
-      if (selectedThreadIdRef.current === targetId) {
-        setActiveThread(res.thread);
-      }
+      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? { ...th, ...res.thread } : th))));
+      // The answer does not say everything the list knows, such as a compaction under way.
+      setActiveThread((prev) => (prev?.id === targetId ? { ...prev, ...res.thread } : prev));
     } catch (ex) {
       setErrorBanner(ex instanceof Error ? ex.message : t("설정 변경 실패", "Failed to update settings"));
     }
@@ -2304,17 +2336,10 @@ export default function App() {
       return;
     }
 
-    if (action.type === "split") {
-      if (activeThread?.mode === "pair") {
-        setViewMode((v) => (v === "split" ? "all" : "split"));
-      } else {
-        setInfoBanner(
-          t(
-            "단독 세션에서는 분할 보기를 쓸 수 없습니다. 하단 검증 설정에서 페어 모드로 전환해 주세요.",
-            "Split view is unavailable in single mode. Switch to pair mode from the bottom verify settings."
-          )
-        );
-      }
+    if (action.type === "neon") {
+      // Without the button too: agy may have been installed since the list of agents was read. The server looks again.
+      if (partnerButton || (activeThread?.primary_provider === "claude" && !activeThread.bot_id)) void handlePartner();
+      else setInfoBanner(t("Claude 세션에서만 Neon을 옆에 열 수 있습니다.", "Neon opens only beside a Claude session."));
       return;
     }
 
@@ -2455,8 +2480,8 @@ export default function App() {
     if (action.type === "help") {
       setInfoBanner(
         t(
-          "명령어: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (설치된 스킬도 /로 자동완성)",
-          "Commands: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /split, /new, /rename, /pin (installed skills also autocomplete with /)"
+          "명령어: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /neon, /new, /rename, /pin (설치된 스킬도 /로 자동완성)",
+          "Commands: /go, /btw, /compact, /clear, /model, /effort, /group, /usage, /status, /verify, /stop, /spawn, /archive, /find, /export, /files, /browser, /terminal, /diff, /env, /session, /fork, /neon, /new, /rename, /pin (installed skills also autocomplete with /)"
         )
       );
     }
@@ -2495,6 +2520,23 @@ export default function App() {
     }
   };
 
+  /** Puts Neon beside the Claude session, or takes the second agent of a pair away. */
+  const handlePartner = async () => {
+    if (!activeThread) return;
+    const targetId = activeThread.id;
+    setErrorBanner("");
+    try {
+      const { thread } = await api.setNeon(targetId, activeThread.mode !== "pair");
+      const mark = (th: ThreadRecord) => (th.id === targetId ? { ...th, ...thread } : th);
+      setThreads((prev) => prev.map(mark));
+      setActiveThread((prev) => prev && mark(prev));
+    } catch (ex) {
+      if (ex instanceof ApiError && ex.data.code === "no_agy")
+        setErrorBanner(t("agy(Antigravity CLI)를 찾지 못해 Neon을 열 수 없습니다. 설치하고 로그인한 뒤 다시 열어 주세요.", "Neon needs the Antigravity CLI (agy), which was not found on this Mac. Install it, sign in and try again."));
+      else setErrorBanner(ex instanceof Error ? ex.message : t("Neon을 열지 못했습니다.", "Could not open Neon."));
+    }
+  };
+
   const handleAbortThread = async (threadId: string) => {
     if (activeThread && threadId === activeThread.id) {
       await handleAbort();
@@ -2502,7 +2544,7 @@ export default function App() {
     }
     try {
       await api.abort(threadId);
-      setThreads((prev) => prev.map((th) => (th.id === threadId ? { ...th, running: false, waitingApproval: false } : th)));
+      setThreads((prev) => prev.map((th) => (th.id === threadId ? { ...th, running: false, partnerRunning: false, waitingApproval: false } : th)));
     } catch (ex) {
       setErrorBanner(
         ex instanceof Error ? ex.message : t("백그라운드 작업 중단 요청에 실패했습니다.", "Failed to stop the background task.")
@@ -2597,6 +2639,12 @@ export default function App() {
     [threads, activeThread]
   );
 
+  // What waits for the second agent of a pair stands in its column.
+  const [queuedForMain, heldForPartner] = useMemo(() => {
+    if (activeThread?.mode !== "pair" || !activeQueuedItems.some((q) => q.target === "verifier")) return [activeQueuedItems, EMPTY_QUEUE];
+    return [activeQueuedItems.filter((q) => q.target !== "verifier"), activeQueuedItems.filter((q) => q.target === "verifier")];
+  }, [activeQueuedItems, activeThread?.mode]);
+
   const handleResetSession = async (role: "primary" | "verifier" | "both") => {
     if (!activeThread) return;
     const res = await api.resetSession(activeThread.id, role);
@@ -2614,9 +2662,6 @@ export default function App() {
     await loadThreadDetail(activeThread.id);
   };
 
-  const shortName = (p: "claude" | "agy" | "codex") =>
-    p === "claude" ? "Claude" : p === "codex" ? "Codex" : "Neon";
-
   const topbarTokenLabel =
     latestContextTokens > 0 || totalOutTokens > 0
       ? [
@@ -2629,6 +2674,15 @@ export default function App() {
           .join(", ")
       : "";
 
+  const partnerRunning = activeThread?.mode === "pair" && Boolean(activeThread.partnerRunning);
+  /** What the button for the second agent says. Null: this session can have none. */
+  const partnerButton = !activeThread || activeThread.bot_id
+    ? null
+    : activeThread.mode === "pair"
+      ? t(`${PARTNER_NAMES[activeThread.verifier_provider]} 닫기`, `Close ${PARTNER_NAMES[activeThread.verifier_provider]}`)
+      : activeThread.primary_provider === "claude" && providers.some((p) => p.id === "agy" && p.installed)
+        ? t("Neon 부르기", "Bring in Neon")
+        : null;
   const showProjectMeta =
     activeProject && activeThread && (activeProject.name !== activeThread.title || Boolean(activeThread.worktree_branch));
 
@@ -2715,7 +2769,7 @@ export default function App() {
     [drawerThreadId, updateThreadDrawer]
   );
 
-  const activeSubagents = useMemo<SubagentSummary[]>(() => {
+  const activeSubagentsNow = useMemo<SubagentSummary[]>(() => {
     const isSubagentTool = (name: string) => name === "invoke_subagent" || name === "Agent" || name === "Task";
     // Only inspect the most recent assistant turns and fast-check string presence before JSON.parse
     let checked = 0;
@@ -2773,6 +2827,7 @@ export default function App() {
     }
     return activeThread?.subagents ?? [];
   }, [turns, running, activeThread?.subagents, t]);
+  const activeSubagents = useSameWhenEqual(activeSubagentsNow);
 
   const runningSubagentCount = activeSubagents.filter((s) => s.status === "running").length;
 
@@ -2785,12 +2840,14 @@ export default function App() {
       threads.map((t) =>
         t.id === selectedThreadId && activeSubagents.length > 0 && (t.running || running)
           ? { ...t, subagents: activeSubagents }
-          : t
+          : t.partnerRunning && !t.running
+            ? { ...t, running: true }
+            : t
       ),
     [threads, selectedThreadId, activeSubagents, running]
   );
 
-  const detectedUrls = useMemo(() => {
+  const detectedUrlsNow = useMemo(() => {
     const found: string[] = [];
     const seen = new Set<string>();
     const re = /https?:\/\/(?:localhost|127\.0\.0\.1|[\w.-]+\.ts\.net)(?::\d+)?(?:\/[^\s)"'`<>]*)?/gi;
@@ -2809,6 +2866,7 @@ export default function App() {
     }
     return found;
   }, [turns]);
+  const detectedUrls = useSameWhenEqual(detectedUrlsNow);
 
   const handleShellTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (window.innerWidth > 768 || e.touches.length !== 1 || drawerOpen || drawerMounted || goPalette.open) {
@@ -2938,6 +2996,118 @@ export default function App() {
 
   const contextPct = Math.min(100, Math.round((latestContextTokens / (activeThread?.primary_provider === "agy" ? 1_048_576 : 1_000_000)) * 100));
 
+  // Functions handed to the big memoised parts keep their identity, so those parts are drawn again only when what
+  // they show changes, not with every piece of streamed text.
+  const sidebarHandlers = useLatestHandlers({
+    onWidthChange: handleSidebarWidthChange,
+    onSelectBot: handleSelectBot,
+    onCreateBot: () => setBotForm({ bot: null }),
+    onChangeDefaultProvider: handleChangeDefaultProvider,
+    onToggleTheme: () => setThemePref(theme === "dark" ? "light" : "dark"),
+    onOpenSettings: () => setSettingsOpen({}),
+    onOpenGoPalette: () => setGoPalette({ open: true, query: "" }),
+    onSelectThread: handleSelectThread,
+    onInspectSubagent: (targetThreadId: string, subagentId: string) => {
+      updateThreadDrawer(targetThreadId, (prev) => ({
+        ...prev,
+        open: true,
+        tab: "env",
+        focusedSubagentId: subagentId,
+      }));
+      void refreshEnv();
+    },
+    onCreateThread: handleCreateThread,
+    onRenameThread: handleRenameThread,
+    onTogglePin: handleTogglePin,
+    onToggleArchive: handleToggleArchive,
+    onDeleteThread: handleDeleteThread,
+    onCreateProject: handleCreateProject,
+    onUpdateProject: handleUpdateProject,
+    onDeleteProject: handleDeleteProject,
+    onReorderProjects: handleReorderProjects,
+    onReorderThreads: handleReorderThreads,
+  });
+  const threadViewHandlers = useLatestHandlers({
+    onLoadAllTurns: () => {
+      if (activeThread) void loadThreadDetail(activeThread.id, { full: true }).catch(() => {});
+    },
+    onSearchCountChange: setSearchMatchCount,
+    onSteerWatchdog: (prompt: string) => {
+      if (!activeThread) return;
+      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
+      setWatchdogAlert(null);
+      void handleSend(prompt, "primary", []);
+    },
+    onAskAgain: (prompt: string) => handleSend(prompt, "primary", []),
+    onAbortWatchdog: () => {
+      setWatchdogAlert(null);
+      void stableOnAbort();
+    },
+    onDismissWatchdog: () => {
+      if (!activeThread) return;
+      setWatchdogAlert(null);
+      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
+    },
+    onSurfaceAction: async (surfaceId: string, req: SurfaceActionRequest) => {
+      if (!activeThread) return;
+      const res = await api.sendSurfaceAction(activeThread.id, surfaceId, req);
+      if (res.dismissed) {
+        setSurfaces((prev) => prev.filter((s) => s.surface_id !== surfaceId));
+      } else if (res.surface) {
+        const updated = res.surface;
+        setSurfaces((prev) =>
+          prev.some((s) => s.surface_id === updated.surface_id)
+            ? prev.map((s) => (s.surface_id === updated.surface_id ? updated : s))
+            : [...prev, updated]
+        );
+      }
+    },
+  });
+  const drawerHandlers = useLatestHandlers({
+    onRefreshGit: () => void refreshGit(),
+    onRefreshEnv: () => void refreshEnv(),
+    onUpdateThread: handleUpdateThread,
+    onRenameThread: async (nextTitle: string) => {
+      if (!activeThread) return;
+      await handleRenameThread(activeThread.id, nextTitle);
+    },
+    onAutoTitleThread: async () => {
+      if (!activeThread) return;
+      const res = await api.autoTitleThread(activeThread.id);
+      setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
+      setActiveThread(res.thread);
+    },
+    onResetSession: handleResetSession,
+    onRunSkill: (prompt: string) => {
+      void handleSend(prompt, "primary", []);
+    },
+    onPrefillPrompt: (prompt: string) => {
+      setComposerPrefill({ text: prompt, nonce: Date.now() });
+    },
+    onRunDiagnostics: async () => {
+      if (!activeThread) return;
+      const res = await api.runDiagnostics(activeThread.id);
+      setDiagnostics(res.diagnostics);
+    },
+    onCompactSession: async () => {
+      if (!activeThread) return;
+      const targetId = activeThread.id;
+      const optimistic: CompactingInfo = { reason: "manual", startedAt: new Date().toISOString() };
+      setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: optimistic } : prev));
+      setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: optimistic } : th)));
+      try {
+        const res = await api.compactSession(targetId, { role: "primary" });
+        setInfoBanner(res.message || t("컨텍스트 압축을 요청했습니다.", "Requested context compaction."));
+      } finally {
+        setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: null } : prev));
+        setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: null } : th)));
+      }
+    },
+    onForkClaude: handleForkClaude,
+    onClose: () => setDrawerOpen(false),
+  });
+  const openVoiceSettings = useCallback(() => setSettingsOpen({ tab: "voice" }), []);
+
   return (
     <div
       ref={shellRef}
@@ -2959,45 +3129,18 @@ export default function App() {
         asideRef={sidebarAsideRef}
         collapsed={sidebarCollapsed}
         width={sidebarWidth}
-        onWidthChange={handleSidebarWidthChange}
         projects={projects}
         threads={sidebarThreads}
         bots={bots}
-        onSelectBot={handleSelectBot}
-        onCreateBot={() => setBotForm({ bot: null })}
         providers={providers}
         defaultProvider={defaultProvider}
-        onChangeDefaultProvider={handleChangeDefaultProvider}
         selectedThreadId={selectedThreadId}
-        activeView={viewMode}
         health={health}
         concurrentRuns={concurrentRuns}
         theme={theme}
-        onToggleTheme={() => setThemePref(theme === "dark" ? "light" : "dark")}
-        onOpenSettings={() => setSettingsOpen({})}
         runLimit={runLimit}
         worktreeByDefault={appSettings?.general.worktreeByDefault ?? false}
-        onOpenGoPalette={() => setGoPalette({ open: true, query: "" })}
-        onSelectThread={handleSelectThread}
-        onInspectSubagent={(targetThreadId, subagentId) => {
-          updateThreadDrawer(targetThreadId, (prev) => ({
-            ...prev,
-            open: true,
-            tab: "env",
-            focusedSubagentId: subagentId,
-          }));
-          void refreshEnv();
-        }}
-        onCreateThread={handleCreateThread}
-        onRenameThread={handleRenameThread}
-        onTogglePin={handleTogglePin}
-        onToggleArchive={handleToggleArchive}
-        onDeleteThread={handleDeleteThread}
-        onCreateProject={handleCreateProject}
-        onUpdateProject={handleUpdateProject}
-        onDeleteProject={handleDeleteProject}
-        onReorderProjects={handleReorderProjects}
-        onReorderThreads={handleReorderThreads}
+        {...sidebarHandlers}
       />
 
       <main className="main-area">
@@ -3013,7 +3156,7 @@ export default function App() {
                 >
                   <PanelLeft size={15} />
                 </button>
-                {(running || pendingPermissions.length > 0 || activeThread.compacting) && (
+                {(running || partnerRunning || pendingPermissions.length > 0 || activeThread.compacting) && (
                   <span
                     className={`dot mobile-status-dot ${
                       pendingPermissions.length > 0 ? "waiting" : activeThread.compacting ? "compacting" : "running"
@@ -3115,37 +3258,10 @@ export default function App() {
                     {botPanelShown && <span className="bot-toggle-phone">{t("대화", "Chat")}</span>}
                   </button>
                 )}
-                {activeThread.mode === "pair" && (
-                  <div className="quiet-tabs">
-                    <button
-                      type="button"
-                      className={viewMode === "all" ? "active" : ""}
-                      onClick={() => setViewMode("all")}
-                    >
-                      {t("통합", "All")}
-                    </button>
-                    <button
-                      type="button"
-                      className={viewMode === "split" ? "active" : ""}
-                      onClick={() => setViewMode("split")}
-                    >
-                      {t("분할", "Split")}
-                    </button>
-                    <button
-                      type="button"
-                      className={viewMode === "primary" ? "active" : ""}
-                      onClick={() => setViewMode("primary")}
-                    >
-                      {shortName(activeThread.primary_provider)}
-                    </button>
-                    <button
-                      type="button"
-                      className={viewMode === "verifier" ? "active" : ""}
-                      onClick={() => setViewMode("verifier")}
-                    >
-                      {shortName(activeThread.verifier_provider)}
-                    </button>
-                  </div>
+                {partnerButton && (
+                  <button type="button" className="flat-trigger topbar-desktop-only" onClick={() => void handlePartner()}>
+                    {partnerButton}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -3185,6 +3301,19 @@ export default function App() {
                         onClick={() => setTopbarMoreOpen(false)}
                       />
                       <div className="topbar-more-menu" role="menu">
+                        {partnerButton && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setTopbarMoreOpen(false);
+                              void handlePartner();
+                            }}
+                          >
+                            <Columns2 size={15} />
+                            <span>{partnerButton}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="menuitem"
@@ -3358,18 +3487,17 @@ export default function App() {
                     thread={activeThread}
                     turns={turns}
                     handoffs={handoffs}
-                    viewMode={viewMode}
                     running={running}
+                    partnerRunning={partnerRunning}
+                    held={heldForPartner}
+                    onCancelHeld={stableOnCancelQueued}
+                    onSendHeld={stableOnSendQueuedNow}
                     loading={threadLoading}
                     hasMoreTurns={hasMoreTurns}
                     totalTurns={totalTurns}
                     loadingMoreTurns={loadingMoreTurns}
-                    onLoadAllTurns={() => {
-                      if (activeThread) void loadThreadDetail(activeThread.id, { full: true }).catch(() => {});
-                    }}
                     searchQuery={threadSearchOpen ? threadSearchQuery : ""}
                     activeSearchIndex={searchMatchIdx}
-                    onSearchCountChange={setSearchMatchCount}
                     onHandoff={stableOnHandoff}
                     onRetry={stableOnRetry}
                     onRewind={stableOnRewind}
@@ -3379,37 +3507,8 @@ export default function App() {
                     onPreviewArtifact={handlePreviewArtifact}
                     sessionLinks={sessionLinks}
                     watchdogAlert={watchdogAlert}
-                    onSteerWatchdog={(prompt) => {
-                      if (!activeThread) return;
-                      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
-                      setWatchdogAlert(null);
-                      void handleSend(prompt, "primary", []);
-                    }}
-                    onAskAgain={(prompt) => handleSend(prompt, "primary", [])}
-                    onAbortWatchdog={() => {
-                      setWatchdogAlert(null);
-                      void stableOnAbort();
-                    }}
-                    onDismissWatchdog={() => {
-                      if (!activeThread) return;
-                      setWatchdogAlert(null);
-                      void api.dismissWatchdogAlert(activeThread.id).catch(() => {});
-                    }}
                     surfaces={surfaces}
-                    onSurfaceAction={async (surfaceId: string, req: SurfaceActionRequest) => {
-                      if (!activeThread) return;
-                      const res = await api.sendSurfaceAction(activeThread.id, surfaceId, req);
-                      if (res.dismissed) {
-                        setSurfaces((prev) => prev.filter((s) => s.surface_id !== surfaceId));
-                      } else if (res.surface) {
-                        const updated = res.surface;
-                        setSurfaces((prev) =>
-                          prev.some((s) => s.surface_id === updated.surface_id)
-                            ? prev.map((s) => (s.surface_id === updated.surface_id ? updated : s))
-                            : [...prev, updated]
-                        );
-                      }
-                    }}
+                    {...threadViewHandlers}
                     pinRequest={pinRequest}
                     threads={threads}
                     onSelectThread={stableOnSelectThread}
@@ -3419,11 +3518,12 @@ export default function App() {
                     thread={activeThread}
                     work={activeProject.group_name === "회사" || Boolean(activeThread.work)}
                     httpsUrl={health?.remoteHttpsUrl}
-                    onOpenVoiceSettings={() => setSettingsOpen({ tab: "voice" })}
+                    onOpenVoiceSettings={openVoiceSettings}
                     projectId={activeProject.id}
                     projectName={activeProject.name}
                     providers={providers}
                     running={running}
+                    partnerRunning={partnerRunning}
                     runStage={runStage}
                     agentBandItems={mergedBandItems}
                     pendingPermissions={pendingPermissions}
@@ -3434,7 +3534,7 @@ export default function App() {
                     prefillRequest={composerPrefill}
                     onAbort={stableOnAbort}
                     onAbortThread={stableOnAbortThread}
-                    queuedItems={activeQueuedItems}
+                    queuedItems={queuedForMain}
                     onCancelQueued={stableOnCancelQueued}
                     onSendQueuedNow={stableOnSendQueuedNow}
                     onResolvePermission={stableOnResolvePermission}
@@ -3486,48 +3586,8 @@ export default function App() {
                   subagents={activeSubagents}
                   focusedSubagentId={focusedSubagentId}
                   detectedUrls={detectedUrls}
-                  onRefreshGit={() => void refreshGit()}
-                  onRefreshEnv={() => void refreshEnv()}
-                  onUpdateThread={handleUpdateThread}
-                  onRenameThread={async (nextTitle) => {
-                    if (!activeThread) return;
-                    await handleRenameThread(activeThread.id, nextTitle);
-                  }}
-                  onAutoTitleThread={async () => {
-                    if (!activeThread) return;
-                    const res = await api.autoTitleThread(activeThread.id);
-                    setThreads((prev) => sortThreads(prev.map((th) => (th.id === res.thread.id ? res.thread : th))));
-                    setActiveThread(res.thread);
-                  }}
-                  onResetSession={handleResetSession}
-                  onRunSkill={(prompt) => {
-                    void handleSend(prompt, "primary", []);
-                  }}
-                  onPrefillPrompt={(prompt) => {
-                    setComposerPrefill({ text: prompt, nonce: Date.now() });
-                  }}
                   diagnostics={diagnostics}
-                  onRunDiagnostics={async () => {
-                    if (!activeThread) return;
-                    const res = await api.runDiagnostics(activeThread.id);
-                    setDiagnostics(res.diagnostics);
-                  }}
-                  onCompactSession={async () => {
-                    if (!activeThread) return;
-                    const targetId = activeThread.id;
-                    const optimistic: CompactingInfo = { reason: "manual", startedAt: new Date().toISOString() };
-                    setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: optimistic } : prev));
-                    setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: optimistic } : th)));
-                    try {
-                      const res = await api.compactSession(targetId, { role: "primary" });
-                      setInfoBanner(res.message || t("컨텍스트 압축을 요청했습니다.", "Requested context compaction."));
-                    } finally {
-                      setActiveThread((prev) => (prev?.id === targetId ? { ...prev, compacting: null } : prev));
-                      setThreads((prev) => prev.map((th) => (th.id === targetId ? { ...th, compacting: null } : th)));
-                    }
-                  }}
-                  onForkClaude={handleForkClaude}
-                  onClose={() => setDrawerOpen(false)}
+                  {...drawerHandlers}
                 />
               )}
             </div>
@@ -3620,7 +3680,7 @@ export default function App() {
                 setBotForm(null);
                 refreshThreadList();
                 void api.listBots().then((res) => setBots(res.bots)).catch(() => {});
-                if (next) handleSelectThread(next.id, "all");
+                if (next) handleSelectThread(next.id);
               }}
             />
           </Suspense>

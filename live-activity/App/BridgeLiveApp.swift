@@ -171,7 +171,10 @@ final class BridgeLiveController {
         let url = URL(fileURLWithPath: logPath)
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
            let size = attrs[.size] as? NSNumber, size.intValue > 1_000_000 {
-            try? data.write(to: url)
+            // Keep the newest part: the lines before a problem are what one opens the log for.
+            let kept = (try? Data(contentsOf: url))?.suffix(200_000) ?? Data()
+            let start = kept.firstIndex(of: 0x0A).map { kept.index(after: $0) } ?? kept.startIndex
+            try? (Data(kept[start...]) + data).write(to: url)
             return
         }
         if FileManager.default.fileExists(atPath: logPath),
@@ -446,6 +449,10 @@ final class BridgeLiveController {
                 for item in resp.threads { threadById[item.id] = item }
             }
 
+            // A newer event took this sync's place while the list was being read: what was read so far is not the
+            // state to show (the titles would be missing).
+            if Task.isCancelled { return }
+
             var orderedIds: [String] = Array(waitingIds)
             for id in compactingIds where !waitingIds.contains(id) {
                 orderedIds.append(id)
@@ -518,7 +525,8 @@ final class BridgeLiveController {
             var resolvedApproval: BridgePendingApproval? = nil
             if let firstWaitId = waitingIds.first,
                let enc = firstWaitId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-               let detailURL = URL(string: "\(serverBase)/api/threads/\(enc)"),
+               // Only the open request is read from the answer; without a limit the server sends every turn.
+               let detailURL = URL(string: "\(serverBase)/api/threads/\(enc)?turnLimit=1"),
                let (dData, _) = try? await session.data(from: detailURL),
                let detail = try? JSONDecoder().decode(ThreadDetailResponse.self, from: dData),
                let perm = detail.pendingPermissions?.first {
@@ -534,6 +542,9 @@ final class BridgeLiveController {
                     denyOptionId: denyOpt?.optionId ?? ""
                 )
             }
+
+            // The same after the open request was read: a cut-off answer would take the approval off the screen.
+            if Task.isCancelled { return }
 
             let wasActive = self.activeRuns > 0 || self.waitingApprovals > 0 || self.compactingCount > 0
             if runs > 0 || approvals > 0 || compactingCnt > 0 {
@@ -563,6 +574,8 @@ final class BridgeLiveController {
             }
             await ensureSingleActivity(reason: "sync:\(trigger)")
         } catch {
+            // A newer event took this sync's place while it was asking: the server is not gone.
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
             // Bridge server may be stopped; keep island alive in Mac monitor mode
             self.activeRuns = 0
             self.waitingApprovals = 0

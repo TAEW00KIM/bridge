@@ -38,7 +38,7 @@ export function isRetryableProviderFailure(result: {
 }
 
 const NO_SIDE_EFFECT_TOOL_RE =
-  /^(read|grep|glob|ls|webfetch|websearch|todowrite|toolsearch|read_file|view_file|grep_search|find_by_name|list_dir|search_web|read_url_content|update_steps|update_focus|view_file_outline|view_code_item|view_content_chunk|list_resources|read_resource|command_status|read_terminal|todoread|tasklist|taskget|listmcpresourcestool|readmcpresourcetool)$/i;
+  /^(read|grep|glob|ls|webfetch|websearch|todowrite|toolsearch|read_file|view_file|grep_search|find_by_name|list_dir|search_web|read_url_content|update_steps|update_focus|view_file_outline|view_code_item|view_content_chunk|list_resources|read_resource|command_status|read_terminal|todoread|tasklist|taskget|listmcpresourcestool|readmcpresourcetool|mcp__bridge__bridge_ask_neon)$/i;
 
 /**
  * A fallback provider starts the request over from the original prompt, so it must not run once a tool may already

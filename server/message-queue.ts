@@ -37,8 +37,8 @@ export interface MessageQueueStore {
 
 export interface MessageQueueDeps {
   store: MessageQueueStore;
-  /** True while the session runs a turn or is otherwise busy (compaction). */
-  isBusy: (threadId: string) => boolean;
+  /** True while that side of the session runs a turn or is otherwise busy (compaction). */
+  isBusy: (threadId: string, target: QueuedMessage["target"]) => boolean;
   /** Session exists and is not archived. */
   canReceive: (threadId: string) => boolean;
   /** Start a turn for the message. Returns true once the run is registered (synchronously), false if it could not start. */
@@ -73,7 +73,7 @@ function fromRow(r: QueuedMessageRow): QueuedMessage {
 }
 
 export class MessageQueue {
-  /** The user pressed stop: skip the auto-dispatch for that run's end (the list stays). */
+  /** `${threadId}:${target}`. The user pressed stop: skip the auto-dispatch for that run's end (the list stays). */
   private suppressed = new Set<string>();
   /** Restored from the DB at startup: wait for the session's next turn end or an explicit send, never auto-send cold. */
   private held = new Set<string>();
@@ -121,7 +121,7 @@ export class MessageQueue {
     const position = this.list(threadId).findIndex((m) => m.id === message.id) + 1;
     this.deps.onChange?.(threadId);
     // The session may have gone idle between the caller's busy check and now.
-    const dispatched = this.drain(threadId) === message.id;
+    const dispatched = this.drain(threadId, message.target) === message.id;
     return { message, position, dispatched };
   }
 
@@ -188,19 +188,19 @@ export class MessageQueue {
   }
 
   /** Called from the user stop button path (/abort), not from interrupts or timeouts. */
-  noteUserAbort(threadId: string) {
-    this.suppressed.add(threadId);
+  noteUserAbort(threadId: string, target: QueuedMessage["target"] = "primary") {
+    this.suppressed.add(`${threadId}:${target}`);
   }
 
   /** Call once per finished run. Sends the next message unless the user just stopped the run. */
-  onRunFinished(threadId: string, aborted: boolean): void {
-    if (this.suppressed.delete(threadId)) return;
+  onRunFinished(threadId: string, aborted: boolean, target?: QueuedMessage["target"]): void {
+    if (this.suppressed.delete(`${threadId}:${target ?? "primary"}`)) return;
     this.held.delete(threadId);
     if (aborted) {
       // A timer can outlive the store (app shutdown, a test closing its db): log instead of throwing from a timer.
       const timer = setTimeout(() => {
         try {
-          this.drain(threadId);
+          this.drain(threadId, target);
         } catch (err) {
           console.warn(`[message-queue] delayed drain skipped for ${threadId}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -208,14 +208,22 @@ export class MessageQueue {
       timer.unref?.();
       return;
     }
-    this.drain(threadId);
+    this.drain(threadId, target);
   }
 
-  /** Sends the first queued message if the session is idle. Returns the sent message id, or null. */
-  drain(threadId: string): string | null {
+  /**
+   * Sends the first queued message of each side that is idle, or of `target` alone. The two sides of a pair do not
+   * wait for each other. Returns the id of the first one sent, or null.
+   */
+  drain(threadId: string, target?: QueuedMessage["target"]): string | null {
+    if (!target) {
+      const main = this.drain(threadId, "primary");
+      const other = this.drain(threadId, "verifier");
+      return main ?? other;
+    }
     if (this.held.has(threadId)) return null;
-    if (!this.deps.canReceive(threadId) || this.deps.isBusy(threadId)) return null;
-    const [first] = this.list(threadId);
+    if (!this.deps.canReceive(threadId) || this.deps.isBusy(threadId, target)) return null;
+    const first = this.list(threadId).find((m) => m.target === target);
     if (!first) return null;
     if (!this.deps.store.remove(first.id)) return null;
     let started = false;

@@ -14,7 +14,7 @@ export function cleanText(text: string): string {
 
 /** Lines Bridge itself writes around prompts, and tags the CLIs use for their own notes. */
 const BRIDGE_LINE =
-  /^(\s*)\[(?=\s*(?:봇\s*:|하위 세션 보고|상위 세션|다른 세션|백그라운드|이전 세션 대화|현재 사용자 요청|예약 작업|프로젝트 환경|직전 턴 안내|진행 중 추가 지시|교차 검증|첨부 파일|자동 알림|작업 이력|사용자\]|SYSTEM|시스템))/i;
+  /^(\s*)\[(?=\s*(?:봇\s*:|하위 세션 보고|상위 세션|다른 세션|백그라운드|이전 세션 대화|현재 사용자 요청|예약 작업|프로젝트 환경|직전 턴 안내|진행 중 추가 지시|교차 검증|함께 보기|첨부 파일|자동 알림|작업 이력|사용자\]|SYSTEM|시스템))/i;
 const CLI_TAG = /<(?=\/?(?:system-reminder|system|task-notification|command-(?:name|message|args)|local-command-[a-z]+|user-prompt-submit-hook|pasted_content)\b)/gi;
 
 /** Makes lines that look like Bridge's own marks read as quoted text. */

@@ -1,5 +1,33 @@
 # 진행 상황
 
+## 2026-12-28
+
+### Claude 옆에 Neon 열기
+
+- Claude 세션 오른쪽에 Neon(Gemini 4 Neon, Antigravity CLI `agy`로 돎)을 열어 한 시간축의 두 칸으로 봅니다. 여는 길은 위쪽 단추, `/neon`, Claude에게 말하기 세 가지이고, 닫는 것은 사용자만 합니다.
+- Claude는 `bridge_ask_neon`으로 턴 도중에 묻습니다. 맡은 일 하나에 세 번까지입니다. 사용자가 Neon에게 한 말과 그 답은 Claude의 다음 메시지에 한 번 전해집니다.
+- 읽기만 하는 agy는 자료 폴더의 `agy-reader`를 설정 폴더로 삼아 따로 뜹니다. `agy acp`가 사용자 설정에서 허용한 MCP 도구를 묻지 않고 실행해, 검증만 맡은 Gemini가 쓰기까지 할 수 있었기 때문입니다. 새 폴더에는 예전 대화가 없으므로 Gemini 검증 페어는 업데이트 뒤 첫 물음에 지금까지의 대화를 다시 받습니다. 예전 대화 번호는 설정 `neon_sids_before_reader`에 있습니다.
+- agy가 없으면 열지 않고 이유를 알리며, 로그인하지 않았으면 물었을 때 알립니다.
+- 코드: `server/partner.ts`, `server/orchestrator.ts`, `src/utils/pairRows.ts`, `src/components/PairParts.tsx`. 시험: `server/partner.test.ts`, `src/utils/pairRows.test.ts`
+
+### 답에 적힌 파일 열기
+
+- 경로의 끝부분만 적힌 파일을 대화에 나온 폴더, 세션 폴더, 등록한 폴더에서 찾습니다. 등록한 폴더 밖의 파일은 이 맥의 창에만 알려 줍니다.
+- 열면 실행되는 파일은 앱과 서버가 같은 규칙(`electron/open-file.cjs`)으로 거절합니다. 못 여는 까닭은 `src/utils/fileProblem.ts`가 글로 바꿉니다.
+- 코드: `server/find-file.ts`. 시험: `server/find-file.test.ts`
+
+### 화면 다시 그리기 줄이기
+
+- 가장자리 흐림을 마스크 대신 배경색 띠로, 도는 표시를 12단계로 바꾸고, 흐르는 답변은 끝난 문단을 다시 풀지 않습니다.
+- 같은 조건에서 번갈아 잰 값(13,056자를 40초에 흘림): 렌더러 20\~31% -> 7\~16%.
+- 저장된 답변으로 확인하는 도구: `npx tsx scripts/check-stream-blocks.ts <bridge.sqlite>`
+
+### 아직 확인하지 못한 것
+
+- 파일을 눌렀을 때 Finder와 기본 앱의 창이 실제로 뜨는지
+- 여러 세션이 함께 돌 때의 CPU
+- 아이폰 앱은 두 칸 보기와 파일 찾기를 다루지 않습니다.
+
 ## 2026-12-24
 
 네 가지가 새로 들어갔습니다. 쓰는 법은 [README](README.ko.md), 다른 맥 연결은 [docs/remote.md](docs/remote.md)와 [docs/devices.md](docs/devices.md)에 있습니다.

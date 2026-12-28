@@ -24,6 +24,7 @@ import {
   workTimeout,
 } from "./proc.js";
 import { undecidedText } from "../ask-outcome.js";
+import { mcpEntry } from "../mcp-entry.js";
 import { buildToolSignature } from "../watchdog.js";
 
 function summarizeAcpTool(u: Record<string, unknown>): string {
@@ -358,8 +359,8 @@ const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 /** BRIDGE_THREAD_ID tells the bridge MCP server which session called it (see claude.ts ensureBridgeMcpConfig). */
 export function getBridgeAcpMcpServers(threadId?: string | null): Array<Record<string, unknown>> {
-  const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
-  if (!fs.existsSync(mcpEntry)) return [];
+  const entry = mcpEntry();
+  if (!fs.existsSync(entry)) return [];
   const envList: Array<{ name: string; value: string }> = [
     { name: "BRIDGE_PORT", value: String(process.env.PORT || 4173) },
   ];
@@ -376,7 +377,7 @@ export function getBridgeAcpMcpServers(threadId?: string | null): Array<Record<s
     {
       name: "bridge",
       command: process.execPath,
-      args: [mcpEntry],
+      args: [entry],
       env: envList,
     },
   ];
@@ -427,7 +428,33 @@ export function buildAgyDaemonEnv(base: NodeJS.ProcessEnv = process.env): NodeJS
   return env;
 }
 
+/**
+ * A home of its own for the agy that only reads (reviews, questions to Neon). MCP tools the user's settings allow run
+ * without a request that could be refused, writes to the user's accounts among them, and `agy acp` takes no other
+ * settings. In this folder there are no MCP servers. The sign-in does not depend on it.
+ */
+export function readerHome(): string {
+  const dir = path.join(path.resolve(process.env.BRIDGE_DATA_DIR || ".data"), "agy-reader");
+  const settings = path.join(dir, "antigravity-cli", "settings.json");
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  fs.writeFileSync(settings, JSON.stringify({ permissions: { allow: [], deny: ["write_file(*)", "command(*)", "mcp(*)"] } }, null, 2));
+  const servers = path.join(dir, "config", "mcp_config.json");
+  if (fs.existsSync(servers)) fs.writeFileSync(servers, "{}");
+  return dir;
+}
+
+/** Why agy did not start, in words that say what to do. Anything else stays as it came. */
+export function agyStartProblem(message: string): string {
+  if (/spawn .+ ENOENT/.test(message)) return "agy(Antigravity CLI)를 찾지 못했습니다. 설치하고 로그인한 뒤 다시 보내 주세요.";
+  if (NOT_SIGNED_IN.test(message)) return "agy에 로그인되어 있지 않습니다. 터미널에서 agy를 실행해 로그인한 뒤 다시 보내 주세요.";
+  if (/프로세스 종료됨 \(code=[1-9]/.test(message)) return `${message}. agy가 옛 버전이면 터미널에서 agy update로 올려 주세요.`;
+  return message;
+}
+const NOT_SIGNED_IN = /^authentication required/i;
+
 export class AgyAcpDaemon {
+  constructor(private home?: () => string) {}
+
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private activeTurnCount = 0;
   private recyclePending = false;
@@ -453,7 +480,7 @@ export class AgyAcpDaemon {
 
     const agyBin = path.join(os.homedir(), ".local/bin/agy");
     const bin = process.env.AGY_BIN || (fs.existsSync(agyBin) ? agyBin : "agy");
-    const child = spawn(bin, ["acp"], {
+    const child = spawn(bin, ["acp", ...(this.home ? ["--gemini-dir", this.home()] : [])], {
       env: withoutSignInWindow(buildAgyDaemonEnv()),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
@@ -606,7 +633,7 @@ export class AgyAcpDaemon {
       {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "bridge", version: "0.8.0" },
+        clientInfo: { name: "bridge", version: "0.9.0" },
       },
       20_000
     )
@@ -713,7 +740,17 @@ export class AgyAcpDaemon {
   async runTurn(opts: AdapterRunOptions): Promise<AdapterRunResult> {
     this.activeTurnCount += 1;
     try {
-      return await this.runTurnInner(opts);
+      const res = await this.runTurnInner(opts);
+      const said = res.isError ? (res.errorMessage ?? "") : "";
+      if (!NOT_SIGNED_IN.test(said)) return res;
+      // Signed out while the process ran. The next turn starts a new one, which sees that the user has signed in since.
+      this.requestRecycle();
+      const message = agyStartProblem(said);
+      return { ...res, response: res.response.replace(said, () => message), errorMessage: message };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (NOT_SIGNED_IN.test(message)) this.requestRecycle();
+      throw new Error(agyStartProblem(message));
     } finally {
       this.activeTurnCount -= 1;
       if (this.recyclePending && this.isIdle()) {
@@ -1412,6 +1449,7 @@ export class AgyAcpDaemon {
 }
 
 const agyDaemon = new AgyAcpDaemon();
+const agyReader = new AgyAcpDaemon(readerHome);
 
 export function warmupAgyDaemon(): void {
   agyDaemon.warmup();
@@ -1423,6 +1461,7 @@ export function setAgyAutoCompactOverride(value: string | null): { value: string
   if (value !== null && !next) throw new Error(`잘못된 AGY 압축 기준: ${value}`);
   if (next === agyAutoCompactOverride) return { value: next, recycle: "unchanged" };
   agyAutoCompactOverride = next;
+  agyReader.requestRecycle();
   return { value: next, recycle: agyDaemon.requestRecycle() };
 }
 
@@ -1432,6 +1471,7 @@ export function getAgyAutoCompactOverride(): string | null {
 
 /** The agy binary changed on disk: replace the ACP process once no turn is running. */
 export function recycleAgyDaemon(): "recycled" | "deferred" | "not_running" {
+  agyReader.requestRecycle();
   return agyDaemon.requestRecycle();
 }
 
@@ -1443,5 +1483,5 @@ export const askAgyAside = (sessionId: string | null, cwd: string, model: string
   agyDaemon.askAside(sessionId, cwd, model, question, ASIDE_TIMEOUT_MS, left);
 
 export async function runAgyAdapter(opts: AdapterRunOptions): Promise<AdapterRunResult> {
-  return agyDaemon.runTurn(opts);
+  return (opts.role === "verifier" || opts.readOnly ? agyReader : agyDaemon).runTurn(opts);
 }

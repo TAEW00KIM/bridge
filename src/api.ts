@@ -1,3 +1,4 @@
+import type { FindResult } from "./utils/fileProblem";
 import type {
   AppSettings,
   AppSettingsPatch,
@@ -534,6 +535,10 @@ export const api = {
       body: JSON.stringify({ turnId }),
     }),
 
+  /** Neon beside a Claude session, or the second agent of a pair away. */
+  setNeon: (threadId: string, open: boolean) =>
+    req<{ thread: ThreadRecord }>(`/api/threads/${threadId}/neon`, { method: "POST", body: JSON.stringify({ open }) }),
+
   abort: (threadId: string) =>
     req<{ stopped: boolean }>(`/api/threads/${threadId}/abort`, { method: "POST" }),
 
@@ -651,6 +656,10 @@ export const api = {
       content: string;
       rawUrl?: string;
     }>(`/api/files/read?path=${encodeURIComponent(absPath)}`),
+
+  /** Where a file named in the conversation is, when it is not where its path says. */
+  findFile: (threadId: string, filePath: string) =>
+    req<FindResult>(`/api/threads/${threadId}/find-file?path=${encodeURIComponent(filePath)}`),
 
   revealFile: (absPath: string) =>
     req<{ ok: boolean }>("/api/files/reveal", {

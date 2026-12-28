@@ -21,6 +21,7 @@ import {
 import { undecidedText } from "../ask-outcome.js";
 import { buildToolSignature } from "../watchdog.js";
 import { CRON_HOLD_MS, type SessionCron } from "../session-crons.js";
+import { mcpEntry } from "../mcp-entry.js";
 
 const VERIFIER_BASE_TOOLS = [
   "Read",
@@ -121,6 +122,8 @@ function cleanToolName(name: string): string {
 }
 
 function summarizeToolInput(name: string, input: Record<string, unknown> | undefined): string {
+  if (name === "mcp__bridge__bridge_ask_neon") return "Neon에게 묻기";
+  if (name === "mcp__bridge__bridge_open_neon") return "Neon을 옆에 열기";
   const label = cleanToolName(name);
   if (!input) return label;
   if (name === "Agent" || name === "Task") {
@@ -1134,8 +1137,8 @@ const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * BRIDGE_THREAD_ID, so bridge tools know which session called them (parent link on spawn, close permission).
  */
 export function ensureBridgeMcpConfig(threadId?: string | null): string | null {
-  const mcpEntry = path.resolve(process.cwd(), "dist-server/mcp-bridge.mjs");
-  if (!fs.existsSync(mcpEntry)) return null;
+  const entry = mcpEntry();
+  if (!fs.existsSync(entry)) return null;
   const dataDir = process.env.BRIDGE_DATA_DIR
     ? path.resolve(process.env.BRIDGE_DATA_DIR)
     : path.resolve(process.cwd(), ".data");
@@ -1156,7 +1159,7 @@ export function ensureBridgeMcpConfig(threadId?: string | null): string | null {
     mcpServers: {
       bridge: {
         command: process.execPath,
-        args: [mcpEntry],
+        args: [entry],
         env: mcpEnv,
       },
     },

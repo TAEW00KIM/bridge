@@ -56,6 +56,16 @@ export function inBotTree(db: BridgeDB, root: ThreadRecord, threadId: string): b
   return false;
 }
 
+/** A bot's conversation, or a session somewhere below one. */
+export function underBot(db: Pick<BridgeDB, "getThread">, threadId: string): boolean {
+  const seen = new Set<string>();
+  for (let at = db.getThread(threadId); at && !seen.has(at.id); at = at.parent_thread_id ? db.getThread(at.parent_thread_id) : undefined) {
+    if (at.bot_id) return true;
+    seen.add(at.id);
+  }
+  return false;
+}
+
 /**
  * The conversation of a personal bot, at or above this session, that no company work has reached yet. The mark such
  * work leaves goes up to it and is for good: it would shut the bot's talk with the user out of its memory and the
@@ -83,7 +93,7 @@ const HIDDEN = "회사 일을 맡은 봇의 내용은 회사 일을 하는 세�
 /** A conversation of such a bot in a list: that it is there and whether it runs, so that Main can still close it. */
 export const hiddenThread = <T extends ThreadRecord>(t: T): T => ({ ...t, title: "회사 일을 맡은 봇의 대화", primary_sid: null, verifier_sid: null, worktree_path: null, worktree_branch: null });
 
-const OWN = /^\/api\/threads\/([^/]+)\/(session-links|inbox|surfaces|bot-memory|bot-skill|bot-search)$/;
+const OWN = /^\/api\/threads\/([^/]+)\/(session-links|inbox|surfaces|bot-memory|bot-skill|bot-search|neon|neon-ask|neon-answer)$/;
 const USER_ONLY = "이 작업은 사용자가 Bridge 화면에서 직접 해야 합니다. 에이전트가 띄운 프로그램에서는 할 수 없습니다.";
 const UNKNOWN = "어느 세션에서 부르는지 알 수 없어 보여 주지 않았습니다.";
 const NOT_YOURS = "이 봇의 대화와 그 하위 세션만 다룰 수 있습니다.";
@@ -106,7 +116,14 @@ export function refuseAgentCall(db: BridgeDB, scope: AgentScope, method: string,
   }
 
   const own = reqPath.match(OWN);
-  if (method === "POST" && own) return target !== scope.threadId ? "다른 세션의 이름으로는 부를 수 없습니다." : null;
+  if (method === "POST" && own) {
+    if (target !== scope.threadId) return "다른 세션의 이름으로는 부를 수 없습니다.";
+    // Neon reads files anywhere without asking. A bot has to ask, so it must not get at them through it.
+    if (own[2].startsWith("neon") && scope.botRoot) return "봇의 대화와 그 하위 세션에서는 Neon을 쓸 수 없습니다.";
+    // Closing takes words out of the user's sight: theirs to do.
+    if (own[2] === "neon" && body.open !== true) return USER_ONLY;
+    return null;
+  }
   if (method === "POST" && reqPath === "/api/threads") {
     if (!scope.threadId) return "어느 세션에서 부르는지 알 수 없어 새 세션을 만들지 않았습니다.";
     const parent = typeof body.parent_thread_id === "string" ? body.parent_thread_id : "";
@@ -115,6 +132,8 @@ export function refuseAgentCall(db: BridgeDB, scope: AgentScope, method: string,
   if (method === "POST" && /^\/api\/threads\/[^/]+\/messages$/.test(reqPath)) {
     if (!scope.threadId) return "보낸 세션을 알 수 없어 메시지를 받지 않았습니다.";
     if (target === scope.threadId) return "자기 세션에는 메시지를 보낼 수 없습니다.";
+    // The second agent of a pair takes words from the user and from the main agent beside it, from nobody else.
+    if (body.target !== undefined && body.target !== "primary") return "다른 세션의 검증 에이전트에게는 메시지를 보낼 수 없습니다.";
     return foreign ? NOT_YOURS : null;
   }
   if (method === "POST" && /^\/api\/bots\/[^/]+\/ask$/.test(reqPath)) {

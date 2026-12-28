@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Code2, Copy, ExternalLink, Eye, Files, FileText, FolderOpen, Link2 } from "lucide-react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { useI18n } from "../i18n";
+import { fileProblem, searchedText } from "../utils/fileProblem";
 
 export interface FileContextTarget {
   absPath: string;
   relPath?: string;
   name?: string;
   onPreview?: () => void;
+  /** The conversation that names the file: its folders are looked in when the file is not at `absPath`. */
+  threadId?: string;
 }
+
+export type FileAction = "reveal" | "open" | "editor" | "copy";
 
 export interface MenuItem {
   label: string;
@@ -22,6 +27,8 @@ export interface ItemMenu {
   title: string;
   items: MenuItem[];
   onClose?: () => void;
+  /** The entries are paths: shown whole. */
+  paths?: boolean;
 }
 
 interface MenuState {
@@ -38,6 +45,25 @@ interface MenuState {
 }
 
 const CONTEXT_MENU_EVENT = "bridge:file-context-menu";
+const FILE_ACTION_EVENT = "bridge:file-action";
+
+interface FileActionRequest {
+  action: FileAction;
+  target: FileContextTarget;
+  x: number;
+  y: number;
+}
+
+/** What the entry of the menu does, from a button or a link. Tells the user when it did not work. */
+export function runFileAction(e: React.MouseEvent, action: FileAction, target: FileContextTarget): void {
+  window.dispatchEvent(new CustomEvent<FileActionRequest>(FILE_ACTION_EVENT, { detail: { action, target, x: e.clientX, y: e.clientY } }));
+}
+
+/** Whether this page can show files in Finder: only on the Mac they are on. */
+export function onFilesMac(): boolean {
+  if (window.bridgeDesktop?.otherMac) return false;
+  return Boolean(window.bridgeDesktop?.openPath) || ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname);
+}
 
 export function resolveAbsPath(cwd: string | undefined, filePath: string): string {
   const cleaned = filePath.trim().replace(/^file:\/\//, "").split("#")[0];
@@ -107,23 +133,27 @@ export function FileContextMenuHost() {
   const { t } = useI18n();
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
-  const [toast, setToast] = useState<string>("");
+  const [toast, setToast] = useState<{ text: string; paths?: string } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  /** What was asked for before the last press or menu no longer opens, asks or tells anything. */
+  const turnRef = useRef(0);
+  const showToast = useCallback((text: string, problem?: { paths?: string }) => {
+    setToast({ text, paths: problem?.paths });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => {
-      setToast("");
+      setToast(null);
       toastTimerRef.current = null;
-    }, 1800);
+    }, problem ? 7000 : 1800);
   }, []);
 
   useEffect(() => {
     const onOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<MenuState>).detail;
       if (!detail?.target?.absPath && !detail?.list) return;
+      setToast(null);
+      turnRef.current++;
       setMenu((cur) => (detail.byButton && cur?.byButton && cur.anchor === detail.anchor ? null : detail));
       setPos({ left: detail.x, top: detail.y });
     };
@@ -194,60 +224,81 @@ export function FileContextMenuHost() {
     };
   }, [menu]);
 
-  const handleRevealInFinder = async (absPath: string) => {
-    setMenu(null);
-    try {
-      if (window.bridgeDesktop?.openPath) {
-        const res = await window.bridgeDesktop.openPath(absPath);
-        if (res !== false) return;
-      }
-      await api.revealFile(absPath);
-    } catch {
-      showToast(t("Finder에서 열지 못했습니다.", "Failed to reveal in Finder."));
+  /** Where the file is, or null when the user was told that it is not there or chose none of several. */
+  const locate = async (target: FileContextTarget, x: number, y: number, quiet = false): Promise<string | null> => {
+    if (!target.threadId) return target.absPath;
+    const turn = ++turnRef.current;
+    const found = await api.findFile(target.threadId, target.absPath).catch(() => null);
+    if (turnRef.current !== turn) return null;
+    if (found?.state === "found") return found.files[0].path;
+    if (found?.state === "several") {
+      return new Promise((resolve) => {
+        setMenu({
+          x,
+          y,
+          list: {
+            title: t("어느 파일인가요?", "Which file?"),
+            paths: true,
+            items: found.files.map((f) => ({ label: f.shown, icon: <FileText size={13} />, onSelect: () => resolve(f.path) })),
+            onClose: () => resolve(null),
+          },
+        });
+      });
     }
+    if (found?.state !== "none" || quiet) return target.absPath;
+    showToast(t("파일을 찾지 못했습니다. 찾아본 폴더:", "File not found. Folders searched:"), { paths: searchedText(found.searched, 5) });
+    return null;
   };
 
-  const handleOpenDefault = async (absPath: string) => {
+  const act = async ({ action, target, x, y }: FileActionRequest) => {
     setMenu(null);
+    setToast(null);
+    const file = await locate(target, x, y);
+    if (!file) return;
+    const failed = (reason?: string, message?: string) => {
+      const why = fileProblem(reason);
+      const general = {
+        reveal: t("Finder에서 열지 못했습니다.", "Failed to reveal in Finder."),
+        open: t("기본 앱으로 열지 못했습니다.", "Failed to open with default app."),
+        editor: t("에디터로 열지 못했습니다.", "Failed to open in editor."),
+        copy: t("파일 복사에 실패했습니다.", "Failed to copy file."),
+      }[action];
+      showToast(why ?? message ?? general, { paths: why ? file : undefined });
+    };
     try {
-      if (window.bridgeDesktop?.openDefault) {
-        const ok = await window.bridgeDesktop.openDefault(absPath);
-        if (ok) return;
+      const desktop = window.bridgeDesktop;
+      let done = false;
+      if (desktop?.fileAct) {
+        const res = await desktop.fileAct(action, file);
+        if (!res.ok) return failed(res.reason);
+        done = true;
+      } else {
+        const old = { reveal: desktop?.openPath, open: desktop?.openDefault, editor: desktop?.openInEditor, copy: desktop?.copyFileToClipboard }[action];
+        done = Boolean(old) && (await old?.(file)) !== false;
       }
-      await api.openFileDefault(absPath);
-    } catch {
-      showToast(t("기본 앱으로 열지 못했습니다.", "Failed to open with default app."));
+      if (!done) await { reveal: api.revealFile, open: api.openFileDefault, editor: api.openFileInEditor, copy: api.copyFileToClipboard }[action](file);
+      if (action === "copy") showToast(t("파일을 클립보드에 복사했습니다.", "File copied to clipboard."));
+    } catch (ex) {
+      if (ex instanceof ApiError) failed(typeof ex.data.code === "string" ? ex.data.code : undefined, ex.message);
+      else failed();
     }
   };
-
-  const handleOpenInEditor = async (absPath: string) => {
-    setMenu(null);
-    try {
-      if (window.bridgeDesktop?.openInEditor) {
-        const ok = await window.bridgeDesktop.openInEditor(absPath);
-        if (ok) return;
-      }
-      await api.openFileInEditor(absPath);
-    } catch {
-      showToast(t("에디터로 열지 못했습니다.", "Failed to open in editor."));
-    }
+  const actRef = useRef(act);
+  actRef.current = act;
+  useEffect(() => {
+    const onAction = (ev: Event) => void actRef.current((ev as CustomEvent<FileActionRequest>).detail);
+    window.addEventListener(FILE_ACTION_EVENT, onAction);
+    return () => window.removeEventListener(FILE_ACTION_EVENT, onAction);
+  }, []);
+  const choose = (action: FileAction) => {
+    if (menu?.target) void act({ action, target: menu.target, x: menu.x, y: menu.y });
   };
-
-  const handleCopyFile = async (absPath: string) => {
+  const copyPath = async () => {
+    if (!menu?.target) return;
+    const { target: of, x, y } = menu;
     setMenu(null);
-    try {
-      if (window.bridgeDesktop?.copyFileToClipboard) {
-        const ok = await window.bridgeDesktop.copyFileToClipboard(absPath);
-        if (ok) {
-          showToast(t("파일을 클립보드에 복사했습니다.", "File copied to clipboard."));
-          return;
-        }
-      }
-      await api.copyFileToClipboard(absPath);
-      showToast(t("파일을 클립보드에 복사했습니다.", "File copied to clipboard."));
-    } catch {
-      showToast(t("파일 복사에 실패했습니다.", "Failed to copy file."));
-    }
+    const file = await locate(of, x, y, true);
+    if (file) await handleCopyText(file, "경로를 복사했습니다.", "Path copied.");
   };
 
   const handleCopyText = async (value: string, koMsg: string, enMsg: string) => {
@@ -267,7 +318,7 @@ export function FileContextMenuHost() {
       {menu?.list && (
         <div
           ref={menuRef}
-          className="file-ctx-menu"
+          className={`file-ctx-menu ${menu.list.paths ? "paths" : ""}`}
           role="menu"
           aria-label={menu.list.title}
           style={{ left: pos.left, top: pos.top }}
@@ -323,7 +374,7 @@ export function FileContextMenuHost() {
             type="button"
             role="menuitem"
             className="file-ctx-item"
-            onClick={() => void handleRevealInFinder(absPath)}
+            onClick={() => choose("reveal")}
           >
             <FolderOpen size={13} />
             <span>{t("Finder에서 보기", "Reveal in Finder")}</span>
@@ -332,7 +383,7 @@ export function FileContextMenuHost() {
             type="button"
             role="menuitem"
             className="file-ctx-item"
-            onClick={() => void handleOpenDefault(absPath)}
+            onClick={() => choose("open")}
           >
             <ExternalLink size={13} />
             <span>{t("기본 앱으로 열기", "Open with Default App")}</span>
@@ -341,7 +392,7 @@ export function FileContextMenuHost() {
             type="button"
             role="menuitem"
             className="file-ctx-item"
-            onClick={() => void handleOpenInEditor(absPath)}
+            onClick={() => choose("editor")}
           >
             <Code2 size={13} />
             <span>{t("에디터로 열기", "Open in Editor")}</span>
@@ -351,7 +402,7 @@ export function FileContextMenuHost() {
             type="button"
             role="menuitem"
             className="file-ctx-item"
-            onClick={() => void handleCopyFile(absPath)}
+            onClick={() => choose("copy")}
           >
             <Files size={13} />
             <span>{t("파일 복사", "Copy File")}</span>
@@ -360,7 +411,7 @@ export function FileContextMenuHost() {
             type="button"
             role="menuitem"
             className="file-ctx-item"
-            onClick={() => void handleCopyText(absPath, "경로를 복사했습니다.", "Path copied.")}
+            onClick={() => void copyPath()}
           >
             <Copy size={13} />
             <span>{t("경로 복사", "Copy Path")}</span>
@@ -391,7 +442,8 @@ export function FileContextMenuHost() {
       )}
       {toast && (
         <div className="file-ctx-toast" role="status" aria-live="polite">
-          {toast}
+          {toast.text}
+          {toast.paths && <div className="file-ctx-toast-paths">{toast.paths}</div>}
         </div>
       )}
     </>
